@@ -31,7 +31,12 @@ from .music_service import (
     UpstreamError,
     youtube_signin_state,
 )
-from .playback_service import MAX_PLAYBACK_BODY, MAX_WAIT_SECONDS, PlaybackCoordinator
+from .playback_service import (
+    MAX_PLAYBACK_BODY,
+    MAX_PLAY_TRACK_BODY,
+    MAX_WAIT_SECONDS,
+    PlaybackCoordinator,
+)
 from .playlist_service import PlaylistInputError, PlaylistService
 
 VERSION = "0.6.0"
@@ -476,7 +481,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _playback_body(self):
         return self._bounded_json(
-            MAX_PLAYBACK_BODY, "Playback requests are limited to 8 KiB."
+            MAX_PLAY_TRACK_BODY, "Playback requests are limited to 512 KiB."
         )
 
     def _bounded_json(self, limit, too_large):
@@ -646,6 +651,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = self._playback_body()
             if not isinstance(body, dict):
                 raise LibraryError(400, "invalid_body", "Expected a JSON object.")
+            # Only play_track names a whole queue; heartbeats and simple
+            # transport commands keep the small body bound.
+            if (
+                body.get("action") != "play_track"
+                and int(self.headers.get("Content-Length", "0")) > MAX_PLAYBACK_BODY
+            ):
+                raise LibraryError(
+                    413, "body_too_large", "Playback requests are limited to 8 KiB."
+                )
             result = operation(body)
         except LibraryError as error:
             self._send_error(error.status, error.code, str(error))
