@@ -10,10 +10,12 @@ use crate::mpris::{
     TrackInfo as MprisTrack,
 };
 use crate::playback::{PauseAction, PlayAction, PlaybackState, ResolveDisposition};
+use crate::playback_sync::MAX_POSITION_MS;
 use crate::player::{Player, PlayerEvent, PlayerEventKind};
 use crate::queue::{EntryId, Queue, QueueEntry};
 use gtk4::prelude::*;
 use gtk4::{gdk, glib, pango};
+use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
@@ -1908,18 +1910,39 @@ impl AppUi {
         self.results_hint.set_text(message);
     }
 
+    /// Starts a queue at one occurrence — on the active device when this one
+    /// is mirroring (Spotify: a controller queues remotely), locally as ever
+    /// otherwise.
+    fn start_playback(&mut self, tracks: &[Track], index: usize) {
+        if !self.sync_remote && let Some(target) = self.remote_target() {
+            match crate::playback_sync::play_track_body(&target, tracks, index, None) {
+                Ok(body) => {
+                    self.send_remote_command(body);
+                    return;
+                }
+                Err(message) => {
+                    self.set_status(&message, true);
+                    return;
+                }
+            }
+        }
+        if let Some(entry) = self.queue.replace_search(tracks, index) {
+            self.remember_selected(&entry.track);
+            self.refresh_queue_view();
+            self.begin_entry(&entry, true);
+        }
+    }
+
     fn activate_search_result(&mut self, index: usize) {
         if self.closing {
             return;
         }
         let tracks = self.tracks.clone();
-        let Some(entry) = self.queue.replace_search(&tracks, index) else {
+        if tracks.get(index).is_none() {
             self.set_status("No recording was selected.", true);
             return;
-        };
-        self.refresh_queue_view();
-        self.remember_selected(&entry.track);
-        self.begin_entry(&entry, true);
+        }
+        self.start_playback(&tracks, index);
     }
 
     fn activate_recent(&mut self, index: usize) {
@@ -1927,12 +1950,10 @@ impl AppUi {
             return;
         }
         let tracks = self.recent_tracks.clone();
-        let Some(entry) = self.queue.replace_search(&tracks, index) else {
+        if tracks.get(index).is_none() {
             return;
-        };
-        self.refresh_queue_view();
-        self.remember_selected(&entry.track);
-        self.begin_entry(&entry, true);
+        }
+        self.start_playback(&tracks, index);
     }
 
     fn remember_tracks(&mut self, tracks: &[Track]) {
@@ -2026,9 +2047,6 @@ impl AppUi {
         }
         if self.closing {
             return;
-        }
-        if !self.sync_remote {
-            self.playback_sync.mark_local_action();
         }
         self.player = None;
         self.prepared = None;
@@ -2173,8 +2191,13 @@ impl AppUi {
         if self.closing {
             return;
         }
-        if !self.sync_remote {
-            self.playback_sync.mark_local_action();
+        // While mirroring another device, play/pause is its play/pause.
+        if self.playback_sync.mirrored().is_some_and(|snapshot| snapshot.playing) {
+            if self.route_remote_transport("pause", Value::Null) {
+                return;
+            }
+        } else if self.route_remote_transport("play", Value::Null) {
+            return;
         }
         if self.queue.current().is_none() {
             if self.queue.next_index().is_some() {
@@ -2285,8 +2308,8 @@ impl AppUi {
         if self.closing {
             return;
         }
-        if !self.sync_remote {
-            self.playback_sync.mark_local_action();
+        if self.route_remote_transport("next", Value::Null) {
+            return;
         }
         if self.queue.current().is_none() {
             if let Some(entry) = self.queue.select_index(0) {
@@ -2311,8 +2334,8 @@ impl AppUi {
         if self.closing {
             return;
         }
-        if !self.sync_remote {
-            self.playback_sync.mark_local_action();
+        if self.route_remote_transport("prev", Value::Null) {
+            return;
         }
         if self.queue.current().is_none() {
             if let Some(entry) = self.queue.select_index(0) {
@@ -2475,6 +2498,22 @@ impl AppUi {
     }
 
     fn update_now_playing_labels(&self) {
+        // Following another device: the bar shows its session, not ours.
+        if let Some(snapshot) = self.playback_sync.mirrored() {
+            self.add_playing.set_sensitive(false);
+            match &snapshot.track {
+                Some(track) => {
+                    self.title_label.set_text(&track.title);
+                    self.artist_label
+                        .set_text(&format!("{} · Listening on {}", track.artist, snapshot.name));
+                }
+                None => {
+                    self.title_label.set_text("Listening");
+                    self.artist_label.set_text(&format!("Listening on {}", snapshot.name));
+                }
+            }
+            return;
+        }
         // Without a current recording the button opens no dialog, so it must
         // not look like one that does.
         self.add_playing
@@ -2576,12 +2615,15 @@ impl AppUi {
     }
 
     fn set_volume(&mut self, volume: f64) {
-        if !self.sync_remote {
-            self.playback_sync.mark_local_action();
-        }
-        // This is a slider position, not an amplitude. The player applies the
-        // perceptual curve, and MPRIS reports the position unchanged.
+        // While mirroring, the slider drives the active device's volume.
+        // Its position is remembered locally so taking playback back resumes
+        // at the level the user last saw.
         self.volume = volume.clamp(0.0, 100.0);
+        if self.route_remote_transport("volume", json!(self.volume / 100.0)) {
+            return;
+        }
+        // This is a slider position, not an amplitude: the player applies the
+        // perceptual curve, and MPRIS reports the position unchanged.
         if let Some(player) = self.player.as_ref() {
             player.set_volume(self.volume / 100.0);
         }
@@ -2601,6 +2643,47 @@ impl AppUi {
     }
 
     fn refresh_progress(&self) {
+        // Mirroring another device: its playhead is the truth, ticking on
+        // between heartbeat replies.
+        if let Some(snapshot) = self.playback_sync.mirrored() {
+            let duration = snapshot
+                .track
+                .as_ref()
+                .and_then(|track| track.duration_ms)
+                .unwrap_or(0);
+            let elapsed = self
+                .playback_sync
+                .mirror_position(Instant::now())
+                .unwrap_or(0)
+                .min(duration.max(snapshot.position_ms));
+            self.progress_time.set_text(&format!(
+                "{} / {}",
+                format_time(elapsed),
+                format_time(duration)
+            ));
+            let fraction = if duration > 0 {
+                elapsed as f64 / duration as f64
+            } else {
+                0.0
+            };
+            self.progress_suppress.set(true);
+            self.progress_scale.set_value(fraction * PROGRESS_MAX);
+            self.progress_suppress.set(false);
+            // A remote seek is always meaningful: the bar drives the active
+            // device even when this one holds no queue at all.
+            self.progress_scale.set_sensitive(!self.closing);
+            if let Some(fullscreen) = self.lyrics_fullscreen.as_ref() {
+                fullscreen.time_label.set_text(&format!(
+                    "{} / {}",
+                    format_time(elapsed),
+                    format_time(duration)
+                ));
+            }
+            if let Some(mpris) = self.mpris.as_ref() {
+                mpris.position(elapsed);
+            }
+            return;
+        }
         let fallback_duration = self
             .queue
             .current()
@@ -2734,7 +2817,10 @@ impl AppUi {
         let playing = self.playback.is_playing()
             && self.player.as_ref().is_some_and(Player::actually_playing);
         let volume = self.volume / 100.0;
-        let claim = self.playback_sync.take_claim();
+        // Recovery, not a claim: a device producing audio without being the
+        // active one says so, and the server takes the session back only
+        // while the holder is idle. Transport presses never claim.
+        let claim = self.playback_sync.claim_recovery(playing);
         let wait_seconds = self.playback_sync.wait_seconds();
         let body = crate::playback_sync::heartbeat_body(
             self.playback_sync.identity(),
@@ -2767,6 +2853,19 @@ impl AppUi {
                         for command in update.commands {
                             ui.apply_sync_command(command);
                         }
+                        // The remote's volume is the one the slider shows.
+                        if let Some(snapshot) = ui.playback_sync.mirrored() {
+                            let percent = (snapshot.volume * 100.0).clamp(0.0, 100.0);
+                            if ui.volume != percent {
+                                ui.volume = percent;
+                                let previous = ui.volume_suppress.replace(true);
+                                ui.volume_scale.set_value(percent);
+                                ui.volume_suppress.set(previous);
+                            }
+                        }
+                        // A mirror may also have just ended: either way the
+                        // bar re-renders from whatever session is current.
+                        ui.refresh_transport();
                     }
                     ui.update_devices_button();
                 }
@@ -2827,9 +2926,17 @@ impl AppUi {
         while let Some(child) = self.devices_list.first_child() {
             self.devices_list.remove(&child);
         }
-        let others: Vec<crate::playback_sync::DeviceRow> =
-            self.playback_sync.other_devices().cloned().collect();
-        if others.is_empty() {
+        // This device comes first: tapping it is "listen here".
+        let this_id = self.playback_sync.identity().id.clone();
+        let mut rows: Vec<crate::playback_sync::DeviceRow> = self
+            .playback_sync
+            .devices
+            .iter()
+            .filter(|device| device.id == this_id)
+            .cloned()
+            .collect();
+        rows.extend(self.playback_sync.other_devices().cloned());
+        if rows.is_empty() {
             let empty = label("No other devices are online", "device-empty");
             empty.set_margin_top(8);
             empty.set_margin_bottom(8);
@@ -2838,10 +2945,13 @@ impl AppUi {
             self.devices_list.append(&empty);
             return;
         }
-        for device in others {
+        for device in rows {
+            let is_self = device.id == this_id;
             let button = gtk4::Button::new();
             button.add_css_class("device-row");
-            button.set_child(Some(&crate::playback_sync::device_row_content(&device)));
+            button.set_child(Some(&crate::playback_sync::device_row_content(
+                &device, is_self,
+            )));
             button.set_sensitive(!device.active);
             let weak = self.self_weak.clone();
             let id = device.id.clone();
@@ -2854,14 +2964,56 @@ impl AppUi {
         }
     }
 
+    /// The active device's id when this device is mirroring someone else's
+    /// session: the target for remote transport commands and plays.
+    fn remote_target(&self) -> Option<String> {
+        self.playback_sync
+            .mirrored()
+            .map(|snapshot| snapshot.device_id.clone())
+    }
+
+    /// Sends one command to the active device. Failures surface in the status
+    /// line; success needs no fanfare because the mirror shows the result.
+    fn send_remote_command(&mut self, body: Value) {
+        let weak = self.self_weak.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = crate::playback_sync::send_command(&body).await;
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut ui = app.borrow_mut();
+            if !ui.closing
+                && let Err(message) = result
+            {
+                ui.set_status(&message, true);
+            }
+        });
+    }
+
+    /// A transport press while mirroring: command the active device and leave
+    /// the local player alone. Returns false when this device plays locally
+    /// (including while applying a sync command, which never routes back out).
+    fn route_remote_transport(&mut self, action: &str, value: Value) -> bool {
+        if self.sync_remote {
+            return false;
+        }
+        let Some(target) = self.remote_target() else {
+            return false;
+        };
+        let body = crate::playback_sync::command_body(action, &target, value);
+        self.send_remote_command(body);
+        true
+    }
+
     fn transfer_to(&mut self, device_id: &str) {
-        if self.closing || device_id == self.playback_sync.identity().id {
+        if self.closing {
             return;
         }
         let track_id = self.queue.current().map(|entry| entry.track.id.clone());
         self.devices_popover.popdown();
         let weak = self.self_weak.clone();
         let target = device_id.to_owned();
+        let taking_here = device_id == self.playback_sync.identity().id;
         glib::MainContext::default().spawn_local(async move {
             let result = crate::playback_sync::transfer_to(&target, track_id.as_deref()).await;
             let Some(app) = weak.upgrade() else {
@@ -2873,7 +3025,15 @@ impl AppUi {
             }
             match result {
                 Ok(_) => {
-                    ui.pause_from_sync();
+                    if !taking_here {
+                        // Transferring away silences the source, like
+                        // Spotify pausing it.
+                        ui.pause_from_sync();
+                    } else {
+                        // Taking the session here: stop mirroring at once
+                        // instead of waiting for the next heartbeat.
+                        ui.playback_sync.mark_transferred();
+                    }
                     ui.refresh_devices(false);
                 }
                 Err(message) => {
@@ -2933,6 +3093,21 @@ impl AppUi {
 
     fn seek_to_progress(&mut self, fraction: f64) {
         self.lastfm.break_continuity();
+        // Mirroring: the bar seeks the active device's playhead.
+        if let Some(snapshot) = self.playback_sync.mirrored() {
+            let duration = snapshot
+                .track
+                .as_ref()
+                .and_then(|track| track.duration_ms)
+                .unwrap_or(0);
+            if let Some(target) = seek_target(fraction, duration) {
+                self.route_remote_transport("seek", json!(target));
+            } else {
+                self.set_status("That recording has no known length to seek.", false);
+            }
+            self.refresh_progress();
+            return;
+        }
         let Some(player) = self.player.as_ref() else {
             self.set_status("Start playback before seeking.", false);
             self.refresh_progress();
@@ -3018,6 +3193,21 @@ impl AppUi {
     }
 
     fn refresh_transport(&self) {
+        // Mirroring another device: the transport controls it.
+        if let Some(snapshot) = self.playback_sync.mirrored() {
+            let remote = !self.closing && self.bridge.is_some();
+            self.play_button.set_sensitive(remote);
+            self.previous_button.set_sensitive(remote);
+            self.next_button.set_sensitive(remote);
+            self.stop_button.set_sensitive(false);
+            self.set_play_icon(snapshot.playing);
+            self.queue_clear
+                .set_sensitive(self.queue.upcoming_count() > 0);
+            self.update_now_playing_labels();
+            self.refresh_progress();
+            self.refresh_fullscreen_transport();
+            return;
+        }
         let has_selection = self.queue.current().is_some() || !self.queue.is_empty();
         self.play_button.set_sensitive(
             !self.closing && self.bridge.is_some() && self.player_ready && has_selection,
@@ -3046,6 +3236,48 @@ impl AppUi {
         let Some(mpris) = self.mpris.as_ref() else {
             return;
         };
+        // Mirroring another device: the desktop's media widget shows the
+        // remote session, and its keys route there like every other control.
+        if let Some(snapshot) = self.playback_sync.mirrored() {
+            let track = snapshot.track.as_ref().map(|summary| {
+                let artists = if summary.artist.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![summary.artist.clone()]
+                };
+                MprisTrack {
+                    id: summary.id.clone(),
+                    title: summary.title.clone(),
+                    artists,
+                    album: String::new(),
+                    duration_ms: summary.duration_ms.unwrap_or(0),
+                    artwork_url: None,
+                }
+            });
+            let duration_ms = track.as_ref().map(|track| track.duration_ms).unwrap_or(0);
+            let position_ms = self
+                .playback_sync
+                .mirror_position(Instant::now())
+                .unwrap_or(0)
+                .min(duration_ms);
+            let remote = !self.closing && self.bridge.is_some();
+            mpris.update(MprisState {
+                track,
+                playback: if snapshot.playing {
+                    MprisPlayback::Playing
+                } else {
+                    MprisPlayback::Paused
+                },
+                position_ms,
+                volume: snapshot.volume,
+                can_play: remote,
+                can_pause: remote,
+                can_go_next: remote,
+                can_go_previous: remote,
+                can_seek: remote,
+            });
+            return;
+        }
         let current = self.queue.current();
         let has_selection = current.is_some() || !self.queue.is_empty();
         let track = current.map(|entry| {
@@ -3143,8 +3375,8 @@ impl AppUi {
         if self.closing {
             return;
         }
-        if !self.sync_remote {
-            self.playback_sync.mark_local_action();
+        if self.route_remote_transport("seek", json!(requested_ms.min(MAX_POSITION_MS))) {
+            return;
         }
         let Some(player) = self.player.as_ref() else {
             self.set_status("Start playback before seeking.", false);
@@ -4136,6 +4368,38 @@ impl crate::playback_sync::Transport for SyncTransport<'_> {
             None => {}
         }
     }
+
+    fn play_track(
+        &mut self,
+        tracks: &[crate::playback_sync::TransferTrack],
+        index: usize,
+        position_ms: Option<u64>,
+    ) {
+        // A play sent by a controller: the queue arrives as summaries and
+        // starts exactly like an out-of-queue search result does.
+        let queue: Vec<Track> = tracks
+            .iter()
+            .map(crate::playback_sync::TransferTrack::to_track)
+            .collect();
+        let started = self
+            .app
+            .queue
+            .replace_search(&queue, index)
+            .map(|entry| {
+                self.app.refresh_queue_view();
+                self.app.remember_selected(&entry.track);
+                self.app.begin_entry(&entry, true);
+            })
+            .is_some();
+        if started {
+            if let Some(position) = position_ms {
+                self.app.pending_transfer_seek = Some(position);
+            }
+        } else {
+            self.app
+                .set_status("That recording could not be started here.", true);
+        }
+    }
 }
 
 fn install_callbacks(
@@ -4450,12 +4714,9 @@ fn install_callbacks(
                 }
                 crate::library::Action::OpenPlaylist(id) => ui.open_playlist(&id),
                 crate::library::Action::Play(tracks, index) => {
-                    // Start the selected occurrence, preserving duplicate song positions.
-                    if let Some(entry) = ui.queue.replace_search(&tracks, index) {
-                        ui.remember_selected(&entry.track);
-                        ui.refresh_queue_view();
-                        ui.begin_entry(&entry, true);
-                    }
+                    // Start the selected occurrence, preserving duplicate song
+                    // positions — on the active device while mirroring one.
+                    ui.start_playback(&tracks, index);
                 }
                 crate::library::Action::Radio(track) => ui.start_song_radio(track),
                 crate::library::Action::FocusSearch => {
@@ -5177,19 +5438,45 @@ mod layout_tests {
     #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
     fn device_picker_lists_name_kind_and_playing_state() {
         gtk4::init().expect("GTK display");
-        let row = crate::playback_sync::device_row_content(&crate::playback_sync::DeviceRow {
-            id: "desktop-two".into(),
-            name: "Living Room".into(),
-            kind: "desktop".into(),
-            playing: true,
-            active: false,
-            track_title: Some("Test Song".into()),
-            position_ms: 0,
-        });
+        let row = crate::playback_sync::device_row_content(
+            &crate::playback_sync::DeviceRow {
+                id: "desktop-two".into(),
+                name: "Living Room".into(),
+                kind: "desktop".into(),
+                playing: true,
+                active: false,
+                track_title: Some("Test Song".into()),
+                position_ms: 0,
+            },
+            false,
+        );
         let mut labels = Vec::new();
         collect_labels(row.upcast_ref::<gtk4::Widget>(), &mut labels);
         assert!(labels.iter().any(|text| text.as_str() == "Living Room"));
         assert!(labels.iter().any(|text| text.as_str() == "desktop · Playing"));
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn the_local_device_row_is_the_listen_here_target() {
+        gtk4::init().expect("GTK display");
+        let row = crate::playback_sync::device_row_content(
+            &crate::playback_sync::DeviceRow {
+                id: "desktop-one".into(),
+                name: "Studio".into(),
+                kind: "desktop".into(),
+                playing: true,
+                active: false,
+                track_title: None,
+                position_ms: 0,
+            },
+            true,
+        );
+        let mut labels = Vec::new();
+        collect_labels(row.upcast_ref::<gtk4::Widget>(), &mut labels);
+        assert!(labels
+            .iter()
+            .any(|text| text.as_str() == "This device · Playing"));
     }
 
     fn collect_labels(widget: &gtk4::Widget, labels: &mut Vec<String>) {

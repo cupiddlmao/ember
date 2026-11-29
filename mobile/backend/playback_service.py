@@ -46,8 +46,10 @@ POST /v1/playback/command
     was never in the receiver's own queue:
         "track": {"id", "title", "artist"}
 
-    The caller's "trackId" is echoed unchanged; "track" is omitted when the
-    source device or its track is unknown.
+    The source's "track" summary is omitted when the source device or its
+    track is unknown; when it is present, "trackId" names that same recording
+    (what the receiver plays), which is what lets a device take playback over
+    to itself ("listen here") and still start the right song.
 
 GET /v1/playback/devices
     {"devices": [{"id", "name", "kind", "playing", "track", "positionMs",
@@ -146,11 +148,16 @@ def _track(value) -> dict | None:
     track_id = value.get("id")
     if not isinstance(track_id, str) or not VIDEO_ID.fullmatch(track_id):
         raise _invalid("invalid_track", "A canonical YouTube recording ID is required.")
-    return {
+    track = {
         "id": track_id,
         "title": _text(value.get("title"), MAX_TRACK_TEXT, "invalid_track", "Track title"),
         "artist": _text(value.get("artist"), MAX_TRACK_TEXT, "invalid_track", "Track artist"),
     }
+    # Optional, sent by clients so a mirror can show and seek a real progress
+    # bar; a summary without it keeps working.
+    if "durationMs" in value:
+        track["durationMs"] = _position(value["durationMs"])
+    return track
 
 
 def _position(value) -> int:
@@ -454,6 +461,10 @@ class PlaybackCoordinator:
                     )
                     if source.track is not None:
                         source_track = dict(source.track)
+                        # The source's recording is what the receiver plays,
+                        # so the id names it even when the caller's echo
+                        # named the caller's own track ("listen here").
+                        track_id = source_track["id"]
 
             signature = (action, value, track_id, position_ms, source_track)
             if playback.commands:

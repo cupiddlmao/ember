@@ -169,6 +169,37 @@ class PlaybackCoordinatorTests(unittest.TestCase):
         )
         self.assertFalse(idle["active"])
 
+    def test_transfer_stamps_the_source_recording_on_the_command(self):
+        # "Listen here": the caller names its OWN track, but the receiver must
+        # play what the source was playing, so the server stamps the source's
+        # recording id on the command.
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.clock.advance(1)
+        self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-two",
+                "value": None,
+                "trackId": "AAAAAAAAAAA",
+            }
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        self.assertEqual(command["trackId"], TRACK_ID)
+        self.assertEqual(command["track"]["id"], TRACK_ID)
+
+    def test_track_summaries_may_carry_a_duration_for_mirrors(self):
+        self.coordinator.heartbeat(
+            heartbeat_body("desktop-one", track={
+                "id": TRACK_ID,
+                "title": "Test Song",
+                "artist": "Test Artist",
+                "durationMs": 215_000,
+            })
+        )
+        listening = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["listening"]
+        self.assertEqual(listening["track"]["durationMs"], 215_000)
+
     def test_commands_drain_in_seq_order_only_for_their_device(self):
         self.coordinator.heartbeat(heartbeat_body("desktop-one"))
         self.coordinator.heartbeat(heartbeat_body("desktop-two"))
