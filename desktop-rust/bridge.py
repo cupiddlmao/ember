@@ -678,8 +678,8 @@ def main() -> int:
     except OSError:
         print("Checkout path is unavailable.", file=sys.stderr)
         return 2
-    if not (root / "music.py").is_file():
-        print("Checkout does not contain music.py.", file=sys.stderr)
+    if not (root / "core/music.py").is_file():
+        print("Checkout does not contain core/music.py.", file=sys.stderr)
         return 2
 
     global ROOT
