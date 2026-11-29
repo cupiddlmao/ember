@@ -4082,7 +4082,12 @@ impl crate::playback_sync::Transport for SyncTransport<'_> {
         self.app.set_volume(percent);
     }
 
-    fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>) {
+    fn transfer(
+        &mut self,
+        track_id: Option<&str>,
+        track: Option<&crate::playback_sync::TransferTrack>,
+        position_ms: Option<u64>,
+    ) {
         let mut restarted = false;
         if let Some(track_id) = track_id {
             let current = self
@@ -4090,12 +4095,30 @@ impl crate::playback_sync::Transport for SyncTransport<'_> {
                 .queue
                 .current()
                 .is_some_and(|entry| entry.track.id == track_id);
-            if !current
-                && let Some(entry) = self.app.queue.select_track(track_id) {
+            if !current {
+                if let Some(entry) = self.app.queue.select_track(track_id) {
                     self.app.refresh_queue_view();
                     self.app.begin_entry(&entry, true);
                     restarted = true;
+                } else if let Some(summary) = track.filter(|summary| summary.id == track_id) {
+                    // The receiving device never had this recording queued, so
+                    // the source's summary is the only copy of its metadata.
+                    // Start it exactly the way an out-of-queue search result
+                    // starts: replace the queue with it and begin that entry.
+                    if let Some(entry) = self.app.queue.replace_search(&[summary.to_track()], 0) {
+                        self.app.refresh_queue_view();
+                        self.app.begin_entry(&entry, true);
+                        restarted = true;
+                    }
+                } else {
+                    // An older server sends no summary: keep today's fallback
+                    // and say plainly that the requested track was not found.
+                    self.app.set_status(
+                        "Playback was transferred, but this device does not have that recording.",
+                        true,
+                    );
                 }
+            }
         }
         if !self.app.playback.wants_play() {
             self.app.toggle_play();
