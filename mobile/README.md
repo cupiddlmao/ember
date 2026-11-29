@@ -410,7 +410,10 @@ queue state, Spicy Lyrics, Apple Music lyrics, public hosting, and any fake
 login screen. Search remains public-catalog only, and playlists remain
 public/unlisted only. Song radio, Last.fm reporting and offline playlist
 downloads shipped: radio and Last.fm in 0.4.0, offline downloads in 0.5.0
-(device-verified 2026-11-25).
+(device-verified 2026-11-25). Requested next (2026-11-28): a playlist
+detail "Recommended" row — suggestions based on what is already in the
+playlist, with per-suggestion Add buttons and a Refresh action, desktop
+first; the backend's Last.fm recommendations query is the likely source.
 
 ## Offline playlist downloads (source, device-verified 2026-11-25)
 
