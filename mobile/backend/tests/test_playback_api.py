@@ -1,0 +1,442 @@
+"""Focused tests for the in-memory playback coordinator (no network access)."""
+from __future__ import annotations
+
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from mobile.backend.config import Settings
+from mobile.backend.http_api import create_server
+from mobile.backend.library_store import LibraryError
+from mobile.backend.playback_service import (
+    PLAYBACK_DEVICE_TTL,
+    PlaybackCoordinator,
+)
+
+TOKEN = "test-token-that-is-long-enough-1234"
+TRACK_ID = "dQw4w9WgXcQ"
+
+
+class FakeClock:
+    def __init__(self, now: float = 1_000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeLibrary:
+    """The playback routes must never touch durable library storage."""
+
+    def list(self):
+        return {"playlists": []}
+
+    def get(self, playlist_id):
+        raise LibraryError(404, "not_found", "Unknown playlist.")
+
+    def mutate(self, *_args):
+        raise LibraryError(405, "method_not_allowed", "Unsupported library method.")
+
+
+def heartbeat_body(device_id: str = "desktop-one", **overrides):
+    body = {
+        "device": {"id": device_id, "name": "Studio", "kind": "desktop"},
+        "track": {"id": TRACK_ID, "title": "Test Song", "artist": "Test Artist"},
+        "positionMs": 1234,
+        "playing": True,
+        "volume": 0.7,
+    }
+    body.update(overrides)
+    return body
+
+
+def command_body(action: str, target: str = "desktop-one", **overrides):
+    body = {"action": action, "target": target, "value": None}
+    body.update(overrides)
+    return body
+
+
+class PlaybackCoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.coordinator = PlaybackCoordinator(clock=self.clock)
+
+    def test_heartbeat_upserts_one_device_and_updates_its_state(self):
+        first = self.coordinator.heartbeat(heartbeat_body())
+        self.assertEqual(first, {"active": True, "commands": []})
+        self.coordinator.heartbeat(
+            heartbeat_body(positionMs=5000, playing=False, volume=0.25)
+        )
+        devices = self.coordinator.devices()["devices"]
+        self.assertEqual(len(devices), 1)
+        device = devices[0]
+        self.assertEqual(device["id"], "desktop-one")
+        self.assertEqual(device["name"], "Studio")
+        self.assertEqual(device["kind"], "desktop")
+        self.assertFalse(device["playing"])
+        self.assertEqual(device["positionMs"], 5000)
+        self.assertEqual(device["volume"], 0.25)
+        self.assertTrue(device["active"])
+        self.assertEqual(device["lastSeenAgeMs"], 0)
+
+    def test_devices_expire_after_ten_seconds_of_silence(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.clock.advance(PLAYBACK_DEVICE_TTL)
+        self.assertEqual(len(self.coordinator.devices()["devices"]), 1)
+        self.clock.advance(0.01)
+        self.assertEqual(self.coordinator.devices()["devices"], [])
+        # The next heartbeat starts a fresh session and becomes active.
+        response = self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        self.assertTrue(response["active"])
+
+    def test_an_expired_active_device_hands_active_to_a_live_one(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.clock.advance(5)
+        self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        self.clock.advance(6)
+        devices = self.coordinator.devices()["devices"]
+        self.assertEqual([device["id"] for device in devices], ["desktop-two"])
+        self.assertTrue(devices[0]["active"])
+        self.assertEqual(sum(device["active"] for device in devices), 1)
+
+    def test_claim_makes_a_heartbeat_take_the_session(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        claimed = self.coordinator.heartbeat(heartbeat_body("desktop-two", claim=True))
+        self.assertTrue(claimed["active"])
+        devices = self.coordinator.devices()["devices"]
+        active = [device["id"] for device in devices if device["active"]]
+        self.assertEqual(active, ["desktop-two"])
+
+    def test_commands_drain_in_seq_order_only_for_their_device(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        for body in (
+            command_body("play"),
+            command_body("volume", value=0.5),
+            command_body("seek", value=30_000),
+        ):
+            self.assertEqual(self.coordinator.command(body)["ok"], True)
+
+        first = self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.assertEqual([command["seq"] for command in first["commands"]], [1, 2, 3])
+        self.assertEqual(
+            [command["action"] for command in first["commands"]],
+            ["play", "volume", "seek"],
+        )
+        self.assertEqual(first["commands"][1]["value"], 0.5)
+        self.assertEqual(first["commands"][2]["value"], 30_000)
+
+        self.assertEqual(self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"], [])
+        self.assertEqual(self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"], [])
+
+    def test_a_repeated_pending_command_replaces_instead_of_queueing(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        first = self.coordinator.command(command_body("volume", value=0.4))
+        again = self.coordinator.command(command_body("volume", value=0.4))
+        self.assertEqual(first["seq"], again["seq"])
+        self.assertEqual(len(self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"]), 1)
+
+        # A different value is a genuinely new command.
+        self.assertEqual(self.coordinator.command(command_body("volume", value=0.5))["seq"], 2)
+        # After draining, the same command is new again rather than deduped.
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.assertEqual(self.coordinator.command(command_body("volume", value=0.5))["seq"], 3)
+
+    def test_transfer_switches_the_active_device_and_queues_its_command(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        self.assertFalse(self.coordinator.heartbeat(heartbeat_body("desktop-two"))["active"])
+
+        result = self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-two",
+                "value": None,
+                "trackId": TRACK_ID,
+            }
+        )
+        self.assertTrue(result["ok"])
+        response = self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        self.assertTrue(response["active"])
+        self.assertEqual(
+            response["commands"],
+            [{"seq": 1, "action": "transfer", "value": None, "trackId": TRACK_ID}],
+        )
+        devices = self.coordinator.devices()["devices"]
+        active = [device["id"] for device in devices if device["active"]]
+        self.assertEqual(active, ["desktop-two"])
+
+    def test_unknown_device_id_shapes_and_actions_are_rejected(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        cases = [
+            ({"action": "play", "target": "short", "value": None}, "invalid_target"),
+            ({"action": "explode", "target": "desktop-one"}, "invalid_action"),
+            ({"action": "play", "target": "desktop-one", "value": 1}, "invalid_value"),
+            ({"action": "volume", "target": "desktop-one", "value": 2}, "invalid_volume"),
+            ({"action": "seek", "target": "desktop-one", "value": -1}, "invalid_position"),
+            ({"action": "play", "target": "desktop-one", "trackId": "short"}, "invalid_track"),
+        ]
+        for body, code in cases:
+            with self.assertRaises(LibraryError) as caught:
+                self.coordinator.command(body)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(caught.exception.status, 400)
+
+        with self.assertRaises(LibraryError) as caught:
+            self.coordinator.command(command_body("play", target="missing-device"))
+        self.assertEqual((caught.exception.status, caught.exception.code), (404, "not_found"))
+
+    def test_heartbeat_validation_rejects_out_of_range_fields(self):
+        cases = [
+            (heartbeat_body(device={"id": "abc", "name": "A", "kind": "desktop"}), "invalid_device"),
+            (heartbeat_body(device={"id": "desktop-one", "name": "", "kind": "desktop"}), "invalid_device"),
+            (heartbeat_body(device={"id": "desktop-one", "name": "A" * 101, "kind": "desktop"}), "invalid_device"),
+            (heartbeat_body(device={"id": "desktop-one", "name": "A", "kind": "k" * 21}), "invalid_device"),
+            (heartbeat_body(track={"id": "short", "title": "T", "artist": "A"}), "invalid_track"),
+            (heartbeat_body(track={"id": TRACK_ID, "title": "", "artist": "A"}), "invalid_track"),
+            (heartbeat_body(positionMs=-1), "invalid_position"),
+            (heartbeat_body(positionMs=86_400_001), "invalid_position"),
+            (heartbeat_body(positionMs=1.5), "invalid_position"),
+            (heartbeat_body(playing="yes"), "invalid_playing"),
+            (heartbeat_body(volume=1.5), "invalid_volume"),
+            (heartbeat_body(volume=True), "invalid_volume"),
+            (heartbeat_body(claim="yes"), "invalid_claim"),
+        ]
+        for body, code in cases:
+            with self.assertRaises(LibraryError) as caught:
+                self.coordinator.heartbeat(body)
+            self.assertEqual((caught.exception.status, caught.exception.code), (400, code))
+        self.assertEqual(self.coordinator.devices()["devices"], [])
+
+    def test_a_null_track_clears_the_now_playing_state(self):
+        self.coordinator.heartbeat(heartbeat_body())
+        self.coordinator.heartbeat(heartbeat_body(track=None, playing=False))
+        device = self.coordinator.devices()["devices"][0]
+        self.assertIsNone(device["track"])
+        self.assertFalse(device["playing"])
+
+
+class PlaybackApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        settings = Settings(
+            token=TOKEN,
+            cache_dir=root / "cache",
+            library_dir=root / "library",
+            cache_max_bytes=8 * 1024 * 1024,
+            max_audio_bytes=4 * 1024 * 1024,
+            rate_limit_per_minute=1000,
+        )
+        self.clock = FakeClock()
+        self.coordinator = PlaybackCoordinator(clock=self.clock)
+        self.server = create_server(
+            settings,
+            service=object(),
+            address=("127.0.0.1", 0),
+            playlists=object(),
+            lyrics=object(),
+            library=FakeLibrary(),
+            playback=self.coordinator,
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+        self.port = self.server.server_address[1]
+
+    def _stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def request(self, path, token=TOKEN, method="GET", body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            body = json.dumps(body)
+            headers["Content-Type"] = "application/json"
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def error_code(self, body):
+        return json.loads(body)["error"]["code"]
+
+    def test_every_playback_route_requires_the_bearer_key(self):
+        for path, method, body in (
+            ("/v1/playback/heartbeat", "POST", heartbeat_body()),
+            ("/v1/playback/command", "POST", command_body("play")),
+            ("/v1/playback/devices", "GET", None),
+        ):
+            status, raw = self.request(path, token=None, method=method, body=body)
+            self.assertEqual(status, 401, path)
+            self.assertEqual(self.error_code(raw), "unauthorized")
+        self.assertEqual(self.coordinator.devices()["devices"], [])
+
+    def test_heartbeat_lists_the_device_and_returns_its_commands(self):
+        status, raw = self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {"active": True, "commands": []})
+
+        status, raw = self.request("/v1/playback/devices")
+        self.assertEqual(status, 200)
+        devices = json.loads(raw)["devices"]
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(
+            set(devices[0]),
+            {
+                "id", "name", "kind", "playing", "track", "positionMs",
+                "volume", "active", "lastSeenAgeMs",
+            },
+        )
+        self.assertEqual(devices[0]["track"]["artist"], "Test Artist")
+
+    def test_command_queue_is_drained_in_order_for_the_target_only(self):
+        self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-one"))
+        self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-two"))
+
+        for body in (
+            command_body("play", target="desktop-one"),
+            command_body("volume", target="desktop-one", value=0.5),
+            command_body("next", target="desktop-one"),
+        ):
+            status, raw = self.request("/v1/playback/command", method="POST", body=body)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-one")
+        )
+        commands = json.loads(raw)["commands"]
+        self.assertEqual([command["seq"] for command in commands], [1, 2, 3])
+        self.assertEqual([command["action"] for command in commands], ["play", "volume", "next"])
+
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-one")
+        )
+        self.assertEqual(json.loads(raw)["commands"], [])
+
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-two")
+        )
+        self.assertEqual(json.loads(raw)["commands"], [])
+
+    def test_validation_failures_use_the_house_error_shape(self):
+        self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body())
+        cases = [
+            ("/v1/playback/heartbeat", heartbeat_body(volume=2.0), "invalid_volume"),
+            ("/v1/playback/heartbeat", heartbeat_body(positionMs=-5), "invalid_position"),
+            ("/v1/playback/heartbeat", {"device": {"id": "tiny"}}, "invalid_device"),
+            ("/v1/playback/command", command_body("play", target="short"), "invalid_target"),
+            ("/v1/playback/command", command_body("rumble"), "invalid_action"),
+            ("/v1/playback/command", command_body("play", value=2), "invalid_value"),
+            ("/v1/playback/command", command_body("volume"), "invalid_volume"),
+            ("/v1/playback/command", command_body("seek", value=86_400_001), "invalid_position"),
+        ]
+        for path, body, code in cases:
+            status, raw = self.request(path, method="POST", body=body)
+            self.assertEqual(status, 400, (path, body))
+            payload = json.loads(raw)["error"]
+            self.assertEqual(payload["code"], code)
+            self.assertTrue(payload["message"])
+
+        status, raw = self.request("/v1/playback/command", method="POST", body=[])
+        self.assertEqual(status, 400)
+        self.assertEqual(self.error_code(raw), "invalid_body")
+
+        status, raw = self.request(
+            "/v1/playback/command",
+            method="POST",
+            body=command_body("play", target="missing-device"),
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(self.error_code(raw), "not_found")
+
+    def test_exactly_one_device_is_active_and_transfer_moves_it(self):
+        self.request(
+            "/v1/playback/heartbeat",
+            method="POST",
+            body=heartbeat_body("desktop-one", device={"id": "desktop-one", "name": "Alpha", "kind": "desktop"}),
+        )
+        self.request(
+            "/v1/playback/heartbeat",
+            method="POST",
+            body=heartbeat_body("desktop-two", device={"id": "desktop-two", "name": "Beta", "kind": "desktop"}),
+        )
+        devices = json.loads(self.request("/v1/playback/devices")[1])["devices"]
+        self.assertEqual([device["id"] for device in devices], ["desktop-one", "desktop-two"])
+        self.assertEqual([device["active"] for device in devices], [True, False])
+
+        status, raw = self.request(
+            "/v1/playback/command",
+            method="POST",
+            body={"action": "transfer", "target": "desktop-two", "value": None, "trackId": TRACK_ID},
+        )
+        self.assertEqual(status, 200)
+
+        devices = json.loads(self.request("/v1/playback/devices")[1])["devices"]
+        self.assertEqual([device["active"] for device in devices], [False, True])
+        self.assertEqual(sum(device["active"] for device in devices), 1)
+
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-one")
+        )
+        self.assertFalse(json.loads(raw)["active"])
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-two")
+        )
+        payload = json.loads(raw)
+        self.assertTrue(payload["active"])
+        self.assertEqual(payload["commands"][0]["action"], "transfer")
+        self.assertEqual(payload["commands"][0]["trackId"], TRACK_ID)
+
+    def test_expired_devices_disappear_and_the_session_restarts(self):
+        self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-one"))
+        self.clock.advance(PLAYBACK_DEVICE_TTL + 0.01)
+        self.assertEqual(json.loads(self.request("/v1/playback/devices")[1])["devices"], [])
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-two")
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["active"])
+
+    def test_playback_bodies_are_bounded_and_methods_are_enforced(self):
+        oversized = heartbeat_body(device={"id": "desktop-one", "name": "N" * 9000, "kind": "desktop"})
+        status, raw = self.request("/v1/playback/heartbeat", method="POST", body=oversized)
+        self.assertEqual(status, 413)
+        self.assertEqual(self.error_code(raw), "body_too_large")
+
+        self.assertEqual(self.request("/v1/playback/heartbeat")[0], 405)
+        self.assertEqual(self.request("/v1/playback/command")[0], 405)
+        self.assertEqual(self.request("/v1/playback/devices", method="POST", body={})[0], 405)
+        self.assertEqual(self.request("/v1/playback/nope")[0], 404)
+
+    def test_devices_response_is_not_cacheable(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(
+                "GET", "/v1/playback/devices", headers={"Authorization": "Bearer " + TOKEN}
+            )
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            response.read()
+        finally:
+            connection.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
