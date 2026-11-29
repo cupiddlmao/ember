@@ -1608,10 +1608,17 @@ button.playlist-nav-row.selected .playlist-nav-meta {
   background-color: @raised;
 }
 
-/* The page hero is a square of album art, so its surface keeps square corners
-   even though the same class rounds a rail card. */
+/* The hero's SquareCover clips the whole collage to one 10 px radius (the same
+   COVER_RADIUS as a rail card), so the inner surface and fallback stay square
+   and cannot draw a second, mismatched corner inside that clip. */
 .hero-cover .playlist-cover,
 .hero-cover .playlist-cover-fallback {
+  border-radius: 0;
+}
+
+/* Collage tiles are cropped by the shared outer clip; rounding each picture
+   carved a notch out of every inner corner and left dark gaps at the seams. */
+.playlist-cover .cover-picture {
   border-radius: 0;
 }
 
@@ -1722,13 +1729,13 @@ button.playlist-nav-row.selected .playlist-nav-meta {
 
 .playlist-hero {
   background: transparent;
-  padding: 12px 0 0;
+  padding: 8px 0 0;
 }
 
 .hero-cover {
   min-width: 200px;
   min-height: 200px;
-  border-radius: 0;
+  border-radius: 10px;
   background: transparent;
 }
 
@@ -1737,6 +1744,9 @@ button.playlist-nav-row.selected .playlist-nav-meta {
   min-height: 160px;
 }
 
+/* One gap between collage and text. The block itself is valign Center in
+   library.rs, so the title, meta line and actions sit against the collage's
+   middle rather than hanging off its top edge. */
 .playlist-hero-info {
   margin-left: 20px;
 }
