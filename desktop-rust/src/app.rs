@@ -283,6 +283,11 @@ fn activate(application: &gtk4::Application) {
         progress_time: player.progress_time,
         now_playing: player.now_playing,
         volume_box: player.volume_box,
+        devices_button: player.devices_button,
+        devices_popover: player.devices_popover,
+        devices_list: player.devices_list,
+        playback_sync: crate::playback_sync::PlaybackSync::new(),
+        sync_remote: false,
         titlebar: player.titlebar,
         compact: Cell::new(false),
         progress_suppress,
@@ -850,6 +855,9 @@ struct PlayerParts {
     previous_button: gtk4::Button,
     next_button: gtk4::Button,
     volume_scale: gtk4::Scale,
+    devices_button: gtk4::MenuButton,
+    devices_popover: gtk4::Popover,
+    devices_list: gtk4::Box,
     queue_toggle: gtk4::Button,
     lyrics_toggle: gtk4::Button,
     artwork: ArtworkSlot,
@@ -923,11 +931,27 @@ fn build_player_bar() -> PlayerParts {
     volume_box.set_valign(gtk4::Align::Center);
     volume_box.append(&volume_icon);
     volume_box.append(&volume_scale);
+    let devices_list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    devices_list.set_size_request(240, -1);
+    let devices_popover = gtk4::Popover::new();
+    devices_popover.set_has_arrow(false);
+    devices_popover.set_child(Some(&devices_list));
+    let devices_button = gtk4::MenuButton::new();
+    let devices_icon = gtk4::Image::from_icon_name("computer-symbolic");
+    devices_icon.set_pixel_size(15);
+    devices_icon.add_css_class("player-icon");
+    devices_button.set_child(Some(&devices_icon));
+    devices_button.set_popover(Some(&devices_popover));
+    devices_button.add_css_class("icon-button");
+    devices_button.set_tooltip_text(Some("Play on another device"));
+    set_accessible_label(&devices_button, "Play on another device");
+    devices_button.set_visible(false);
     let lyrics_toggle = icon_button("lyrics-symbolic", "Lyrics");
     lyrics_toggle.add_css_class("top-action");
     let queue_toggle = icon_button("view-list-symbolic", "Queue");
     queue_toggle.add_css_class("top-action");
     utility.append(&volume_box);
+    utility.append(&devices_button);
     let utility_gap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     utility_gap.set_size_request(3, -1);
     utility.append(&utility_gap);
@@ -966,6 +990,9 @@ fn build_player_bar() -> PlayerParts {
         previous_button,
         next_button,
         volume_scale,
+        devices_button,
+        devices_popover,
+        devices_list,
         queue_toggle,
         lyrics_toggle,
         artwork,
@@ -1618,6 +1645,12 @@ struct AppUi {
     progress_time: gtk4::Label,
     now_playing: gtk4::Box,
     volume_box: gtk4::Box,
+    devices_button: gtk4::MenuButton,
+    devices_popover: gtk4::Popover,
+    devices_list: gtk4::Box,
+    playback_sync: crate::playback_sync::PlaybackSync,
+    /// True while applying remote commands, so they never claim the session.
+    sync_remote: bool,
     titlebar: crate::responsive::ResponsiveBar,
     compact: Cell<bool>,
     progress_suppress: Rc<Cell<bool>>,
@@ -1988,6 +2021,9 @@ impl AppUi {
         if self.closing {
             return;
         }
+        if !self.sync_remote {
+            self.playback_sync.mark_local_action();
+        }
         self.player = None;
         self.prepared = None;
         self.update_now_playing_labels();
@@ -2131,6 +2167,9 @@ impl AppUi {
         if self.closing {
             return;
         }
+        if !self.sync_remote {
+            self.playback_sync.mark_local_action();
+        }
         if self.queue.current().is_none() {
             if self.queue.next_index().is_some() {
                 if let Some(entry) = self.queue.select_index(0) {
@@ -2240,6 +2279,9 @@ impl AppUi {
         if self.closing {
             return;
         }
+        if !self.sync_remote {
+            self.playback_sync.mark_local_action();
+        }
         if self.queue.current().is_none() {
             if let Some(entry) = self.queue.select_index(0) {
                 self.refresh_queue_view();
@@ -2262,6 +2304,9 @@ impl AppUi {
     fn previous_track(&mut self) {
         if self.closing {
             return;
+        }
+        if !self.sync_remote {
+            self.playback_sync.mark_local_action();
         }
         if self.queue.current().is_none() {
             if let Some(entry) = self.queue.select_index(0) {
@@ -2517,6 +2562,9 @@ impl AppUi {
     }
 
     fn set_volume(&mut self, volume: f64) {
+        if !self.sync_remote {
+            self.playback_sync.mark_local_action();
+        }
         // This is a slider position, not an amplitude. The player applies the
         // perceptual curve, and MPRIS reports the position unchanged.
         self.volume = volume.clamp(0.0, 100.0);
@@ -2635,6 +2683,209 @@ impl AppUi {
             bridge,
         );
         self.refresh_lastfm_label();
+    }
+
+    /// Heartbeat and device discovery both run on the GTK main loop. The async
+    /// helpers each send one request and never block a callback or the player.
+    fn tick_playback_sync(&mut self) {
+        if self.closing {
+            return;
+        }
+        let now = Instant::now();
+        if !self.playback_sync.devices_inflight && self.playback_sync.heartbeat_due(now) {
+            self.send_playback_heartbeat();
+        }
+        if !self.playback_sync.inflight && self.playback_sync.devices_due(now) {
+            self.refresh_devices(false);
+        }
+    }
+
+    fn send_playback_heartbeat(&mut self) {
+        let now = Instant::now();
+        if self.playback_sync.devices_inflight || !self.playback_sync.heartbeat_due(now) {
+            return;
+        }
+        self.playback_sync.begin_heartbeat(now);
+        if !crate::playback_sync::configured() {
+            self.playback_sync.finish_heartbeat(false);
+            self.update_devices_button();
+            return;
+        }
+        let track = self.queue.current().map(|entry| entry.track.clone());
+        let position = self
+            .player
+            .as_ref()
+            .and_then(Player::position_ms)
+            .unwrap_or(0);
+        let playing = self.playback.is_playing()
+            && self.player.as_ref().is_some_and(Player::actually_playing);
+        let volume = self.volume / 100.0;
+        let claim = self.playback_sync.take_claim();
+        let body = crate::playback_sync::heartbeat_body(
+            self.playback_sync.identity(),
+            track.as_ref(),
+            position,
+            playing,
+            volume,
+            claim,
+        );
+        let weak = self.self_weak.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = crate::playback_sync::heartbeat(&body).await;
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut ui = app.borrow_mut();
+            if ui.closing {
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    ui.playback_sync.finish_heartbeat(true);
+                    if let Ok(heartbeat) = crate::playback_sync::parse_heartbeat(&value) {
+                        let update = ui.playback_sync.observe_heartbeat(heartbeat);
+                        if update.change == crate::playback_sync::ActiveChange::Lost {
+                            // Transferring away silences this device, like
+                            // Spotify pausing the source device.
+                            ui.pause_from_sync();
+                        }
+                        for command in update.commands {
+                            ui.apply_sync_command(command);
+                        }
+                    }
+                    ui.update_devices_button();
+                }
+                Err(_) => {
+                    ui.playback_sync.finish_heartbeat(false);
+                    ui.update_devices_button();
+                }
+            }
+        });
+    }
+
+    fn refresh_devices(&mut self, opened: bool) {
+        if self.closing || self.playback_sync.inflight || self.playback_sync.devices_inflight {
+            return;
+        }
+        self.playback_sync.begin_devices(Instant::now());
+        if !crate::playback_sync::configured() {
+            self.playback_sync.finish_devices(false);
+            self.update_devices_button();
+            return;
+        }
+        let weak = self.self_weak.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = crate::playback_sync::devices().await;
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut ui = app.borrow_mut();
+            if ui.closing {
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    if let Ok(rows) = crate::playback_sync::parse_devices(&value) {
+                        ui.playback_sync.set_devices(rows);
+                    }
+                    ui.playback_sync.finish_devices(true);
+                    ui.update_devices_button();
+                    if opened || ui.devices_popover.is_visible() {
+                        ui.render_devices();
+                    }
+                }
+                Err(_) => {
+                    ui.playback_sync.finish_devices(false);
+                    ui.update_devices_button();
+                }
+            }
+        });
+    }
+
+    fn update_devices_button(&self) {
+        self.devices_button.set_visible(
+            self.playback_sync.reachable && self.playback_sync.has_other_devices(),
+        );
+    }
+
+    fn render_devices(&self) {
+        while let Some(child) = self.devices_list.first_child() {
+            self.devices_list.remove(&child);
+        }
+        let others: Vec<crate::playback_sync::DeviceRow> =
+            self.playback_sync.other_devices().cloned().collect();
+        if others.is_empty() {
+            let empty = label("No other devices are online", "device-empty");
+            empty.set_margin_top(8);
+            empty.set_margin_bottom(8);
+            empty.set_margin_start(10);
+            empty.set_margin_end(10);
+            self.devices_list.append(&empty);
+            return;
+        }
+        for device in others {
+            let button = gtk4::Button::new();
+            button.add_css_class("device-row");
+            button.set_child(Some(&crate::playback_sync::device_row_content(&device)));
+            button.set_sensitive(!device.active);
+            let weak = self.self_weak.clone();
+            let id = device.id.clone();
+            button.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.borrow_mut().transfer_to(&id);
+                }
+            });
+            self.devices_list.append(&button);
+        }
+    }
+
+    fn transfer_to(&mut self, device_id: &str) {
+        if self.closing || device_id == self.playback_sync.identity().id {
+            return;
+        }
+        let track_id = self.queue.current().map(|entry| entry.track.id.clone());
+        self.devices_popover.popdown();
+        let weak = self.self_weak.clone();
+        let target = device_id.to_owned();
+        glib::MainContext::default().spawn_local(async move {
+            let result = crate::playback_sync::transfer_to(&target, track_id.as_deref()).await;
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut ui = app.borrow_mut();
+            if ui.closing {
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    ui.pause_from_sync();
+                    ui.refresh_devices(false);
+                }
+                Err(message) => {
+                    ui.set_status(&format!("Could not transfer playback. {message}"), true)
+                }
+            }
+        });
+    }
+
+    fn apply_sync_command(&mut self, command: crate::playback_sync::Command) {
+        if self.closing {
+            return;
+        }
+        self.sync_remote = true;
+        {
+            let mut transport = SyncTransport { app: self };
+            crate::playback_sync::apply(&command, &mut transport);
+        }
+        self.sync_remote = false;
+    }
+
+    fn pause_from_sync(&mut self) {
+        self.sync_remote = true;
+        if self.playback.wants_play() {
+            self.toggle_play();
+        }
+        self.sync_remote = false;
     }
 
     fn refresh_lastfm_label(&self) {
@@ -2876,6 +3127,9 @@ impl AppUi {
     fn seek_to_ms(&mut self, requested_ms: u64) {
         if self.closing {
             return;
+        }
+        if !self.sync_remote {
+            self.playback_sync.mark_local_action();
         }
         let Some(player) = self.player.as_ref() else {
             self.set_status("Start playback before seeking.", false);
@@ -3770,6 +4024,68 @@ impl AppUi {
     }
 }
 
+/// Applies remote commands to the real Player and Queue. Everything runs on
+/// the GTK main loop, so this is the same path the local transport buttons use.
+struct SyncTransport<'a> {
+    app: &'a mut AppUi,
+}
+
+impl crate::playback_sync::Transport for SyncTransport<'_> {
+    fn is_playing(&self) -> bool {
+        self.app.playback.wants_play()
+    }
+
+    fn play(&mut self) {
+        if !self.app.playback.wants_play() {
+            self.app.toggle_play();
+        }
+    }
+
+    fn pause(&mut self) {
+        if self.app.playback.wants_play() {
+            self.app.toggle_play();
+        }
+    }
+
+    fn next(&mut self) {
+        self.app.next_track();
+    }
+
+    fn previous(&mut self) {
+        self.app.previous_track();
+    }
+
+    fn seek(&mut self, position_ms: u64) {
+        self.app.seek_to_ms(position_ms);
+    }
+
+    fn set_volume(&mut self, position: f64) {
+        let percent = (position * 100.0).clamp(0.0, 100.0);
+        let previous = self.app.volume_suppress.replace(true);
+        self.app.volume_scale.set_value(percent);
+        self.app.volume_suppress.set(previous);
+        self.app.set_volume(percent);
+    }
+
+    fn transfer(&mut self, track_id: Option<&str>) {
+        if let Some(track_id) = track_id {
+            let current = self
+                .app
+                .queue
+                .current()
+                .is_some_and(|entry| entry.track.id == track_id);
+            if !current
+                && let Some(entry) = self.app.queue.select_track(track_id) {
+                    self.app.refresh_queue_view();
+                    self.app.begin_entry(&entry, true);
+                }
+        }
+        if !self.app.playback.wants_play() {
+            self.app.toggle_play();
+        }
+    }
+}
+
 fn install_callbacks(
     ui: &Rc<RefCell<AppUi>>,
     rx: mpsc::Receiver<JobResult>,
@@ -3884,6 +4200,15 @@ fn install_callbacks(
                 app.borrow_mut().set_volume(scale.value());
             }
         });
+
+    let weak = Rc::downgrade(ui);
+    ui.borrow().devices_popover.connect_show(move |_| {
+        if let Some(app) = weak.upgrade() {
+            let mut app = app.borrow_mut();
+            app.render_devices();
+            app.refresh_devices(true);
+        }
+    });
 
     let weak = Rc::downgrade(ui);
     ui.borrow().queue_toggle.connect_clicked(move |_| {
@@ -4105,6 +4430,7 @@ fn install_callbacks(
         app.borrow_mut().tick_lyrics();
         app.borrow_mut().tick_progress();
         app.borrow_mut().tick_lastfm();
+        app.borrow_mut().tick_playback_sync();
         if app.borrow().closing {
             glib::ControlFlow::Break
         } else {
@@ -4793,5 +5119,35 @@ mod layout_tests {
         );
 
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn device_picker_lists_name_kind_and_playing_state() {
+        gtk4::init().expect("GTK display");
+        let row = crate::playback_sync::device_row_content(&crate::playback_sync::DeviceRow {
+            id: "desktop-two".into(),
+            name: "Living Room".into(),
+            kind: "desktop".into(),
+            playing: true,
+            active: false,
+            track_title: Some("Test Song".into()),
+            position_ms: 0,
+        });
+        let mut labels = Vec::new();
+        collect_labels(row.upcast_ref::<gtk4::Widget>(), &mut labels);
+        assert!(labels.iter().any(|text| text.as_str() == "Living Room"));
+        assert!(labels.iter().any(|text| text.as_str() == "desktop · Playing"));
+    }
+
+    fn collect_labels(widget: &gtk4::Widget, labels: &mut Vec<String>) {
+        if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+            labels.push(label.text().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            collect_labels(&widget, labels);
+            child = widget.next_sibling();
+        }
     }
 }

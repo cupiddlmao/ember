@@ -14,6 +14,7 @@ mod motion;
 mod mpris;
 mod notice;
 mod playback;
+mod playback_sync;
 mod player;
 mod queue;
 mod responsive;

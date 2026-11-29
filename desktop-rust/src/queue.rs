@@ -100,6 +100,18 @@ impl Queue {
         self.entries.get(index).cloned()
     }
 
+    /// Selects the first occurrence of a recording by id. A transfer command
+    /// names a track rather than a queue position, so the receiving device
+    /// looks it up in its own queue.
+    pub fn select_track(&mut self, track_id: &str) -> Option<QueueEntry> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.track.id == track_id)?;
+        self.current = Some(index);
+        self.entries.get(index).cloned()
+    }
+
     pub fn next_index(&self) -> Option<usize> {
         match self.current {
             Some(index) if index + 1 < self.entries.len() => Some(index + 1),
