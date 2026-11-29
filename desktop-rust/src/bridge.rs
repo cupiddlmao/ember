@@ -80,6 +80,7 @@ pub enum JobKind {
     Lyrics,
     Cache,
     Library,
+    Recommendations,
     LastFm,
     CsvImport,
 }
@@ -91,6 +92,7 @@ pub enum BridgePayload {
     Lyrics(LyricsData),
     Cache { cleared: bool },
     Library(crate::library::LibraryState),
+    Recommendations(crate::library::LibraryState),
     LastFm(Value),
     CsvImport {
         messages: Vec<String>,
@@ -123,6 +125,18 @@ pub fn normalize_query(raw: &str) -> Result<String, BridgeError> {
         ));
     }
     Ok(query.to_owned())
+}
+
+/// A playlist identifier as the library command accepts it.
+fn playlist_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if [8, 13, 18, 23].contains(&index) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
 }
 
 pub fn sanitize_message(value: &str) -> String {
@@ -651,6 +665,7 @@ impl Worker {
             JobKind::Lyrics => "ember-bridge-lyrics",
             JobKind::Cache => "ember-bridge-cache",
             JobKind::Library => "ember-bridge-library",
+            JobKind::Recommendations => "ember-bridge-recommendations",
             JobKind::LastFm => "ember-bridge-lastfm",
             JobKind::CsvImport => "ember-bridge-csv-import",
         };
@@ -754,6 +769,19 @@ fn worker_loop(
                         .map_err(|_| BridgeError::invalid_response())
                         .map(BridgePayload::Library)
                 }),
+                JobKind::Recommendations => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    let state: crate::library::LibraryState = serde_json::from_value(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())?;
+                    state
+                        .validate()
+                        .map_err(|_| BridgeError::invalid_response())
+                        .map(BridgePayload::Recommendations)
+                }),
                 JobKind::Cache => parse_envelope(&bytes).and_then(|envelope| {
                     if envelope.ok {
                         Ok(BridgePayload::Cache {
@@ -805,6 +833,7 @@ pub struct BridgeService {
     lyrics: WorkerControl,
     cache: WorkerControl,
     library: WorkerControl,
+    recommendations: WorkerControl,
     lastfm: WorkerControl,
     csv_import: WorkerControl,
     shutdown: Arc<AtomicBool>,
@@ -878,9 +907,11 @@ impl BridgeService {
                 return Err(error);
             }
         };
-        let lastfm = match Worker::spawn(
+        // Recommendations get their own worker and process slot: submitting a
+        // suggestion lookup must not cancel the load or save running beside it.
+        let recommendations = match Worker::spawn(
             config.clone(),
-            JobKind::LastFm,
+            JobKind::Recommendations,
             tx.clone(),
             Arc::clone(&shutdown),
         ) {
@@ -895,6 +926,24 @@ impl BridgeService {
                 return Err(error);
             }
         };
+        let lastfm = match Worker::spawn(
+            config.clone(),
+            JobKind::LastFm,
+            tx.clone(),
+            Arc::clone(&shutdown),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                return Err(error);
+            }
+        };
         let csv_import = match Worker::spawn(config, JobKind::CsvImport, tx, Arc::clone(&shutdown)) {
             Ok(worker) => worker,
             Err(error) => {
@@ -904,6 +953,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                recommendations.cancel();
                 lastfm.cancel();
                 return Err(error);
             }
@@ -914,6 +964,7 @@ impl BridgeService {
             lyrics,
             cache,
             library,
+            recommendations,
             lastfm,
             csv_import,
             shutdown,
@@ -972,6 +1023,29 @@ impl BridgeService {
         self.library.submit(QueuedJob {
             seq,
             request: QueuedRequest::Library(command),
+        });
+        Ok(seq)
+    }
+
+    /// Fetch one playlist's suggestions on the recommendations worker.
+    ///
+    /// This is deliberately not `submit_library`: the library worker replaces
+    /// whatever it is running, so a suggestion refresh there would cancel the
+    /// playlist load it follows.
+    pub fn submit_recommendations(&self, id: &str) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        if !playlist_id(id) {
+            return Err(BridgeError::new("input", "Invalid playlist identifier."));
+        }
+        let seq = self.next();
+        self.recommendations.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Library(serde_json::json!({
+                "operation": "recommendations",
+                "id": id,
+            })),
         });
         Ok(seq)
     }
@@ -1039,6 +1113,7 @@ impl BridgeService {
         self.lyrics.cancel();
         self.cache.cancel();
         self.library.cancel();
+        self.recommendations.cancel();
         self.lastfm.cancel();
     }
 
@@ -1131,6 +1206,15 @@ mod tests {
             let error = decode_search(raw.as_bytes()).expect_err("must be an error");
             assert_eq!(error.code(), code);
         }
+    }
+
+    #[test]
+    fn recommendation_requests_accept_only_canonical_playlist_ids() {
+        assert!(playlist_id("11111111-2222-4333-8444-555555555555"));
+        assert!(!playlist_id("11111111-2222-4333-8444-55555555555"));
+        assert!(!playlist_id("11111111-2222-4333-8444-5555555555555"));
+        assert!(!playlist_id("ZZZZZZZZ-2222-4333-8444-555555555555"));
+        assert!(!playlist_id("11111111-2222-4333-8444-55555555555\n"));
     }
 
     #[test]
