@@ -2501,6 +2501,8 @@ impl AppUi {
     }
 
     fn set_volume(&mut self, volume: f64) {
+        // This is a slider position, not an amplitude. The player applies the
+        // perceptual curve, and MPRIS reports the position unchanged.
         self.volume = volume.clamp(0.0, 100.0);
         if let Some(player) = self.player.as_ref() {
             player.set_volume(self.volume / 100.0);
