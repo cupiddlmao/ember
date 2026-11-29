@@ -23,6 +23,14 @@ POST /v1/playback/command
                       latency compensation, clamped to >= 0 and one day;
                       omitted when no live source device is known.
 
+    When the source device's last heartbeat named a track, a transfer also
+    carries that track's summary so the receiver can start it even though it
+    was never in the receiver's own queue:
+        "track": {"id", "title", "artist"}
+
+    The caller's "trackId" is echoed unchanged; "track" is omitted when the
+    source device or its track is unknown.
+
 GET /v1/playback/devices
     {"devices": [{"id", "name", "kind", "playing", "track", "positionMs",
                   "volume", "active", "lastSeenAgeMs"}]}
@@ -290,10 +298,14 @@ class PlaybackCoordinator:
             if playback is None:
                 raise LibraryError(404, "not_found", "That device is not connected.")
             position_ms = None
+            source_track = None
             if action == "transfer":
                 # The source is whoever was active before the handoff; its last
                 # heartbeat is the only position the server knows, so the
-                # receiver can resume instead of restarting from zero.
+                # receiver can resume instead of restarting from zero. That
+                # heartbeat is also the only copy of the track's metadata, and
+                # a receiver without the recording in its queue needs it to
+                # start playback at all.
                 source = self._devices.get(self._active) if self._active else None
                 self._active = target
                 if source is not None and source.id != target:
@@ -301,8 +313,10 @@ class PlaybackCoordinator:
                         MAX_POSITION_MS,
                         max(0, source.position_ms + TRANSFER_LATENCY_MS),
                     )
+                    if source.track is not None:
+                        source_track = dict(source.track)
 
-            signature = (action, value, track_id, position_ms)
+            signature = (action, value, track_id, position_ms, source_track)
             if playback.commands:
                 previous = playback.commands[-1]
                 if (
@@ -310,6 +324,7 @@ class PlaybackCoordinator:
                     previous["value"],
                     previous["trackId"],
                     previous.get("positionMs"),
+                    previous.get("track"),
                 ) == signature:
                     # A repeat of the command still sitting at the tail replaces
                     # it rather than growing the queue (volume scratch, etc.).
@@ -329,6 +344,8 @@ class PlaybackCoordinator:
             }
             if position_ms is not None:
                 command["positionMs"] = position_ms
+            if source_track is not None:
+                command["track"] = source_track
             playback.commands.append(command)
             self._condition.notify_all()
             return {"ok": True, "seq": playback.seq}

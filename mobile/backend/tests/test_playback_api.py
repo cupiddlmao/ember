@@ -175,6 +175,11 @@ class PlaybackCoordinatorTests(unittest.TestCase):
                     "value": None,
                     "trackId": TRACK_ID,
                     "positionMs": 1534,
+                    "track": {
+                        "id": TRACK_ID,
+                        "title": "Test Song",
+                        "artist": "Test Artist",
+                    },
                 }
             ],
         )
@@ -241,6 +246,56 @@ class PlaybackCoordinatorTests(unittest.TestCase):
         )
         command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
         self.assertNotIn("positionMs", command)
+        self.assertNotIn("track", command)
+
+    def test_transfer_embeds_the_source_track_summary(self):
+        source_track = {
+            "id": "abcDEF12345",
+            "title": "Source Song",
+            "artist": "Source Artist",
+        }
+        self.coordinator.heartbeat(
+            heartbeat_body("desktop-one", track=source_track, positionMs=61_000)
+        )
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=0))
+        self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-two",
+                "value": None,
+                "trackId": "abcDEF12345",
+            }
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        # The receiver can start the recording without having it queued; the
+        # caller's trackId, the clamped handoff and the camelCase wire keys all
+        # survive alongside the new summary.
+        self.assertEqual(
+            command,
+            {
+                "seq": 1,
+                "action": "transfer",
+                "value": None,
+                "trackId": "abcDEF12345",
+                "positionMs": 61_300,
+                "track": source_track,
+            },
+        )
+        self.assertEqual(set(command["track"]), {"id", "title", "artist"})
+
+    def test_transfer_without_a_source_track_omits_the_summary(self):
+        # A source device that is not playing anything has no summary to hand
+        # over; trackId still travels for older receivers and this one falls
+        # back to its own queue.
+        self.coordinator.heartbeat(heartbeat_body("desktop-one", track=None, playing=False))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two"))
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-two", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        self.assertNotIn("track", command)
+        self.assertEqual(command["trackId"], TRACK_ID)
+        self.assertEqual(command["positionMs"], 1534)
 
     def test_unknown_device_id_shapes_and_actions_are_rejected(self):
         self.coordinator.heartbeat(heartbeat_body("desktop-one"))
