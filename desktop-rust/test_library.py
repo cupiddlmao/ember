@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -144,7 +145,12 @@ class LibraryTests(unittest.TestCase):
         self.server.lastfm.key = "test-key"
         self.server.lastfm.call = lambda method, **params: {"similartracks": {"track": [
             {"name": "Suggested Song", "artist": {"name": "Suggested Artist"}}]}}
+        # Opening a playlist is a plain read. The Last.fm lookup lives in the
+        # separate recommendations action and never delays the load.
         state = self.call("load", id=detail["id"])
+        self.assertEqual(state["recommendations"], [])
+        self.assertEqual(state["recommendationError"], "")
+        state = self.call("recommendations", id=detail["id"])
         self.assertEqual(state["recommendationError"], "")
         [suggestion] = state["recommendations"]
         self.assertEqual(
@@ -192,6 +198,63 @@ class LibraryTests(unittest.TestCase):
             state = self.call("recommendations", id=detail["id"])
         self.assertTrue(state["online"])
         self.assertIn("Refresh", state["recommendationError"])
+
+    def test_refresh_and_load_never_request_recommendations(self):
+        detail = self.create()
+        paths = []
+        original = client.request_json
+
+        def record(server, key, method, path, body=None, timeout=15):
+            paths.append(path)
+            return original(server, key, method, path, body, timeout)
+
+        with patch.object(client, "request_json", side_effect=record):
+            loaded = self.call("load", id=detail["id"])
+            refreshed = self.call("refresh")
+        self.assertTrue(loaded["online"], loaded)
+        self.assertTrue(refreshed["online"], refreshed)
+        self.assertFalse(any(path.endswith("/recommendations") for path in paths))
+
+    def test_recommendations_run_beside_a_load_without_holding_the_lock(self):
+        detail = self.create()
+        entered = threading.Event()
+        release = threading.Event()
+        original = client.request_json
+
+        def slow(server, key, method, path, body=None, timeout=15):
+            if path.endswith("/recommendations"):
+                entered.set()
+                release.wait(10)
+            return original(server, key, method, path, body, timeout)
+
+        result = {}
+
+        def fetch():
+            try:
+                result["state"] = client.execute(
+                    {"operation": "recommendations", "id": detail["id"]}
+                )
+            except BaseException as error:  # noqa: BLE001 - surfaced below
+                result["error"] = error
+
+        with patch.object(client, "request_json", side_effect=slow):
+            worker = threading.Thread(target=fetch)
+            worker.start()
+            self.assertTrue(entered.wait(3), "recommendations fetch did not start")
+            started = time.monotonic()
+            loaded = self.call("load", id=detail["id"])
+            elapsed = time.monotonic() - started
+            release.set()
+            worker.join(10)
+        self.assertNotIn("error", result)
+        self.assertTrue(loaded["online"], loaded)
+        self.assertLess(elapsed, 2.0, "load waited behind the recommendations fetch")
+        self.assertTrue(result["state"]["online"])
+        # The merge ran under the lock and left a whole, valid cache behind.
+        path = next(p for p in client.root().glob("*.json") if p.name != "connection.json")
+        cached = json.loads(path.read_text())
+        self.assertTrue(cached["online"])
+        self.assertEqual(cached["detail"]["id"], detail["id"])
 
     def test_discard_requires_a_pending_save(self):
         self.create()

@@ -256,6 +256,8 @@ fn activate(application: &gtk4::Application) {
         library: library.clone(),
         library_seq: 0,
         csv_import_seq: 0,
+        recommendations_seq: 0,
+        recommendations_id: String::new(),
         nav_library: sidebar.library_button,
         nav_home: sidebar.home_button,
         nav_search: sidebar.search_button_nav,
@@ -1584,6 +1586,8 @@ struct AppUi {
     library: Rc<RefCell<crate::library::LibraryPane>>,
     library_seq: u64,
     csv_import_seq: u64,
+    recommendations_seq: u64,
+    recommendations_id: String,
     nav_library: gtk4::Button,
     window: gtk4::ApplicationWindow,
     search_entry: gtk4::Entry,
@@ -1763,6 +1767,18 @@ impl AppUi {
                     _ => Err("Shared library request failed.".to_owned()),
                 };
                 crate::library::LibraryPane::apply(&self.library, result);
+                // Suggestions are a separate, unqueued fetch: this reply already
+                // released the pane, so the section fills in when it arrives.
+                crate::library::LibraryPane::ensure_recommendations(&self.library);
+            }
+            JobKind::Recommendations if job.seq == self.recommendations_seq => {
+                let id = self.recommendations_id.clone();
+                let result = match job.result {
+                    Ok(BridgePayload::Recommendations(state)) => Ok(state),
+                    Err(error) => Err(error.message().to_owned()),
+                    Ok(_) => Err("Recommended songs did not return a result.".to_owned()),
+                };
+                crate::library::LibraryPane::apply_recommendations(&self.library, &id, result);
             }
             JobKind::CsvImport => {
                 let result = match job.result {
@@ -4036,6 +4052,23 @@ fn install_callbacks(
                                 Err("Music bridge unavailable.".into()),
                             ),
                         }
+                    }
+                }
+                crate::library::Action::Recommendations(id) => {
+                    match ui
+                        .bridge
+                        .as_ref()
+                        .map(|bridge| bridge.submit_recommendations(&id))
+                    {
+                        Some(Ok(seq)) => {
+                            ui.recommendations_seq = seq;
+                            ui.recommendations_id = id;
+                        }
+                        _ => crate::library::LibraryPane::apply_recommendations(
+                            &ui.library,
+                            &id,
+                            Err("Music bridge unavailable.".into()),
+                        ),
                     }
                 }
                 crate::library::Action::OpenPlaylist(id) => ui.open_playlist(&id),
