@@ -14,7 +14,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mobile.backend.config import Settings
-from mobile.backend.http_api import RateLimiter, create_server
+from mobile.backend.http_api import (
+    RateLimiter,
+    create_server,
+    playlist_recommendation_candidates,
+    playlist_seeds,
+    recommendation_track,
+)
+from mobile.backend.library_store import LibraryError
 from mobile.backend.music_service import SignInBrokenError, UpstreamError
 from mobile.backend.playlist_service import PlaylistInputError
 
@@ -34,6 +41,7 @@ class FakeService:
         self.directory = directory
         self.search_calls = []
         self.audio_calls = []
+        self.radio_calls = []
         self.error = None
 
     def search(self, query, limit):
@@ -49,6 +57,22 @@ class FakeService:
         path = self.directory / f"{video_id}.m4a"
         path.write_bytes(b"fake-m4a-audio")
         return path
+
+    def radio(self, recommendations):
+        self.radio_calls.append(list(recommendations))
+        if self.error:
+            raise self.error
+        return [
+            {
+                "id": f"rec{index:08d}",
+                "title": item["title"],
+                "artist": item["artist"],
+                "album": "",
+                "durationMs": 180000 + index,
+                "artworkUrl": None,
+            }
+            for index, item in enumerate(recommendations)
+        ]
 
 
 class FakePlaylists:
@@ -459,6 +483,117 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request(base, method="POST", body=[])[0], 400)
         self.assertEqual(self.request(base, method="POST", body=float("nan"))[0], 400)
 
+    def playlist_tracks(self, count):
+        return [
+            {
+                "id": f"seed{index:07d}",
+                "title": f"Seed {index}",
+                "artist": f"Artist {index}",
+                "album": "",
+                "durationMs": 1000,
+                "artworkUrl": None,
+            }
+            for index in range(count)
+        ]
+
+    def create_library_playlist(self, count):
+        entries = [
+            {"id": str(uuid.uuid4()), "track": track}
+            for track in self.playlist_tracks(count)
+        ]
+        body = {
+            "id": str(uuid.uuid4()),
+            "requestId": str(uuid.uuid4()),
+            "name": "Seeds",
+            "entries": entries,
+        }
+        status, _, raw = self.request("/v1/library/playlists", method="POST", body=body)
+        self.assertEqual(status, 201)
+        return json.loads(raw)
+
+    def test_playlist_recommendations_sample_the_playlist_and_resolve_through_radio(self):
+        playlist = self.create_library_playlist(10)
+        seeds = []
+
+        def call(method, **params):
+            seeds.append((method, params["track"], params["artist"], params["limit"]))
+            return {
+                "similartracks": {
+                    "track": [
+                        {"name": params["track"], "artist": {"name": params["artist"]}},
+                        {"name": "Suggested " + params["track"], "artist": {"name": "Someone"}},
+                    ]
+                }
+            }
+
+        self.server.lastfm.key = "test-key"
+        self.server.lastfm.call = call
+        status, _, raw = self.request(
+            f"/v1/library/playlists/{playlist['id']}/recommendations", method="POST"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [seed[1] for seed in seeds], ["Seed 0", "Seed 2", "Seed 4", "Seed 6", "Seed 8"]
+        )
+        self.assertTrue(all(seed[0] == "track.getSimilar" and seed[3] == 12 for seed in seeds))
+        tracks = json.loads(raw)["tracks"]
+        self.assertEqual(
+            [track["title"] for track in tracks],
+            [f"Suggested Seed {index}" for index in (0, 2, 4, 6, 8)],
+        )
+        self.assertEqual(set(tracks[0]), {"id", "title", "artist", "durationMs", "artworkUrl"})
+        self.assertEqual(len(self.service.radio_calls), 1)
+        self.assertEqual(
+            [item["title"] for item in self.service.radio_calls[0]],
+            [f"Suggested Seed {index}" for index in (0, 2, 4, 6, 8)],
+        )
+
+    def test_playlist_recommendations_require_auth_and_post(self):
+        playlist = self.create_library_playlist(1)
+        path = f"/v1/library/playlists/{playlist['id']}/recommendations"
+        self.assertEqual(self.request(path, token=None, method="POST")[0], 401)
+        self.assertEqual(self.request(path, method="GET")[0], 405)
+        missing = str(uuid.uuid4())
+        self.assertEqual(
+            self.request(f"/v1/library/playlists/{missing}/recommendations", method="POST")[0], 404
+        )
+
+    def test_playlist_recommendations_need_seeds_before_spending_a_job(self):
+        playlist = self.create_library_playlist(0)
+        calls = []
+        self.server.lastfm.call = lambda method, **params: calls.append(method) or {}
+        status, _, raw = self.request(
+            f"/v1/library/playlists/{playlist['id']}/recommendations", method="POST"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw), {"tracks": []})
+        self.assertEqual(calls, [])
+        self.assertEqual(self.service.radio_calls, [])
+
+    def test_playlist_recommendations_report_lastfm_errors_and_release_the_job(self):
+        playlist = self.create_library_playlist(2)
+
+        def unavailable(method, **params):
+            raise LibraryError(
+                502, "lastfm_unavailable", "Last.fm could not complete this request. Retry shortly."
+            )
+
+        self.server.lastfm.key = "test-key"
+        self.server.lastfm.call = unavailable
+        status, _, raw = self.request(
+            f"/v1/library/playlists/{playlist['id']}/recommendations", method="POST"
+        )
+        self.assertEqual(status, 502)
+        self.assertEqual(self.error_body(raw)[0], "lastfm_unavailable")
+        slots = [
+            self.server.jobs.acquire(blocking=False)
+            for _ in range(max(1, self.server.settings.max_concurrent_jobs))
+        ]
+        self.assertTrue(all(slots), "a failed request must release its job slot")
+        for _ in slots:
+            self.server.jobs.release()
+        self.assertEqual(self.service.radio_calls, [])
+
     def test_library_responses_are_not_cacheable(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
@@ -469,6 +604,75 @@ class ApiTests(unittest.TestCase):
             response.read()
         finally:
             connection.close()
+
+
+class PlaylistRecommendationTests(unittest.TestCase):
+    def test_seeds_are_spread_deduplicated_and_bounded(self):
+        entries = [
+            {"id": str(index), "track": {"title": f"Song {index}", "artist": f"Artist {index}"}}
+            for index in range(9)
+        ]
+        entries.append({"id": "duplicate", "track": {"title": " song 0 ", "artist": "ARTIST 0"}})
+        entries.append({"id": "broken", "track": {"title": "", "artist": 5}})
+        self.assertEqual(
+            [seed["title"] for seed in playlist_seeds(entries)],
+            ["Song 0", "Song 1", "Song 3", "Song 5", "Song 7"],
+        )
+        self.assertEqual(playlist_seeds([]), [])
+        self.assertEqual(playlist_seeds(None), [])
+
+    def test_merge_interleaves_and_drops_playlist_tracks(self):
+        merged = playlist_recommendation_candidates(
+            [
+                [
+                    {"title": "Taken", "artist": "Existing"},
+                    {"title": "One", "artist": "A"},
+                ],
+                [
+                    {"title": "Two", "artist": "B"},
+                    {"title": "one", "artist": "a"},
+                ],
+            ],
+            [{"id": "x", "track": {"title": "taken", "artist": "  existing "}}],
+        )
+        self.assertEqual(
+            merged,
+            [{"title": "Two", "artist": "B"}, {"title": "One", "artist": "A"}],
+        )
+        many = [[{"title": f"Song {index}", "artist": "Artist"} for index in range(20)]]
+        self.assertEqual(len(playlist_recommendation_candidates(many, [])), 15)
+
+    def test_projection_keeps_five_fields_and_drops_bad_artwork(self):
+        self.assertEqual(
+            recommendation_track(
+                {
+                    "id": "dQw4w9WgXcQ",
+                    "title": " Song ",
+                    "artist": "Artist",
+                    "album": "Album",
+                    "durationMs": 1000,
+                    "artworkUrl": "https://evil.test/a.jpg",
+                }
+            ),
+            {
+                "id": "dQw4w9WgXcQ",
+                "title": "Song",
+                "artist": "Artist",
+                "durationMs": 1000,
+                "artworkUrl": None,
+            },
+        )
+        self.assertIsNone(recommendation_track({"id": "short", "title": "Song", "artist": "A"}))
+        good = recommendation_track(
+            {
+                "id": "dQw4w9WgXcQ",
+                "title": "Song",
+                "artist": "Artist",
+                "durationMs": 1000,
+                "artworkUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
+            }
+        )
+        self.assertEqual(good["artworkUrl"], "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg")
 
 
 class RateLimiterTests(unittest.TestCase):
