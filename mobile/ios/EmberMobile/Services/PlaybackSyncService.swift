@@ -1,0 +1,611 @@
+import Combine
+import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// The parts of the Ember playback protocol that are pure data.
+///
+/// Kept free of UIKit, AVFoundation and app types so the macOS compile check
+/// can exercise parsing, clamping, identity persistence and the heartbeat
+/// payload without a running app. Wire keys are camelCase, matching the
+/// backend and the desktop client.
+enum PlaybackSyncCore {
+    static let deviceKind = "iphone"
+    static let maxPositionMs = 86_400_000
+    static let longPollWaitSeconds = 20
+    static let deviceIDKey = "ember.playback.device.id"
+
+    struct DeviceIdentity: Equatable {
+        let id: String
+        let name: String
+    }
+
+    struct TrackSummary: Equatable {
+        let id: String
+        let title: String
+        let artist: String
+    }
+
+    struct Snapshot: Equatable {
+        let track: TrackSummary?
+        let positionMs: Int
+        let playing: Bool
+        let volume: Double
+        let claim: Bool
+    }
+
+    enum Command: Equatable {
+        case play
+        case pause
+        case next
+        case previous
+        case seek(Int)
+        case volume(Double)
+        case transfer(trackID: String?, positionMs: Int?)
+    }
+
+    struct QueuedCommand: Equatable {
+        let seq: Int
+        let command: Command
+    }
+
+    struct DeviceRow: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let kind: String
+        let playing: Bool
+        let active: Bool
+        let trackTitle: String?
+    }
+
+    // -- identity -------------------------------------------------------
+
+    /// A stable client-chosen id: a UUID string fits the backend's 8-64
+    /// letter/digit/dot/colon/underscore/hyphen contract on every platform.
+    static func validDeviceID(_ value: String) -> Bool {
+        let allowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-")
+        return (8...64).contains(value.count) && value.allSatisfy { allowed.contains($0) }
+    }
+
+    static func loadIdentity(defaults: UserDefaults = .standard) -> DeviceIdentity {
+        let stored = defaults.string(forKey: deviceIDKey)
+        let id: String
+        if let stored, validDeviceID(stored) {
+            id = stored
+        } else {
+            id = UUID().uuidString
+            defaults.set(id, forKey: deviceIDKey)
+        }
+        return DeviceIdentity(id: id, name: deviceName())
+    }
+
+    static func sanitizeName(_ value: String) -> String {
+        String(value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { !$0.isNewline && !$0.isControlCharacter }
+            .prefix(100))
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func deviceName() -> String {
+        #if canImport(UIKit)
+        let raw = UIDevice.current.name
+        #else
+        let raw = Host.current().localizedName ?? ""
+        #endif
+        let name = sanitizeName(raw)
+        return name.isEmpty ? "Ember iPhone" : name
+    }
+
+    // -- numeric contract ----------------------------------------------
+
+    static func clampPosition(_ positionMs: Int) -> Int {
+        min(max(positionMs, 0), maxPositionMs)
+    }
+
+    static func clampVolume(_ volume: Double) -> Double {
+        guard volume.isFinite else { return 0 }
+        return min(max(volume, 0), 1)
+    }
+
+    static func validTrackID(_ value: String) -> Bool {
+        value.count == 11 && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+    }
+
+    // -- heartbeat ------------------------------------------------------
+
+    static func heartbeatBody(
+        identity: DeviceIdentity,
+        track: TrackSummary?,
+        positionMs: Int,
+        playing: Bool,
+        volume: Double,
+        claim: Bool
+    ) -> [String: Any] {
+        let trackValue: Any
+        if let track, validTrackID(track.id) {
+            trackValue = ["id": track.id, "title": track.title, "artist": track.artist]
+        } else {
+            trackValue = NSNull()
+        }
+        return [
+            "device": ["id": identity.id, "name": identity.name, "kind": deviceKind],
+            "track": trackValue,
+            "positionMs": clampPosition(positionMs),
+            "playing": playing,
+            "volume": clampVolume(volume),
+            "claim": claim
+        ]
+    }
+
+    // -- replies --------------------------------------------------------
+
+    /// Parses one heartbeat reply. An unknown action or malformed row is
+    /// skipped so a newer server cannot wedge an older client; seq order is
+    /// restored and a repeated seq within one drained batch is dropped.
+    static func parseHeartbeat(_ data: Data) -> (active: Bool, commands: [QueuedCommand])? {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let reply = object as? [String: Any],
+              let active = reply["active"] as? Bool,
+              let rows = reply["commands"] as? [[String: Any]] else {
+            return nil
+        }
+        return (active, queuedCommands(from: rows))
+    }
+
+    static func queuedCommands(from rows: [[String: Any]]) -> [QueuedCommand] {
+        var parsed: [(seq: Int, command: Command)] = []
+        for row in rows {
+            guard let seq = row["seq"] as? Int, seq > 0,
+                  let command = command(from: row) else { continue }
+            parsed.append((seq, command))
+        }
+        parsed.sort { $0.seq < $1.seq }
+        var drained: [QueuedCommand] = []
+        var latest = 0
+        for (seq, command) in parsed where seq > latest {
+            latest = seq
+            drained.append(QueuedCommand(seq: seq, command: command))
+        }
+        return drained
+    }
+
+    static func command(from row: [String: Any]) -> Command? {
+        guard let action = row["action"] as? String else { return nil }
+        let trackID = (row["trackId"] as? String).flatMap { validTrackID($0) ? $0 : nil }
+        switch action {
+        case "play":
+            return .play
+        case "pause":
+            return .pause
+        case "next":
+            return .next
+        case "prev":
+            return .previous
+        case "seek":
+            guard let value = row["value"] as? Int else { return nil }
+            return .seek(clampPosition(value))
+        case "volume":
+            guard let value = row["value"] as? Double else { return nil }
+            return .volume(clampVolume(value))
+        case "transfer":
+            let position = (row["positionMs"] as? Int).map(clampPosition)
+            return .transfer(trackID: trackID, positionMs: position)
+        default:
+            return nil
+        }
+    }
+
+    static func parseDevices(_ data: Data) -> [DeviceRow]? {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let reply = object as? [String: Any],
+              let rows = reply["devices"] as? [[String: Any]] else {
+            return nil
+        }
+        return rows.compactMap { row in
+            guard let id = row["id"] as? String, validDeviceID(id) else { return nil }
+            let name = sanitizeName(row["name"] as? String ?? "Ember device")
+            let kind = sanitizeName(row["kind"] as? String ?? "device")
+            return DeviceRow(
+                id: id,
+                name: name.isEmpty ? "Ember device" : name,
+                kind: kind.isEmpty ? "device" : kind,
+                playing: row["playing"] as? Bool ?? false,
+                active: row["active"] as? Bool ?? false,
+                trackTitle: (row["track"] as? [String: Any])?["title"] as? String
+            )
+        }
+    }
+}
+
+private extension Character {
+    var isControlCharacter: Bool {
+        unicodeScalars.allSatisfy { CharacterSet.controlCharacters.contains($0) }
+    }
+}
+
+/// The iPhone's side of Ember playback sync.
+///
+/// One long-poll heartbeat drives both presence and control: the server holds
+/// the reply for up to 20 s and returns commands as soon as another device
+/// sends one. Requests use the same server URL and access key as the shared
+/// library (through the closures `start` installs), so there is no second
+/// connection configuration. Command application runs on the main actor via
+/// the player/model closures the Now Playing screen installs.
+@MainActor
+final class PlaybackSyncService: ObservableObject {
+    static let shared = PlaybackSyncService()
+
+    @Published private(set) var devices: [PlaybackSyncCore.DeviceRow] = []
+    @Published private(set) var isRefreshingDevices = false
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var active = false
+
+    private(set) var identity: PlaybackSyncCore.DeviceIdentity
+    private let session: URLSession
+    private var baseURLProvider: (() -> URL?)?
+    private var tokenProvider: (() -> String)?
+    private var snapshotProvider: (() -> PlaybackSyncCore.Snapshot)?
+    private var commandHandler: ((PlaybackSyncCore.Command) -> Void)?
+    private var loopTask: Task<Void, Never>?
+    private var requestTask: Task<(Data, URLResponse), Error>?
+    private var isForeground = true
+    private var pendingClaim = false
+    private var volume: Double = 1.0
+    private var cancellables: Set<AnyCancellable> = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var pendingTransferSeek: (trackID: String, positionMs: Int)?
+    private var suppressClaimUntil = Date.distantPast
+
+    var otherDevices: [PlaybackSyncCore.DeviceRow] {
+        devices.filter { $0.id != identity.id }
+    }
+
+    private init() {
+        identity = PlaybackSyncCore.loadIdentity()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.waitsForConnectivity = false
+        session = URLSession(configuration: configuration)
+    }
+
+    /// A transport press on this device claims the session on the next
+    /// heartbeat, exactly like the desktop's local buttons.
+    func markLocalAction() {
+        pendingClaim = true
+    }
+
+    // -- networking -----------------------------------------------------
+
+    private func endpoint(_ baseURL: URL, _ components: String...) -> URL {
+        components.reduce(baseURL) { partial, component in
+            partial.appendingPathComponent(component)
+        }
+    }
+
+    private func authorizedRequest(url: URL, token: String, method: String = "POST",
+                                   body: Any? = nil, timeout: TimeInterval = 30) throws -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return request
+    }
+
+    private func runLoop() async {
+        while !Task.isCancelled {
+            guard isForeground else {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            guard let baseURL = baseURLProvider?(),
+                  let token = tokenProvider?(), !token.isEmpty,
+                  let snapshot = snapshotProvider?() else {
+                // Not connected yet (or signed out): wait for the shared
+                // library's configuration to come up.
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
+            let started = Date()
+            do {
+                let (data, response) = try await performHeartbeat(
+                    baseURL: baseURL, token: token, snapshot: snapshot
+                )
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      let reply = PlaybackSyncCore.parseHeartbeat(data) else {
+                    errorMessage = "Playback sync returned an unexpected reply."
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+                active = reply.active
+                errorMessage = nil
+                for queued in reply.commands {
+                    commandHandler?(queued.command)
+                }
+                // A server without long polls answers immediately; keep the
+                // old plain cadence instead of spinning.
+                if Date().timeIntervalSince(started) < 1.0 {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            } catch is CancellationError {
+                continue
+            } catch let error as URLError where error.code == .cancelled {
+                continue
+            } catch {
+                // A failed long poll must not make every control wait 20 s:
+                // fall back to plain polling until a reply succeeds again.
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+    }
+
+    private func performHeartbeat(
+        baseURL: URL, token: String, snapshot: PlaybackSyncCore.Snapshot
+    ) async throws -> (Data, URLResponse) {
+        var components = URLComponents(
+            url: endpoint(baseURL, "v1", "playback", "heartbeat"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [
+            URLQueryItem(name: "wait_seconds", value: String(PlaybackSyncCore.longPollWaitSeconds))
+        ]
+        guard let url = components?.url else { throw URLError(.badURL) }
+        let body = PlaybackSyncCore.heartbeatBody(
+            identity: PlaybackSyncCore.DeviceIdentity(
+                id: identity.id, name: PlaybackSyncCore.deviceName()
+            ),
+            track: snapshot.track,
+            positionMs: snapshot.positionMs,
+            playing: snapshot.playing,
+            volume: snapshot.volume,
+            claim: snapshot.claim
+        )
+        let request = try authorizedRequest(url: url, token: token, body: body)
+        let task = Task { try await session.data(for: request) }
+        requestTask = task
+        defer { requestTask = nil }
+        return try await task.value
+    }
+
+    /// One last heartbeat on the way to the background so the roster stops
+    /// offering a phone that is no longer listening.
+    private func sendFinalHeartbeat() async {
+        guard let baseURL = baseURLProvider?(),
+              let token = tokenProvider?(), !token.isEmpty,
+              let snapshot = snapshotProvider?() else { return }
+        var components = URLComponents(
+            url: endpoint(baseURL, "v1", "playback", "heartbeat"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [URLQueryItem(name: "wait_seconds", value: "0")]
+        guard let url = components?.url else { return }
+        let body = PlaybackSyncCore.heartbeatBody(
+            identity: identity,
+            track: snapshot.track,
+            positionMs: snapshot.positionMs,
+            playing: false,
+            volume: snapshot.volume,
+            claim: false
+        )
+        guard let request = try? authorizedRequest(
+            url: url, token: token, body: body, timeout: 5
+        ) else { return }
+        _ = try? await session.data(for: request)
+    }
+
+    func refreshDevices() async {
+        guard !isRefreshingDevices else { return }
+        guard let baseURL = baseURLProvider?(),
+              let token = tokenProvider?(), !token.isEmpty else {
+            devices = []
+            return
+        }
+        isRefreshingDevices = true
+        defer { isRefreshingDevices = false }
+        do {
+            let url = endpoint(baseURL, "v1", "playback", "devices")
+            let request = try authorizedRequest(
+                url: url, token: token, method: "GET", timeout: 10
+            )
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let rows = PlaybackSyncCore.parseDevices(data) else {
+                errorMessage = "Could not load the device list."
+                return
+            }
+            devices = rows
+            errorMessage = nil
+        } catch {
+            devices = []
+            errorMessage = "Could not load the device list."
+        }
+    }
+
+    func transfer(to deviceID: String) async {
+        guard deviceID != identity.id,
+              let baseURL = baseURLProvider?(),
+              let token = tokenProvider?(), !token.isEmpty else { return }
+        var trackValue: Any = NSNull()
+        if let trackID = snapshotProvider?().track?.id {
+            trackValue = trackID
+        }
+        let body: [String: Any] = [
+            "action": "transfer",
+            "target": deviceID,
+            "value": NSNull(),
+            "trackId": trackValue
+        ]
+        do {
+            let request = try authorizedRequest(
+                url: endpoint(baseURL, "v1", "playback", "command"),
+                token: token,
+                body: body
+            )
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                errorMessage = "Could not transfer playback."
+                return
+            }
+            _ = data
+            active = false
+            errorMessage = nil
+            // The source device goes quiet after handing off, like Spotify.
+            commandHandler?(.pause)
+        } catch {
+            errorMessage = "Could not transfer playback."
+        }
+    }
+}
+
+#if canImport(UIKit)
+extension PlaybackSyncService {
+    /// Installs the live player, album queue and existing server configuration.
+    /// Safe to call on every Now Playing appearance; only the first call starts
+    /// the loop.
+    func start(model: AppModel, player: PlayerController) {
+        guard loopTask == nil else { return }
+        baseURLProvider = { [weak model] in
+            model?.client?.baseURL ?? URL(string: model?.serverURL ?? "")
+        }
+        tokenProvider = { [weak model] in model?.accessKey ?? "" }
+        snapshotProvider = { [weak self, weak player] in
+            guard let self, let player else {
+                return PlaybackSyncCore.Snapshot(
+                    track: nil, positionMs: 0, playing: false, volume: 1, claim: false
+                )
+            }
+            let track: PlaybackSyncCore.TrackSummary?
+            if let loaded = player.track, PlaybackSyncCore.validTrackID(loaded.id) {
+                track = PlaybackSyncCore.TrackSummary(
+                    id: loaded.id, title: loaded.title, artist: loaded.artist)
+            } else {
+                track = nil
+            }
+            let claim = self.pendingClaim
+            self.pendingClaim = false
+            let positionMs = player.currentTime.isFinite
+                ? Int((max(0, player.currentTime) * 1000).rounded()) : 0
+            return PlaybackSyncCore.Snapshot(
+                track: track,
+                positionMs: PlaybackSyncCore.clampPosition(positionMs),
+                playing: player.state == .playing,
+                volume: self.volume,
+                claim: claim
+            )
+        }
+        commandHandler = { [weak self, weak model, weak player] command in
+            self?.apply(command, model: model, player: player)
+        }
+        observePlayback(player)
+        observeLifecycle()
+        loopTask = Task { [weak self] in
+            await self?.runLoop()
+        }
+    }
+
+    private func apply(_ command: PlaybackSyncCore.Command,
+                       model: AppModel?, player: PlayerController?) {
+        guard let player else { return }
+        suppressClaimUntil = Date().addingTimeInterval(1.5)
+        switch command {
+        case .play:
+            player.resume()
+        case .pause:
+            player.pause()
+        case .next:
+            model?.playNextTrack()
+        case .previous:
+            model?.playPreviousTrack()
+        case .seek(let positionMs):
+            player.seek(to: Double(positionMs) / 1000)
+        case .volume(let position):
+            volume = position
+            player.setVolume(position)
+        case .transfer(let trackID, let positionMs):
+            // A transfer is allowed to restart playback after it resolves.
+            suppressClaimUntil = Date().addingTimeInterval(4)
+            if let trackID, player.track?.id != trackID,
+               let entry = model?.queue.entries.first(where: { $0.track.id == trackID }) {
+                model?.playQueueEntry(entry)
+                if let positionMs {
+                    pendingTransferSeek = (trackID, positionMs)
+                }
+            } else if let positionMs {
+                player.seek(to: Double(positionMs) / 1000)
+            }
+            if player.state != .playing {
+                player.resume()
+            }
+        }
+    }
+
+    private func observePlayback(_ player: PlayerController) {
+        player.$state
+            .dropFirst()
+            .sink { [weak self, weak player] state in
+                Task { @MainActor [weak self] in
+                    guard let self, let player else { return }
+                    if let pending = self.pendingTransferSeek,
+                       player.track?.id == pending.trackID,
+                       state != .loading {
+                        self.pendingTransferSeek = nil
+                        player.seek(to: Double(pending.positionMs) / 1000)
+                    }
+                    // A transport press on the lock screen (or anywhere
+                    // outside this view) claims on the next heartbeat.
+                    if state == .playing || state == .paused,
+                       Date() >= self.suppressClaimUntil {
+                        self.pendingClaim = true
+                    }
+                }
+            }
+            .store(in: &cancellables)
+        player.$track
+            .dropFirst()
+            .sink { [weak self, weak player] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let player, player.state == .playing,
+                          Date() >= self.suppressClaimUntil else { return }
+                    self.pendingClaim = true
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func observeLifecycle() {
+        guard lifecycleObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isForeground = false
+                self.requestTask?.cancel()
+                await self.sendFinalHeartbeat()
+            }
+        })
+        for name in [UIApplication.willEnterForegroundNotification,
+                     UIApplication.didBecomeActiveNotification] {
+            lifecycleObservers.append(center.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isForeground = true
+                }
+            })
+        }
+    }
+}
+#endif
+
