@@ -1,12 +1,18 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+# The bridge imports the core and tools packages from the checkout root; the
+# CSV-import tests stub those imports and must not depend on sibling test
+# modules having already put the root on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bridge import (
     MAX_LYRIC_LINES,
@@ -380,6 +386,34 @@ class PlayableAudioTests(unittest.TestCase):
         error = RuntimeError("YouTube could not provide this audio for download.")
         self.assertIsNone(self.resolve_with([None], True, error))
         self.assertEqual(self.downloads, ["download"])
+
+
+class CheckoutValidationTests(unittest.TestCase):
+    """The real bridge script's checkout probe runs before any worker; the
+    Rust suites fake the Python binary, so this executes bridge.py itself."""
+
+    BRIDGE = Path(__file__).resolve().parent / "bridge.py"
+
+    def run_bridge(self, root):
+        return subprocess.run(
+            [sys.executable, str(self.BRIDGE), "--root", str(root)],
+            input="", capture_output=True, text=True, timeout=60,
+        )
+
+    def test_a_checkout_without_the_core_package_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = self.run_bridge(d)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("does not contain core/music.py", result.stderr)
+
+    def test_a_structured_checkout_passes_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "core").mkdir()
+            (root / "core" / "music.py").write_text("# stub\n")
+            result = self.run_bridge(d)
+            # Past the checkout probe: the empty request fails as input, not setup.
+            self.assertNotIn("does not contain", result.stderr)
 
 
 if __name__ == "__main__":
