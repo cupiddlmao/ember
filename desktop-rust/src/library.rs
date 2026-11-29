@@ -1097,6 +1097,7 @@ fn recommendation_row(
     track: &LibraryTrack,
     editable: bool,
     loader: &Rc<RefCell<ArtworkLoader>>,
+    tx: &mpsc::Sender<Action>,
 ) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     row.add_css_class("library-song");
@@ -1124,6 +1125,27 @@ fn recommendation_row(
     let duration = label(&recommendation_duration(track.duration_ms), "song-duration");
     duration.set_valign(gtk4::Align::Center);
     row.append(&duration);
+    // A suggestion is playable on its own; the row does not need to be in the
+    // playlist first. Map it exactly like the add path maps it, so the queued
+    // track has the same URI and validated metadata.
+    let playable = track.playable().ok();
+    let play = button("Play");
+    play.add_css_class("library-secondary");
+    play.add_css_class("recommendation-play");
+    play.set_valign(gtk4::Align::Center);
+    play.set_sensitive(playable.is_some());
+    play.set_tooltip_text(Some(&format!("Play {}", track.title)));
+    play.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "Play {} by {}",
+        track.title, track.artist
+    ))]);
+    if let Some(playable) = playable {
+        let play_tx = tx.clone();
+        play.connect_clicked(move |_| {
+            let _ = play_tx.send(Action::Play(vec![playable.clone()], 0));
+        });
+    }
+    row.append(&play);
     let add = button("Add");
     add.add_css_class("library-secondary");
     add.add_css_class("recommendation-add");
@@ -1931,6 +1953,7 @@ impl LibraryPane {
                 track,
                 editable,
                 &self.artwork_loader,
+                &self.tx,
             ));
         }
         self.songs.append(&section);
@@ -2896,6 +2919,66 @@ mod tests {
         let mut too_long = recommended;
         too_long.recommendation_error = "x".repeat(1001);
         assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn recommendation_play_queues_the_suggestion() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        let mut populated = state();
+        populated.recommendations = vec![LibraryTrack {
+            id: "aaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: youtube(),
+        }];
+        LibraryPane::apply(&pane, Ok(populated));
+        fn find(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+            if widget.has_css_class(class) {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find(&current, class) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let play = find(pane.borrow().page.upcast_ref(), "recommendation-play")
+            .expect("the suggestion row offers Play")
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert!(play.is_sensitive());
+        play.emit_clicked();
+        let Action::Play(tracks, index) = rx.try_recv().unwrap() else {
+            panic!("expected the suggestion to play");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "Suggested");
+        assert_eq!(
+            tracks[0].uri,
+            "https://music.youtube.com/watch?v=aaaaaaaaaaa"
+        );
+        parent.close();
     }
 
     #[test]
