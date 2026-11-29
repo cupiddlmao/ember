@@ -10,9 +10,14 @@
 //! Wire keys are camelCase to match the rest of the backend API:
 //!   heartbeat: device{id,name,kind}, track{id,title,artist}|null,
 //!              positionMs, playing, volume, claim
-//!   command:   action, target, value, trackId
+//!   command:   action, target, value, trackId; a transfer also carries the
+//!              server-derived positionMs handoff (absent when no source)
 //!   devices:   id, name, kind, playing, track, positionMs, volume, active,
 //!              lastSeenAgeMs
+//!
+//! `/v1/playback/heartbeat` takes an optional `wait_seconds` query (0-25) and
+//! holds the reply until a command arrives. The client uses 20 s while things
+//! are healthy; a failed long poll falls back to plain 1.5 s polling.
 
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -25,6 +30,14 @@ use std::time::{Duration, Instant};
 use crate::model::{Track, valid_video_id};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1500);
+/// The server holds a heartbeat this long while the queue is empty.
+pub const LONG_POLL_WAIT_SECS: u32 = 20;
+// Longer than the server's own wait, so a held reply is not mistaken for an
+// unreachable server and does not trip the plain-polling fallback.
+const LONG_POLL_TIMEOUT_SECS: u32 = 30;
+// After a failed long poll the client polls plainly, then tries a long poll
+// again once about a minute of healthy polling has gone by.
+const PLAIN_HEARTBEATS_BEFORE_LONG_POLL_RETRY: u32 = 40;
 // Device discovery is only for showing the picker button, so it runs far less
 // often than the 1 Hz heartbeat and leaves room under the server's rate limit.
 pub const DEVICES_INTERVAL: Duration = Duration::from_secs(15);
@@ -139,7 +152,11 @@ pub enum Command {
     Previous,
     Seek(u64),
     Volume(f64),
-    Transfer { track_id: Option<String> },
+    Transfer {
+        track_id: Option<String>,
+        /// The source device's playhead, plus the server's latency allowance.
+        position_ms: Option<u64>,
+    },
 }
 
 impl Command {
@@ -156,7 +173,13 @@ impl Command {
             "prev" => Self::Previous,
             "seek" => Self::Seek(row.get("value")?.as_u64()?.min(MAX_POSITION_MS)),
             "volume" => Self::Volume(row.get("value")?.as_f64()?.clamp(0.0, 1.0)),
-            "transfer" => Self::Transfer { track_id },
+            "transfer" => Self::Transfer {
+                track_id,
+                position_ms: row
+                    .get("positionMs")
+                    .and_then(Value::as_u64)
+                    .map(|position| position.min(MAX_POSITION_MS)),
+            },
             _ => return None,
         })
     }
@@ -325,6 +348,8 @@ pub struct PlaybackSync {
     last_seq: u64,
     last_heartbeat: Option<Instant>,
     last_devices: Option<Instant>,
+    long_poll: bool,
+    plain_heartbeats: u32,
 }
 
 impl PlaybackSync {
@@ -344,6 +369,22 @@ impl PlaybackSync {
             last_seq: 0,
             last_heartbeat: None,
             last_devices: None,
+            long_poll: true,
+            plain_heartbeats: 0,
+        }
+    }
+
+    /// False only while the plain 1.5 s fallback is active.
+    pub fn long_poll_enabled(&self) -> bool {
+        self.long_poll
+    }
+
+    /// Zero in the fallback cadence, otherwise the long-poll hold.
+    pub fn wait_seconds(&self) -> u32 {
+        if self.long_poll {
+            LONG_POLL_WAIT_SECS
+        } else {
+            0
         }
     }
 
@@ -361,10 +402,18 @@ impl PlaybackSync {
     }
 
     pub fn heartbeat_due(&self, now: Instant) -> bool {
-        !self.inflight
-            && self
-                .last_heartbeat
-                .is_none_or(|last| now.duration_since(last) >= HEARTBEAT_INTERVAL)
+        if self.inflight {
+            return false;
+        }
+        // A long poll returns exactly when something happened, so the next
+        // poll starts immediately; the fallback keeps its 1.5 s cadence.
+        let interval = if self.long_poll {
+            Duration::ZERO
+        } else {
+            HEARTBEAT_INTERVAL
+        };
+        self.last_heartbeat
+            .is_none_or(|last| now.duration_since(last) >= interval)
     }
 
     pub fn begin_heartbeat(&mut self, now: Instant) {
@@ -375,6 +424,20 @@ impl PlaybackSync {
     pub fn finish_heartbeat(&mut self, reachable: bool) {
         self.inflight = false;
         self.reachable = reachable;
+        if reachable {
+            if !self.long_poll {
+                self.plain_heartbeats = self.plain_heartbeats.saturating_add(1);
+                if self.plain_heartbeats >= PLAIN_HEARTBEATS_BEFORE_LONG_POLL_RETRY {
+                    self.long_poll = true;
+                    self.plain_heartbeats = 0;
+                }
+            }
+        } else if self.long_poll {
+            // A long poll that could not complete would leave controls waiting
+            // up to twenty seconds for a reply, so fall back to plain polling.
+            self.long_poll = false;
+            self.plain_heartbeats = 0;
+        }
     }
 
     pub fn devices_due(&self, now: Instant) -> bool {
@@ -447,7 +510,7 @@ pub trait Transport {
     fn previous(&mut self);
     fn seek(&mut self, position_ms: u64);
     fn set_volume(&mut self, position: f64);
-    fn transfer(&mut self, track_id: Option<&str>);
+    fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>);
 }
 
 /// Applies one command idempotently: replaying play/pause must not toggle.
@@ -467,7 +530,13 @@ pub fn apply(command: &Command, transport: &mut impl Transport) {
         Command::Previous => transport.previous(),
         Command::Seek(position) => transport.seek((*position).min(MAX_POSITION_MS)),
         Command::Volume(position) => transport.set_volume(position.clamp(0.0, 1.0)),
-        Command::Transfer { track_id } => transport.transfer(track_id.as_deref()),
+        Command::Transfer {
+            track_id,
+            position_ms,
+        } => transport.transfer(
+            track_id.as_deref(),
+            position_ms.map(|position| position.min(MAX_POSITION_MS)),
+        ),
     }
 }
 
@@ -501,10 +570,11 @@ async fn request(
     path: &str,
     body: Option<&Value>,
     limit: usize,
+    timeout_secs: u32,
 ) -> Result<Value, String> {
     let (server, key) = connection()?;
     let session = soup::Session::new();
-    session.set_timeout(REQUEST_TIMEOUT_SECS);
+    session.set_timeout(timeout_secs);
     let message = soup::Message::new(method, &format!("{server}{path}"))
         .map_err(|_| "Invalid server address.")?;
     message.set_flags(soup::MessageFlags::NO_REDIRECT);
@@ -551,18 +621,27 @@ async fn request(
     Ok(value)
 }
 
-pub async fn heartbeat(body: &Value) -> Result<Value, String> {
+pub async fn heartbeat(body: &Value, wait_seconds: u32) -> Result<Value, String> {
+    let wait_seconds = wait_seconds.min(25);
     request(
         "POST",
-        "/v1/playback/heartbeat",
+        &format!("/v1/playback/heartbeat?wait_seconds={wait_seconds}"),
         Some(body),
         MAX_HEARTBEAT_BYTES,
+        LONG_POLL_TIMEOUT_SECS,
     )
     .await
 }
 
 pub async fn devices() -> Result<Value, String> {
-    request("GET", "/v1/playback/devices", None, MAX_DEVICES_BYTES).await
+    request(
+        "GET",
+        "/v1/playback/devices",
+        None,
+        MAX_DEVICES_BYTES,
+        REQUEST_TIMEOUT_SECS,
+    )
+    .await
 }
 
 pub async fn transfer_to(device_id: &str, track_id: Option<&str>) -> Result<Value, String> {
@@ -572,7 +651,14 @@ pub async fn transfer_to(device_id: &str, track_id: Option<&str>) -> Result<Valu
         "value": null,
         "trackId": track_id,
     });
-    request("POST", "/v1/playback/command", Some(&body), 16 * 1024).await
+    request(
+        "POST",
+        "/v1/playback/command",
+        Some(&body),
+        16 * 1024,
+        REQUEST_TIMEOUT_SECS,
+    )
+    .await
 }
 
 // -- device picker widget ----------------------------------------------
@@ -643,7 +729,7 @@ mod tests {
         volume: f64,
         queue: Vec<&'static str>,
         index: usize,
-        transferred: Option<Option<String>>,
+        transferred: Option<(Option<String>, Option<u64>)>,
         plays: u32,
         pauses: u32,
     }
@@ -674,9 +760,12 @@ mod tests {
         fn set_volume(&mut self, position: f64) {
             self.volume = position;
         }
-        fn transfer(&mut self, track_id: Option<&str>) {
-            self.transferred = Some(track_id.map(str::to_owned));
+        fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>) {
+            self.transferred = Some((track_id.map(str::to_owned), position_ms));
             self.playing = true;
+            if let Some(position) = position_ms {
+                self.position = position.min(MAX_POSITION_MS);
+            }
         }
     }
 
@@ -719,12 +808,14 @@ mod tests {
                 {"seq": 2, "action": "volume", "value": 0.25, "trackId": null},
                 {"seq": 2, "action": "pause", "value": null, "trackId": null},
                 {"seq": 4, "action": "warp", "value": null, "trackId": null},
-                {"seq": 5, "action": "transfer", "value": null, "trackId": "dQw4w9WgXcQ"},
+                {"seq": 5, "action": "transfer", "value": null, "trackId": "dQw4w9WgXcQ",
+                 "positionMs": 12_500},
+                {"seq": 6, "action": "transfer", "value": null, "trackId": null},
             ],
         });
         let heartbeat = parse_heartbeat(&value).expect("heartbeat");
         assert!(heartbeat.active);
-        assert_eq!(heartbeat.latest_seq, 5);
+        assert_eq!(heartbeat.latest_seq, 6);
         assert_eq!(
             heartbeat.commands,
             vec![
@@ -732,7 +823,12 @@ mod tests {
                 (2, Command::Volume(0.25)),
                 (3, Command::Seek(5000)),
                 (5, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned())
+                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    position_ms: Some(12_500),
+                }),
+                (6, Command::Transfer {
+                    track_id: None,
+                    position_ms: None,
                 }),
             ]
         );
@@ -785,13 +881,58 @@ mod tests {
         apply(
             &Command::Transfer {
                 track_id: Some("dQw4w9WgXcQ".to_owned()),
+                position_ms: None,
             },
             &mut player,
         );
         assert_eq!(
             player.transferred,
-            Some(Some("dQw4w9WgXcQ".to_owned()))
+            Some((Some("dQw4w9WgXcQ".to_owned()), None))
         );
+    }
+
+    #[test]
+    fn transfer_seeks_to_the_handoff_position_and_only_then() {
+        let mut player = FakeTransport {
+            playing: false,
+            position: 4_200,
+            ..FakeTransport::default()
+        };
+
+        // A phase-1 server (or a transfer with no live source) carries no
+        // position: the receiving track starts where it always did.
+        apply(
+            &Command::Transfer {
+                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                position_ms: None,
+            },
+            &mut player,
+        );
+        assert_eq!(player.position, 4_200);
+        assert!(player.playing);
+
+        apply(
+            &Command::Transfer {
+                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                position_ms: Some(61_300),
+            },
+            &mut player,
+        );
+        assert_eq!(player.position, 61_300);
+        assert_eq!(
+            player.transferred,
+            Some((Some("dQw4w9WgXcQ".to_owned()), Some(61_300)))
+        );
+
+        // The handoff position is bounded like every other wire position.
+        apply(
+            &Command::Transfer {
+                track_id: None,
+                position_ms: Some(u64::MAX),
+            },
+            &mut player,
+        );
+        assert_eq!(player.position, MAX_POSITION_MS);
     }
 
     #[test]
@@ -864,6 +1005,36 @@ mod tests {
     }
 
     #[test]
+    fn long_poll_cadence_falls_back_to_plain_polling_and_recovers() {
+        let mut sync = PlaybackSync::with_identity(identity());
+        let start = Instant::now();
+        assert!(sync.long_poll_enabled());
+        assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
+
+        // A healthy long-poll reply means the queue was empty: poll again at
+        // once instead of waiting out the old heartbeat interval.
+        sync.begin_heartbeat(start);
+        sync.finish_heartbeat(true);
+        assert!(sync.heartbeat_due(start));
+        assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
+
+        // A long poll that failed (timeout, unreachable server) must not make
+        // every control wait 20 s again: fall back to plain polling.
+        sync.begin_heartbeat(start);
+        sync.finish_heartbeat(false);
+        assert!(!sync.long_poll_enabled());
+        assert_eq!(sync.wait_seconds(), 0);
+        assert!(!sync.heartbeat_due(start));
+        assert!(sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
+
+        for _ in 0..PLAIN_HEARTBEATS_BEFORE_LONG_POLL_RETRY {
+            sync.begin_heartbeat(start);
+            sync.finish_heartbeat(true);
+        }
+        assert!(sync.long_poll_enabled());
+    }
+
+    #[test]
     fn polls_respect_their_intervals_and_inflight_requests() {
         let mut sync = PlaybackSync::with_identity(identity());
         let start = Instant::now();
@@ -873,6 +1044,8 @@ mod tests {
         assert!(!sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
         sync.finish_heartbeat(false);
         assert!(!sync.reachable);
+        // The failure switched to the plain 1.5 s cadence.
+        assert!(!sync.long_poll_enabled());
         assert!(sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
 
         assert!(sync.devices_due(start));

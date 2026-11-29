@@ -34,6 +34,7 @@
 		CC0000000000000000000019 /* LastFMReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001A /* LastFMReporter.swift */; };
 		CC000000000000000000001A /* TrackActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001B /* TrackActions.swift */; };
 		CC000000000000000000001B /* OfflineStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001C /* OfflineStore.swift */; };
+		CC000000000000000000001C /* PlaybackSyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000001D /* PlaybackSyncService.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -66,6 +67,7 @@
 		BB000000000000000000001A /* LastFMReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LastFMReporter.swift; sourceTree = "<group>"; };
 		BB000000000000000000001B /* TrackActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackActions.swift; sourceTree = "<group>"; };
 		BB000000000000000000001C /* OfflineStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineStore.swift; sourceTree = "<group>"; };
+		BB000000000000000000001D /* PlaybackSyncService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackSyncService.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -122,6 +124,7 @@
 			isa = PBXGroup;
 			children = (
 				BB000000000000000000001A /* LastFMReporter.swift */,
+				BB000000000000000000001D /* PlaybackSyncService.swift */,
 				BB0000000000000000000018 /* SharedLibraryModel.swift */,
 				BB0000000000000000000004 /* KeychainStore.swift */,
 				BB0000000000000000000005 /* APIClient.swift */,
@@ -223,6 +226,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CC000000000000000000001C /* PlaybackSyncService.swift in Sources */,
 				CC0000000000000000000019 /* LastFMReporter.swift in Sources */,
 				CC000000000000000000001A /* TrackActions.swift in Sources */,
 				CC0000000000000000000018 /* SharedPlaylistViews.swift in Sources */,

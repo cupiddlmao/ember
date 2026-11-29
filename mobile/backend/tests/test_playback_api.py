@@ -5,6 +5,7 @@ import http.client
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -167,11 +168,79 @@ class PlaybackCoordinatorTests(unittest.TestCase):
         self.assertTrue(response["active"])
         self.assertEqual(
             response["commands"],
-            [{"seq": 1, "action": "transfer", "value": None, "trackId": TRACK_ID}],
+            [
+                {
+                    "seq": 1,
+                    "action": "transfer",
+                    "value": None,
+                    "trackId": TRACK_ID,
+                    "positionMs": 1534,
+                }
+            ],
         )
         devices = self.coordinator.devices()["devices"]
         active = [device["id"] for device in devices if device["active"]]
         self.assertEqual(active, ["desktop-two"])
+
+    def test_transfer_hands_off_the_source_position_with_latency_compensation(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one", positionMs=61_000))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=0))
+        self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-two",
+                "value": None,
+                "trackId": TRACK_ID,
+            }
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        self.assertEqual(command["action"], "transfer")
+        self.assertEqual(command["positionMs"], 61_300)
+
+        # A second handoff reads the new source's own last heartbeat, so a
+        # transfer never carries a stale position from the first device.
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=5_000))
+        self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-one",
+                "value": None,
+                "trackId": TRACK_ID,
+            }
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
+        self.assertEqual(command["positionMs"], 5_300)
+
+    def test_transfer_position_is_clamped_to_the_wire_contract(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one", positionMs=0))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=0))
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-two", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        # Never negative, even for a source sitting at the very start.
+        self.assertEqual(command["positionMs"], 300)
+
+        # A source at the far end of the day is clamped to the same bound the
+        # heartbeat and seek fields use rather than overflowing it.
+        self.coordinator.heartbeat(
+            heartbeat_body("desktop-two", positionMs=86_400_000)
+        )
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-one", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
+        self.assertEqual(command["positionMs"], 86_400_000)
+
+    def test_transfer_without_a_live_source_omits_the_position(self):
+        # The only device transfers to itself: there is no other playhead to
+        # hand off, so the field is absent rather than zero.
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-one", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
+        self.assertNotIn("positionMs", command)
 
     def test_unknown_device_id_shapes_and_actions_are_rejected(self):
         self.coordinator.heartbeat(heartbeat_body("desktop-one"))
@@ -221,6 +290,65 @@ class PlaybackCoordinatorTests(unittest.TestCase):
         device = self.coordinator.devices()["devices"][0]
         self.assertIsNone(device["track"])
         self.assertFalse(device["playing"])
+
+
+class PlaybackLongPollTests(unittest.TestCase):
+    """The heartbeat wait itself, with real wall-clock waits under one second."""
+
+    def test_a_waiting_heartbeat_wakes_as_soon_as_a_command_is_queued(self):
+        coordinator = PlaybackCoordinator()
+        coordinator.heartbeat(heartbeat_body("desktop-one"))
+        coordinator.heartbeat(heartbeat_body("desktop-two"))
+        result = {}
+
+        def wait():
+            result["reply"] = coordinator.heartbeat(
+                heartbeat_body("desktop-two"), wait_seconds=5
+            )
+
+        waiter = threading.Thread(target=wait, daemon=True)
+        waiter.start()
+        time.sleep(0.05)
+        started = time.monotonic()
+        coordinator.command(command_body("pause", target="desktop-two"))
+        waiter.join(timeout=1)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(
+            [command["action"] for command in result["reply"]["commands"]],
+            ["pause"],
+        )
+        self.assertFalse(result["reply"]["active"])
+
+    def test_a_wait_that_times_out_returns_no_commands(self):
+        coordinator = PlaybackCoordinator()
+        coordinator.heartbeat(heartbeat_body("desktop-one"))
+        started = time.monotonic()
+        reply = coordinator.heartbeat(heartbeat_body("desktop-one"), wait_seconds=0.05)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(reply, {"active": True, "commands": []})
+
+    def test_a_waiter_wakes_when_its_device_expires(self):
+        clock = FakeClock()
+        coordinator = PlaybackCoordinator(clock=clock)
+        coordinator.heartbeat(heartbeat_body("desktop-one"))
+        result = {}
+
+        def wait():
+            result["reply"] = coordinator.heartbeat(
+                heartbeat_body("desktop-one"), wait_seconds=5
+            )
+
+        waiter = threading.Thread(target=wait, daemon=True)
+        waiter.start()
+        time.sleep(0.05)
+        clock.advance(PLAYBACK_DEVICE_TTL + 0.01)
+        # Any roster read purges, and the purge wakes the held heartbeat so it
+        # can register again instead of hanging until its own deadline.
+        self.assertEqual(coordinator.devices()["devices"], [])
+        waiter.join(timeout=1)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(result["reply"], {"active": False, "commands": []})
 
 
 class PlaybackApiTests(unittest.TestCase):
@@ -333,6 +461,55 @@ class PlaybackApiTests(unittest.TestCase):
             "/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-two")
         )
         self.assertEqual(json.loads(raw)["commands"], [])
+
+    def test_a_long_poll_heartbeat_returns_as_soon_as_a_command_arrives(self):
+        self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-one"))
+        self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body("desktop-two"))
+        received = {}
+
+        def wait():
+            status, raw = self.request(
+                "/v1/playback/heartbeat?wait_seconds=5",
+                method="POST",
+                body=heartbeat_body("desktop-two"),
+            )
+            received["status"] = status
+            received["body"] = json.loads(raw)
+
+        waiter = threading.Thread(target=wait, daemon=True)
+        waiter.start()
+        time.sleep(0.1)
+        started = time.monotonic()
+        status, _ = self.request(
+            "/v1/playback/command",
+            method="POST",
+            body=command_body("next", target="desktop-two"),
+        )
+        self.assertEqual(status, 200)
+        waiter.join(timeout=2)
+        self.assertFalse(waiter.is_alive())
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(received["status"], 200)
+        self.assertEqual(
+            [command["action"] for command in received["body"]["commands"]],
+            ["next"],
+        )
+
+    def test_wait_seconds_is_optional_and_bounded(self):
+        status, raw = self.request(
+            "/v1/playback/heartbeat?wait_seconds=0", method="POST", body=heartbeat_body()
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["commands"], [])
+
+        for query in ("wait_seconds=26", "wait_seconds=-1", "wait_seconds=nope", "wait_seconds="):
+            status, raw = self.request(
+                f"/v1/playback/heartbeat?{query}",
+                method="POST",
+                body=heartbeat_body(),
+            )
+            self.assertEqual(status, 400, query)
+            self.assertEqual(self.error_code(raw), "invalid_wait")
 
     def test_validation_failures_use_the_house_error_shape(self):
         self.request("/v1/playback/heartbeat", method="POST", body=heartbeat_body())
