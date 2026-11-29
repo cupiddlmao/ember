@@ -49,6 +49,9 @@ MAX_PLAYBACK_DEVICES = 64
 # A handoff restarts the track on the target; the source's last heartbeat can
 # be up to one poll behind, so the receiver adds this much when seeking.
 TRANSFER_LATENCY_MS = 300
+# The heartbeat long poll is deliberately shorter than the HTTP idle timeout
+# of the clients that use it and never longer than a device's own lifetime.
+MAX_WAIT_SECONDS = 25
 MAX_PENDING_COMMANDS = 64
 MAX_POSITION_MS = 86_400_000
 MAX_TRACK_TEXT = 300
@@ -162,6 +165,9 @@ class PlaybackCoordinator:
         ]
         for device_id in expired:
             del self._devices[device_id]
+        if expired:
+            # Long polls waiting on an expired device wake and re-register.
+            self._condition.notify_all()
         if self._active not in self._devices:
             # Exactly one live device stays active: the most recently heard.
             self._active = (
@@ -171,15 +177,22 @@ class PlaybackCoordinator:
             )
 
     def _wait_locked(self, device_id: str, timeout: float) -> None:
-        """Wait for commands to arrive; the phase 2 long-poll seam.
+        """Wait for commands to arrive; the long-poll seam.
 
-        Phase 1 passes 0, so heartbeat drains immediately. A later long poll
-        can pass a positive timeout and get the same drain-on-read semantics.
+        Wakes on a queued command, on this device's expiry (so it heartbeats
+        again before another caller reaps it), or when the wait elapses. The
+        caller already holds the condition; a fake clock bounds the wait and
+        the condition itself still waits in real time.
         """
-        deadline = self.clock() + timeout
+        playback = self._devices.get(device_id)
+        if playback is None:
+            return
+        deadline = min(
+            self.clock() + timeout, playback.last_seen + PLAYBACK_DEVICE_TTL
+        )
         while True:
-            playback = self._devices.get(device_id)
-            if playback is None or playback.commands:
+            current = self._devices.get(device_id)
+            if current is None or current.commands:
                 return
             remaining = deadline - self.clock()
             if remaining <= 0:

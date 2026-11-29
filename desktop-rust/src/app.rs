@@ -2735,6 +2735,7 @@ impl AppUi {
             && self.player.as_ref().is_some_and(Player::actually_playing);
         let volume = self.volume / 100.0;
         let claim = self.playback_sync.take_claim();
+        let wait_seconds = self.playback_sync.wait_seconds();
         let body = crate::playback_sync::heartbeat_body(
             self.playback_sync.identity(),
             track.as_ref(),
@@ -2745,7 +2746,7 @@ impl AppUi {
         );
         let weak = self.self_weak.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = crate::playback_sync::heartbeat(&body).await;
+            let result = crate::playback_sync::heartbeat(&body, wait_seconds).await;
             let Some(app) = weak.upgrade() else {
                 return;
             };

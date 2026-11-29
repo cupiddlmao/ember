@@ -31,7 +31,7 @@ from .music_service import (
     UpstreamError,
     youtube_signin_state,
 )
-from .playback_service import MAX_PLAYBACK_BODY, PlaybackCoordinator
+from .playback_service import MAX_PLAYBACK_BODY, MAX_WAIT_SECONDS, PlaybackCoordinator
 from .playlist_service import PlaylistInputError, PlaylistService
 
 VERSION = "0.6.0"
@@ -431,7 +431,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if route_path == LIBRARY_ROOT or library_match:
             return self._library(library_match.group(1) if library_match else None)
         if route_path.startswith("/v1/playback/"):
-            return self._playback(route_path)
+            return self._playback(route_path, parsed)
         if self.command != "GET":
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
@@ -596,9 +596,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"tracks": tracks})
         return HTTPStatus.OK
 
-    def _playback(self, route_path: str) -> int:
+    def _playback(self, route_path: str, parsed) -> int:
         if route_path == "/v1/playback/heartbeat":
-            return self._playback_post(self.server.playback.heartbeat)
+            try:
+                wait_seconds = self._playback_wait_seconds(parsed)
+            except LibraryError as error:
+                self._send_error(error.status, error.code, str(error))
+                return error.status
+            return self._playback_post(
+                lambda body: self.server.playback.heartbeat(body, wait_seconds)
+            )
         if route_path == "/v1/playback/command":
             return self._playback_post(self.server.playback.command)
         if route_path == "/v1/playback/devices":
@@ -616,6 +623,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             return HTTPStatus.OK
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown playback route.")
         return HTTPStatus.NOT_FOUND
+
+    def _playback_wait_seconds(self, parsed) -> int:
+        """The optional heartbeat long-poll duration; never a body field."""
+        if len(parsed.query) > 64:
+            raise LibraryError(
+                400, "invalid_wait", "wait_seconds must be a whole number from 0 to 25."
+            )
+        values = parse_qs(parsed.query, keep_blank_values=True)
+        raw = (values.get("wait_seconds") or ["0"])[0]
+        if not re.fullmatch(r"[0-9]{1,2}", raw or "") or int(raw) > MAX_WAIT_SECONDS:
+            raise LibraryError(
+                400, "invalid_wait", "wait_seconds must be a whole number from 0 to 25."
+            )
+        return int(raw)
 
     def _playback_post(self, operation) -> int:
         if self.command != "POST":
