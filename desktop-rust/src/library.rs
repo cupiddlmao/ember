@@ -340,6 +340,8 @@ fn spoken_length(total_ms: u64) -> String {
 
 pub enum Action {
     Request(Value),
+    /// Fetch suggestions for one playlist on the separate bridge worker.
+    Recommendations(String),
     OpenPlaylist(String),
     Play(Vec<Track>, usize),
     Queue(Track, bool),
@@ -363,6 +365,9 @@ pub struct LibraryPane {
     home_flow: gtk4::FlowBox,
     home_count: gtk4::Label,
     songs: gtk4::Box,
+    recommendations: gtk4::Box,
+    recommendations_for: Option<String>,
+    recommendations_pending: Option<String>,
     add: gtk4::Button,
     retry: gtk4::Button,
     discard: gtk4::Button,
@@ -727,10 +732,6 @@ fn hero_cover(
     cover.set_vexpand(false);
     cover.set_halign(gtk4::Align::Start);
     cover.set_valign(gtk4::Align::Start);
-    // Left square on purpose: SquareCover rounds a collage, but an AspectFrame
-    // scales its child instead of allocating it, so the clip never lands. The
-    // rail cards and sidebar covers are rounded; the page hero is a square of
-    // album art, which is how the library page has always read.
     cover.set_child(Some(&cover_body(urls, name, true, loader)));
     cover
 }
@@ -1333,6 +1334,10 @@ impl LibraryPane {
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
             );
         }
+        let recommendations = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        recommendations.add_css_class("playlist-recommendations");
+        recommendations.set_margin_top(26);
+        recommendations.set_visible(false);
         let pane = Rc::new(RefCell::new(Self {
             page,
             busy: false,
@@ -1349,6 +1354,9 @@ impl LibraryPane {
             home_flow,
             home_count,
             songs,
+            recommendations,
+            recommendations_for: None,
+            recommendations_pending: None,
             add: add.clone(),
             retry: retry.clone(),
             discard: discard.clone(),
@@ -1464,8 +1472,11 @@ impl LibraryPane {
     }
 
     pub fn load(pane: &Rc<RefCell<Self>>, id: &str) {
-        if let Ok(p) = pane.try_borrow() {
+        if let Ok(mut p) = pane.try_borrow_mut() {
             p.scroll.vadjustment().set_value(0.0);
+            // An explicit open asks for fresh suggestions, even when the same
+            // playlist is already on screen.
+            p.recommendations_for = None;
         }
         Self::request(pane, json!({"operation":"load","id":id}));
     }
@@ -1563,11 +1574,109 @@ impl LibraryPane {
         if rebuild {
             Self::render(pane);
         } else {
-            pane.borrow().render_chrome();
+            pane.borrow_mut().render_chrome();
         }
         if let Some(command) = queued {
             Self::request(pane, command);
         }
+    }
+
+    /// Apply a suggestions reply without going through the request gate.
+    ///
+    /// Only the two suggestion fields change, and only the section is rebuilt,
+    /// so a slow Last.fm reply can never disturb the hero or the song rows.
+    pub fn apply_recommendations(
+        pane: &Rc<RefCell<Self>>,
+        id: &str,
+        result: Result<LibraryState, String>,
+    ) {
+        {
+            let Ok(mut p) = pane.try_borrow_mut() else {
+                return;
+            };
+            if p.recommendations_pending.as_deref() == Some(id) {
+                p.recommendations_pending = None;
+            }
+            if p.state.detail.as_ref().map(|detail| detail.id.as_str()) != Some(id) {
+                // Another playlist was opened while this fetch ran; its later
+                // reply is the one that describes what is on screen.
+                return;
+            }
+            match result {
+                Ok(state) => {
+                    p.state.recommendations = state.recommendations;
+                    p.state.recommendation_error = state.recommendation_error;
+                }
+                Err(_) => {
+                    p.state.recommendations = Vec::new();
+                    p.state.recommendation_error =
+                        "Recommended songs are unavailable right now. Refresh to try again."
+                            .into();
+                }
+            }
+        }
+        let Ok(mut p) = pane.try_borrow_mut() else {
+            return;
+        };
+        let Some(detail) = p.state.detail.clone() else {
+            return;
+        };
+        let editable = p.state.online && !p.state.pending;
+        p.render_recommendations(pane, &detail, editable);
+    }
+
+    /// Fetch suggestions for the open playlist once, when it is opened.
+    ///
+    /// Called after a library reply is applied, never from the click path, so
+    /// opening a playlist costs one fast load and the suggestions arrive on
+    /// their own worker afterwards.
+    pub fn ensure_recommendations(pane: &Rc<RefCell<Self>>) {
+        let fetch = {
+            let Ok(p) = pane.try_borrow() else {
+                return;
+            };
+            let Some(detail) = p.state.detail.as_ref() else {
+                return;
+            };
+            if !p.state.online {
+                return;
+            }
+            p.recommendations_for.as_deref() != Some(detail.id.as_str())
+        };
+        if fetch {
+            Self::fetch_recommendations(pane);
+        }
+    }
+
+    /// Ask for suggestions without touching `busy` or the pending command.
+    ///
+    /// This is a second bridge call on its own worker: the pane's request gate
+    /// keeps carrying clicks while Last.fm answers. One request per playlist is
+    /// in flight; a newer playlist replaces it and its stale reply is ignored.
+    fn fetch_recommendations(pane: &Rc<RefCell<Self>>) -> bool {
+        let id = {
+            let Ok(p) = pane.try_borrow() else {
+                return false;
+            };
+            let Some(detail) = p.state.detail.as_ref() else {
+                return false;
+            };
+            if p.recommendations_pending.as_deref() == Some(detail.id.as_str()) {
+                return false;
+            }
+            detail.id.clone()
+        };
+        let Ok(mut p) = pane.try_borrow_mut() else {
+            return false;
+        };
+        p.recommendations_pending = Some(id.clone());
+        p.recommendations_for = Some(id.clone());
+        if p.tx.send(Action::Recommendations(id)).is_err() {
+            p.recommendations_pending = None;
+            p.recommendations_for = None;
+            return false;
+        }
+        true
     }
 
     pub fn reset(pane: &Rc<RefCell<Self>>) {
@@ -1575,6 +1684,8 @@ impl LibraryPane {
             let mut p = pane.borrow_mut();
             p.state = LibraryState::default();
             p.cover_art.clear();
+            p.recommendations_for = None;
+            p.recommendations_pending = None;
         }
         Self::render(pane);
         Self::request(pane, json!({"operation":"refresh"}));
@@ -1582,11 +1693,15 @@ impl LibraryPane {
 
     /// The cheap part of a render: labels and sensitivity that can change
     /// without the widget structure changing.
-    fn render_chrome(&self) {
+    fn render_chrome(&mut self) {
         self.add
             .set_sensitive(self.state.online && !self.state.pending);
         self.retry.set_visible(self.state.pending);
         self.discard.set_visible(self.state.pending);
+        if self.state.detail.is_none() {
+            self.recommendations_for = None;
+            self.recommendations_pending = None;
+        }
         self.status.set_text(if !self.state.error.is_empty() {
             &self.state.error
         } else if self.state.pending {
@@ -1726,6 +1841,8 @@ impl LibraryPane {
         self.tint_provider.load_from_string("");
         clear(&self.songs);
         clear(&self.rows);
+        clear(&self.recommendations);
+        self.recommendations.set_visible(false);
         self.rendered = 0;
         self.type_jump = TypeJump::default();
         self.playlist_tracks = Rc::new(Vec::new());
@@ -1887,7 +2004,11 @@ impl LibraryPane {
         self.playlist_tracks = tracks;
         self.songs.append(&self.rows);
         self.append_rows(pane, detail, editable);
-        self.append_recommendations(pane, detail, editable);
+        // The suggestions stay after the song list. The container is a stable
+        // widget so a reply can repaint that section without touching the
+        // hero or the rows the listener is looking at.
+        self.songs.append(&self.recommendations);
+        self.render_recommendations(pane, detail, editable);
     }
 
     fn jump_to_song(&mut self, pane: &Rc<RefCell<Self>>, ch: char) {
@@ -1943,19 +2064,26 @@ impl LibraryPane {
 
     /// The suggestion section, drawn only once there is something to show.
     ///
-    /// It sits after the song list, its Refresh reuses the library request
-    /// gate, and each Add reuses the ordinary shared-library append so the
-    /// server receipt is verified exactly like every other mutation.
-    fn append_recommendations(&mut self, pane: &Rc<RefCell<Self>>, detail: &Playlist, editable: bool) {
+    /// It sits after the song list, and its Refresh starts the separate
+    /// recommendations worker rather than the pane's request gate. Each Add
+    /// reuses the ordinary shared-library append so the server receipt is
+    /// verified exactly like every other mutation.
+    fn render_recommendations(
+        &mut self,
+        pane: &Rc<RefCell<Self>>,
+        detail: &Playlist,
+        editable: bool,
+    ) {
+        clear(&self.recommendations);
         let entries = detail.entries.as_deref().unwrap_or_default();
         let tracks = visible_recommendations(&self.state.recommendations, entries);
         let error = self.state.recommendation_error.trim().to_owned();
-        if tracks.is_empty() && error.is_empty() {
+        let loading = self.recommendations_pending.as_deref() == Some(detail.id.as_str());
+        self.recommendations
+            .set_visible(!tracks.is_empty() || !error.is_empty());
+        if !self.recommendations.is_visible() {
             return;
         }
-        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        section.add_css_class("playlist-recommendations");
-        section.set_margin_top(26);
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         header.add_css_class("playlist-songs-header");
         header.set_margin_bottom(4);
@@ -1964,27 +2092,31 @@ impl LibraryPane {
         titles.append(&label("Recommended", "section-title"));
         titles.append(&label("Based on what's in this playlist", "page-meta"));
         header.append(&titles);
-        let refresh = button("Refresh");
+        let refresh = button(if loading { "Loading…" } else { "Refresh" });
         refresh.add_css_class("library-secondary");
         refresh.set_valign(gtk4::Align::Center);
+        refresh.set_sensitive(!loading);
         refresh.set_tooltip_text(Some("Refresh recommended songs"));
         refresh.update_property(&[gtk4::accessible::Property::Label("Refresh recommended songs")]);
-        let command = json!({"operation": "recommendations", "id": detail.id.clone()});
         let weak = Rc::downgrade(pane);
-        refresh.connect_clicked(move |_| {
+        refresh.connect_clicked(move |button| {
+            // Immediate feedback: the reply repaints this section and the
+            // button comes back enabled, so no click waits on Last.fm.
+            button.set_sensitive(false);
+            button.set_label("Loading…");
             if let Some(pane) = weak.upgrade() {
-                Self::request(&pane, command.clone());
+                Self::fetch_recommendations(&pane);
             }
         });
         header.append(&refresh);
-        section.append(&header);
+        self.recommendations.append(&header);
         if !error.is_empty() {
             let line = label(&error, "library-status");
             line.set_wrap(true);
-            section.append(&line);
+            self.recommendations.append(&line);
         }
         for track in &tracks {
-            section.append(&recommendation_row(
+            self.recommendations.append(&recommendation_row(
                 pane,
                 detail,
                 track,
@@ -1993,7 +2125,6 @@ impl LibraryPane {
                 &self.tx,
             ));
         }
-        self.songs.append(&section);
     }
 
     fn append_rows(&mut self, pane: &Rc<RefCell<Self>>, detail: &Playlist, editable: bool) {
@@ -3087,6 +3218,67 @@ mod tests {
             tracks[0].uri,
             "https://music.youtube.com/watch?v=aaaaaaaaaaa"
         );
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn recommendation_replies_repaint_only_their_section() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        LibraryPane::apply(&pane, Ok(state()));
+        assert!(
+            rx.try_recv().is_err(),
+            "applying a load reply must not queue work in the pane"
+        );
+        let first_row = pane.borrow().rows.first_child().expect("rendered rows");
+        LibraryPane::ensure_recommendations(&pane);
+        let Action::Recommendations(id) = rx.try_recv().unwrap() else {
+            panic!("expected a suggestions request");
+        };
+        assert_eq!(id, "11111111-1111-4111-8111-111111111111");
+        assert!(
+            !pane.borrow().busy,
+            "suggestions must never occupy the request gate"
+        );
+        let mut reply = state();
+        reply.recommendations = vec![LibraryTrack {
+            id: "aaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: youtube(),
+        }];
+        LibraryPane::apply_recommendations(&pane, &id, Ok(reply));
+        assert_eq!(pane.borrow().state.recommendations.len(), 1);
+        assert_eq!(
+            pane.borrow().rows.first_child().unwrap(),
+            first_row,
+            "a suggestions reply must not rebuild the song rows"
+        );
+        assert!(pane.borrow().recommendations_pending.is_none());
+        // A reply for a playlist that is no longer open is ignored.
+        let before = pane.borrow().state.recommendations.clone();
+        LibraryPane::apply_recommendations(
+            &pane,
+            "44444444-4444-4444-8444-444444444444",
+            Ok(state()),
+        );
+        assert_eq!(pane.borrow().state.recommendations, before);
         parent.close();
     }
 

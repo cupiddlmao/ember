@@ -1,4 +1,5 @@
 """Private single-library client; never returns or logs the access key."""
+import contextlib
 import copy
 import fcntl
 import hashlib
@@ -6,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,6 +57,34 @@ def read_json(path, limit=24 * 1024 * 1024):
     if len(data) > limit:
         raise ValueError("Private library file is too large.")
     return json.loads(data)
+
+
+CACHE_UNREADABLE = "Private library cache cannot be read. The file was left untouched; restore it before editing."
+
+
+@contextlib.contextmanager
+def library_lock():
+    """Serialize cache reads and writes between bridge processes.
+
+    Every command runs as its own process. A busy lock means another command
+    is mid-write, which takes milliseconds except while a save receipt is being
+    verified; retrying briefly keeps a recommendation merge from blocking a
+    click, and the final blocking wait guarantees the write eventually lands.
+    """
+    with (root() / "library.lock").open("a") as lock:
+        for attempt in range(40):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 39:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    break
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def connection():
@@ -231,6 +261,57 @@ def refresh_recommendations(server, key, playlist_id, state):
             continue
 
 
+def cached_state(path):
+    try:
+        state = read_json(path) if path.exists() else empty_state()
+        if not isinstance(state, dict) or not isinstance(state.get("playlists"), list):
+            raise ValueError("Invalid cache")
+        return state
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def recommendations_action(server, key, path, command):
+    """Refresh one playlist's suggestions without holding the library lock.
+
+    The Last.fm-backed request may take RECOMMENDATIONS_TIMEOUT seconds. The
+    lock guards the cache every other command reads and writes, so holding it
+    across the fetch would queue playlist opens behind recommendations; the
+    fetch runs unlocked and only the merge back into the cache takes the lock.
+    """
+    try:
+        pid = identifier(command.get("id"))
+    except (TypeError, ValueError):
+        return {**empty_state(), "pending": False, "online": False, "error": "Invalid library request."}
+    # A different playlist was opened while this request was queued; there is
+    # nothing to fetch and nothing to merge.
+    with library_lock():
+        state = cached_state(path)
+        if state is None:
+            return {**empty_state(), "pending": False, "online": False, "error": CACHE_UNREADABLE}
+        detail = state.get("detail")
+        if not isinstance(detail, dict) or detail.get("id") != pid:
+            return {**state, "pending": state.get("pending") is not None}
+    fetched = {"recommendations": [], "recommendationError": ""}
+    refresh_recommendations(server, key, pid, fetched)
+    with library_lock():
+        state = cached_state(path)
+        if state is None:
+            return {**empty_state(), "pending": False, "online": False, "error": CACHE_UNREADABLE}
+        state["online"] = True
+        state["error"] = ""
+        state["acknowledged"] = False
+        detail = state.get("detail")
+        if isinstance(detail, dict) and detail.get("id") == pid:
+            state["recommendations"] = fetched["recommendations"]
+            state["recommendationError"] = fetched["recommendationError"]
+            try:
+                private_save(path, state)
+            except OSError:
+                pass
+        return {**state, "pending": state.get("pending") is not None}
+
+
 def identifier(value):
     if not isinstance(value, str) or str(uuid.UUID(value)) != value:
         raise ValueError("Invalid playlist identifier.")
@@ -262,18 +343,16 @@ def execute(command):
         return {**empty_state(), "pending": False, "online": False, "error": "The private playlist connection file cannot be read. Restore or remove it in Settings, then retry."}
     path = root() / (hashlib.sha256(server.encode()).hexdigest() + ".json")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root() / "library.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            state = read_json(path) if path.exists() else empty_state()
-            if not isinstance(state, dict) or not isinstance(state.get("playlists"), list):
-                raise ValueError("Invalid cache")
-        except (OSError, ValueError, TypeError):
+    action = command.get("operation", "refresh")
+    if action == "recommendations":
+        return recommendations_action(server, key, path, command)
+    with library_lock():
+        state = cached_state(path)
+        if state is None:
             # Do not overwrite an unreadable pending mutation.
-            return {**empty_state(), "pending": False, "online": False, "error": "Private library cache cannot be read. The file was left untouched; restore it before editing."}
+            return {**empty_state(), "pending": False, "online": False, "error": CACHE_UNREADABLE}
         state["online"] = False
         state["error"] = ""
-        action = command.get("operation", "refresh")
         acknowledged = False
         try:
             if action == "retry":
@@ -289,10 +368,6 @@ def execute(command):
                 except OSError:
                     state["pending"] = pending
                     raise
-            elif action == "recommendations":
-                pid = identifier(command.get("id"))
-                state["detail"] = request(server, key, "GET", "/" + pid)
-                refresh_recommendations(server, key, pid, state)
             elif action in {"create", "rename", "delete", "add", "remove", "move"}:
                 if state.get("pending") is not None:
                     raise ValueError("Retry the pending save before editing.")
@@ -340,7 +415,7 @@ def execute(command):
                 except Exception:
                     state["pending"] = None
                     raise
-            elif action not in {"refresh", "load", "recommendations"}:
+            elif action not in {"refresh", "load"}:
                 raise ValueError("Unknown library operation.")
 
             if action == "retry" or action in {"create", "rename", "delete", "add", "remove", "move"}:
@@ -361,11 +436,15 @@ def execute(command):
                 else:
                     state["detail"] = request(server, key, "GET", "/" + pending["id"])
             elif action == "load":
+                # Opening a playlist is a plain read. Suggestions arrive from
+                # the separate recommendations action, whose 25-second Last.fm
+                # budget must never sit inside this reply.
                 pid = identifier(command.get("id"))
                 if not state.get("detail") or state["detail"].get("id") != pid:
                     state["detail"] = None
+                    state["recommendations"] = []
+                    state["recommendationError"] = ""
                 state["detail"] = request(server, key, "GET", "/" + pid)
-                refresh_recommendations(server, key, pid, state)
             state["playlists"] = request(server, key, "GET")["playlists"]
             ids = {p["id"] for p in state["playlists"]}
             if state.get("detail") and state["detail"]["id"] not in ids:
