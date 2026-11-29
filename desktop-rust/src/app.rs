@@ -288,6 +288,7 @@ fn activate(application: &gtk4::Application) {
         devices_list: player.devices_list,
         playback_sync: crate::playback_sync::PlaybackSync::new(),
         sync_remote: false,
+        pending_transfer_seek: None,
         titlebar: player.titlebar,
         compact: Cell::new(false),
         progress_suppress,
@@ -1651,6 +1652,8 @@ struct AppUi {
     playback_sync: crate::playback_sync::PlaybackSync,
     /// True while applying remote commands, so they never claim the session.
     sync_remote: bool,
+    /// A transfer's handoff position, applied once the new stream is playing.
+    pending_transfer_seek: Option<u64>,
     titlebar: crate::responsive::ResponsiveBar,
     compact: Cell<bool>,
     progress_suppress: Rc<Cell<bool>>,
@@ -2014,6 +2017,9 @@ impl AppUi {
 
     fn begin_entry(&mut self, entry: &QueueEntry, refresh_lyrics: bool) {
         self.cancel_radio();
+        // A handoff seek belongs to the stream it arrived with, never to a
+        // later local selection.
+        self.pending_transfer_seek = None;
         self.cached_playback = None;
         if let Some(bridge) = &self.bridge {
             bridge.cancel_cache();
@@ -2510,6 +2516,14 @@ impl AppUi {
         match event.kind {
             PlayerEventKind::Playing => {
                 if self.playback.on_playing() {
+                    // A transfer whose track had to resolve can only seek once
+                    // the stream is actually loaded. Keep sync_remote so the
+                    // handoff seek does not claim the session back.
+                    if let Some(position) = self.pending_transfer_seek.take() {
+                        self.sync_remote = true;
+                        self.seek_to_ms(position);
+                        self.sync_remote = false;
+                    }
                     self.set_play_icon(true);
                     self.refresh_transport();
                     self.set_status("Playing.", false);
@@ -4067,7 +4081,8 @@ impl crate::playback_sync::Transport for SyncTransport<'_> {
         self.app.set_volume(percent);
     }
 
-    fn transfer(&mut self, track_id: Option<&str>) {
+    fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>) {
+        let mut restarted = false;
         if let Some(track_id) = track_id {
             let current = self
                 .app
@@ -4078,10 +4093,23 @@ impl crate::playback_sync::Transport for SyncTransport<'_> {
                 && let Some(entry) = self.app.queue.select_track(track_id) {
                     self.app.refresh_queue_view();
                     self.app.begin_entry(&entry, true);
+                    restarted = true;
                 }
         }
         if !self.app.playback.wants_play() {
             self.app.toggle_play();
+        }
+        // Seeking needs a loaded stream: a freshly transferred track resolves
+        // first, so its handoff position waits for the Playing event.
+        match position_ms {
+            Some(position) if restarted || !self.app.playback.stream_loaded() => {
+                self.app.pending_transfer_seek = Some(position);
+            }
+            Some(position) => {
+                self.app.pending_transfer_seek = None;
+                self.app.seek_to_ms(position);
+            }
+            None => {}
         }
     }
 }
