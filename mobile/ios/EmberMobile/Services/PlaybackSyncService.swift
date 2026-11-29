@@ -187,7 +187,11 @@ enum PlaybackSyncCore {
             guard let value = row["value"] as? Int else { return nil }
             return .seek(clampPosition(value))
         case "volume":
-            guard let value = row["value"] as? Double else { return nil }
+            // A JSON number arrives as NSNumber, but an integer volume
+            // (for example exactly 1) is a Swift Int once re-boxed, so accept
+            // both rather than dropping the command.
+            let value = (row["value"] as? Double) ?? (row["value"] as? Int).map(Double.init)
+            guard let value else { return nil }
             return .volume(clampVolume(value))
         case "transfer":
             let position = (row["positionMs"] as? Int).map(clampPosition)
