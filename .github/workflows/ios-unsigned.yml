@@ -91,6 +91,14 @@ jobs:
             -o /tmp/ember-lyrics-timing-check
           /tmp/ember-lyrics-timing-check
 
+      - name: Check playback sync protocol core
+        run: |
+          swiftc -parse-as-library \
+            mobile/ios/EmberMobile/Services/PlaybackSyncService.swift \
+            mobile/ios/tests/PlaybackSyncCheck.swift \
+            -o /tmp/ember-playback-sync-check
+          /tmp/ember-playback-sync-check
+
       - name: Build for iPhone (unsigned)
         working-directory: mobile/ios
         run: |

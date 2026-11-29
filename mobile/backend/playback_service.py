@@ -6,13 +6,22 @@ The only durable facts (device id, connection) live on the clients.
 
 Wire contract (JSON keys are camelCase, matching the rest of this API):
 
-POST /v1/playback/heartbeat
+POST /v1/playback/heartbeat[?wait_seconds=0..25]
     {"device": {"id", "name", "kind"}, "track": {"id", "title", "artist"} | null,
      "positionMs": int, "playing": bool, "volume": float, "claim": bool}
+
+    wait_seconds defaults to 0. A positive value long-polls: the reply is held
+    until a command is queued for this device, the device's TTL runs out, or
+    the wait elapses, so controls feel instant without a busy poll.
 
 POST /v1/playback/command
     {"action": "play|pause|volume|next|prev|seek|transfer",
      "target": device id, "value": number | null, "trackId": video id | null}
+
+    A transfer command also carries the handoff position, derived server-side:
+        "positionMs": source device's last heartbeat position + 300 ms of
+                      latency compensation, clamped to >= 0 and one day;
+                      omitted when no live source device is known.
 
 GET /v1/playback/devices
     {"devices": [{"id", "name", "kind", "playing", "track", "positionMs",
@@ -20,8 +29,7 @@ GET /v1/playback/devices
 
 Commands are drained on read: every command a heartbeat returns is applied
 exactly once by that device. A lost response therefore loses that command
-rather than replaying it later, which is the phase 1 contract; phase 2's long
-poll can wait on the condition variable without changing this queue.
+rather than replaying it later.
 """
 from __future__ import annotations
 
@@ -38,6 +46,12 @@ from .library_store import LibraryError
 # commands are dropped so a stale laptop cannot be transferred to.
 PLAYBACK_DEVICE_TTL = 10.0
 MAX_PLAYBACK_DEVICES = 64
+# A handoff restarts the track on the target; the source's last heartbeat can
+# be up to one poll behind, so the receiver adds this much when seeking.
+TRANSFER_LATENCY_MS = 300
+# The heartbeat long poll is deliberately shorter than the HTTP idle timeout
+# of the clients that use it and never longer than a device's own lifetime.
+MAX_WAIT_SECONDS = 25
 MAX_PENDING_COMMANDS = 64
 MAX_POSITION_MS = 86_400_000
 MAX_TRACK_TEXT = 300
@@ -151,6 +165,9 @@ class PlaybackCoordinator:
         ]
         for device_id in expired:
             del self._devices[device_id]
+        if expired:
+            # Long polls waiting on an expired device wake and re-register.
+            self._condition.notify_all()
         if self._active not in self._devices:
             # Exactly one live device stays active: the most recently heard.
             self._active = (
@@ -160,15 +177,22 @@ class PlaybackCoordinator:
             )
 
     def _wait_locked(self, device_id: str, timeout: float) -> None:
-        """Wait for commands to arrive; the phase 2 long-poll seam.
+        """Wait for commands to arrive; the long-poll seam.
 
-        Phase 1 passes 0, so heartbeat drains immediately. A later long poll
-        can pass a positive timeout and get the same drain-on-read semantics.
+        Wakes on a queued command, on this device's expiry (so it heartbeats
+        again before another caller reaps it), or when the wait elapses. The
+        caller already holds the condition; a fake clock bounds the wait and
+        the condition itself still waits in real time.
         """
-        deadline = self.clock() + timeout
+        playback = self._devices.get(device_id)
+        if playback is None:
+            return
+        deadline = min(
+            self.clock() + timeout, playback.last_seen + PLAYBACK_DEVICE_TTL
+        )
         while True:
-            playback = self._devices.get(device_id)
-            if playback is None or playback.commands:
+            current = self._devices.get(device_id)
+            if current is None or current.commands:
                 return
             remaining = deadline - self.clock()
             if remaining <= 0:
@@ -265,16 +289,27 @@ class PlaybackCoordinator:
             playback = self._devices.get(target)
             if playback is None:
                 raise LibraryError(404, "not_found", "That device is not connected.")
+            position_ms = None
             if action == "transfer":
+                # The source is whoever was active before the handoff; its last
+                # heartbeat is the only position the server knows, so the
+                # receiver can resume instead of restarting from zero.
+                source = self._devices.get(self._active) if self._active else None
                 self._active = target
+                if source is not None and source.id != target:
+                    position_ms = min(
+                        MAX_POSITION_MS,
+                        max(0, source.position_ms + TRANSFER_LATENCY_MS),
+                    )
 
-            signature = (action, value, track_id)
+            signature = (action, value, track_id, position_ms)
             if playback.commands:
                 previous = playback.commands[-1]
                 if (
                     previous["action"],
                     previous["value"],
                     previous["trackId"],
+                    previous.get("positionMs"),
                 ) == signature:
                     # A repeat of the command still sitting at the tail replaces
                     # it rather than growing the queue (volume scratch, etc.).
@@ -286,14 +321,15 @@ class PlaybackCoordinator:
                     "This device has too many pending commands. Retry shortly.",
                 )
             playback.seq += 1
-            playback.commands.append(
-                {
-                    "seq": playback.seq,
-                    "action": action,
-                    "value": value,
-                    "trackId": track_id,
-                }
-            )
+            command = {
+                "seq": playback.seq,
+                "action": action,
+                "value": value,
+                "trackId": track_id,
+            }
+            if position_ms is not None:
+                command["positionMs"] = position_ms
+            playback.commands.append(command)
             self._condition.notify_all()
             return {"ok": True, "seq": playback.seq}
 

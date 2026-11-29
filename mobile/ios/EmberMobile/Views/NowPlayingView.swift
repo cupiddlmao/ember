@@ -4,10 +4,12 @@ struct NowPlayingView: View {
     @ObservedObject var player: PlayerController
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var sync = PlaybackSyncService.shared
 
     @State private var isScrubbing = false
     @State private var scrubTime: Double = 0
     @State private var showingQueue = false
+    @State private var showingDevices = false
     @State private var lyricsTrack: Track?
 
     var body: some View {
@@ -42,9 +44,18 @@ struct NowPlayingView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .preferredColorScheme(.dark)
+        .task {
+            sync.start(model: model, player: player)
+        }
         .sheet(isPresented: $showingQueue) {
             QueueView()
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $showingDevices) {
+            PlaybackDevicesSheet(sync: sync)
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(.dark)
         }
         .sheet(item: $lyricsTrack) { track in
             LyricsView(track: track, player: player)
@@ -91,6 +102,19 @@ struct NowPlayingView: View {
                 }
                 .accessibilityLabel("Add to playlist")
                 .disabled(model.queue.current == nil)
+
+                Button {
+                    showingDevices = true
+                } label: {
+                    Image(systemName: "airplayaudio")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Listen on another device")
 
                 Button {
                     lyricsTrack = model.queue.current?.track
@@ -182,6 +206,7 @@ struct NowPlayingView: View {
                         scrubTime = player.currentTime
                         isScrubbing = true
                     } else {
+                        sync.markLocalAction()
                         player.seek(to: scrubTime)
                         isScrubbing = false
                     }
@@ -204,6 +229,7 @@ struct NowPlayingView: View {
     private var controls: some View {
         HStack(spacing: 22) {
             Button {
+                sync.markLocalAction()
                 model.playPreviousTrack()
             } label: {
                 Image(systemName: "backward.fill")
@@ -215,6 +241,7 @@ struct NowPlayingView: View {
             .accessibilityLabel("Previous track")
 
             Button {
+                sync.markLocalAction()
                 player.seek(to: max(0, player.currentTime - 15))
             } label: {
                 Image(systemName: "gobackward.15")
@@ -226,6 +253,7 @@ struct NowPlayingView: View {
             .disabled(!model.isCurrentTrackLoaded)
 
             Button {
+                sync.markLocalAction()
                 player.togglePlayPause()
             } label: {
                 ZStack {
@@ -243,6 +271,7 @@ struct NowPlayingView: View {
             .accessibilityLabel(model.isPlaybackActive ? "Pause" : "Play or retry selected track")
 
             Button {
+                sync.markLocalAction()
                 player.seek(to: min(player.duration, player.currentTime + 15))
             } label: {
                 Image(systemName: "goforward.15")
@@ -254,6 +283,7 @@ struct NowPlayingView: View {
             .disabled(!model.isCurrentTrackLoaded)
 
             Button {
+                sync.markLocalAction()
                 model.playNextTrack()
             } label: {
                 Image(systemName: "forward.fill")
@@ -276,5 +306,126 @@ struct NowPlayingView: View {
         }
         .foregroundStyle(EmberTheme.faintText)
         .padding(.bottom, 12)
+    }
+}
+
+/// The "Listen on ..." picker: the same roster the desktop shows, with the
+/// phone's own row checked and every other live device one tap away.
+private struct PlaybackDevicesSheet: View {
+    @ObservedObject var sync: PlaybackSyncService
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack {
+            EmberTheme.backgroundGradient.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("LISTEN ON")
+                        .font(.system(size: 11, weight: .bold))
+                        .tracking(2.2)
+                        .foregroundStyle(EmberTheme.faintText)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Color.white.opacity(0.08))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close device list")
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
+
+                ScrollView {
+                    VStack(spacing: 8) {
+                        if sync.devices.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "airplayaudio")
+                                    .font(.system(size: 30, weight: .light))
+                                    .foregroundStyle(EmberTheme.faintText)
+                                Text("No other devices")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(EmberTheme.secondaryText)
+                                Text("Open Ember on your desktop or another device and it will appear here.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(EmberTheme.faintText)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 36)
+                            .padding(.horizontal, 20)
+                        } else {
+                            ForEach(sync.devices) { device in
+                                row(device)
+                            }
+                        }
+
+                        if let error = sync.errorMessage {
+                            Text(error)
+                                .font(.system(size: 12))
+                                .foregroundStyle(EmberTheme.pinkSoft)
+                                .padding(.top, 6)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 24)
+                }
+            }
+        }
+        .task {
+            await sync.refreshDevices()
+        }
+    }
+
+    private func row(_ device: PlaybackSyncCore.DeviceRow) -> some View {
+        let isSelf = device.id == sync.identity.id
+        return Button {
+            Task {
+                await sync.transfer(to: device.id)
+                dismiss()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: device.kind == "desktop" ? "desktopcomputer" : "iphone")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(EmberTheme.pink)
+                    .frame(width: 26)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(device.name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(isSelf ? "This iPhone" : (device.playing ? "Playing now" : "Paused"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(EmberTheme.faintText)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if device.active {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 17))
+                        .foregroundStyle(EmberTheme.pink)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color.white.opacity(device.active ? 0.10 : 0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSelf || device.active)
+        .opacity(isSelf || device.active ? 0.72 : 1)
+        .accessibilityLabel("Listen on \(device.name)")
     }
 }
