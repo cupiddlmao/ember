@@ -61,7 +61,7 @@ impl TypeJump {
 
 const MAX_COVER_ART: usize = 4;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct LibraryState {
     pub playlists: Vec<Playlist>,
     pub detail: Option<Playlist>,
@@ -77,7 +77,7 @@ pub struct LibraryState {
     pub recommendation_error: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
@@ -87,13 +87,13 @@ pub struct Playlist {
     pub entries: Option<Vec<Entry>>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Entry {
     pub id: String,
     pub track: LibraryTrack,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryTrack {
     pub id: String,
@@ -208,6 +208,26 @@ fn validate_playlist(p: &Playlist) -> Result<(), String> {
 fn valid_name(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty() && value.chars().count() <= 120 && !value.chars().any(char::is_control)
+}
+
+/// Whether a library reply changes anything the pane's widgets are built
+/// from.
+///
+/// The bridge answers with the whole library for every refresh, and routine
+/// replies (window focus, returning to the Library tab, the follow-up refresh
+/// after a save) usually describe exactly what is already on screen. Rebuilding
+/// the hero, every visible row, the recommendation section, the sidebar and the
+/// home rail for such a reply is pure main-thread work, so an unchanged reply
+/// is skipped. `error` and `acknowledged` are receipts shown in labels and
+/// dialogs; `online` and `pending` are included because the row menus bind
+/// their sensitivity to them.
+fn needs_rebuild(shown: &LibraryState, incoming: &LibraryState) -> bool {
+    shown.playlists != incoming.playlists
+        || shown.detail != incoming.detail
+        || shown.recommendations != incoming.recommendations
+        || shown.recommendation_error != incoming.recommendation_error
+        || shown.online != incoming.online
+        || shown.pending != incoming.pending
 }
 
 /// Recommended songs that the playlist does not already hold.
@@ -1097,6 +1117,7 @@ fn recommendation_row(
     track: &LibraryTrack,
     editable: bool,
     loader: &Rc<RefCell<ArtworkLoader>>,
+    tx: &mpsc::Sender<Action>,
 ) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     row.add_css_class("library-song");
@@ -1124,6 +1145,27 @@ fn recommendation_row(
     let duration = label(&recommendation_duration(track.duration_ms), "song-duration");
     duration.set_valign(gtk4::Align::Center);
     row.append(&duration);
+    // A suggestion is playable on its own; the row does not need to be in the
+    // playlist first. Map it exactly like the add path maps it, so the queued
+    // track has the same URI and validated metadata.
+    let playable = track.playable().ok();
+    let play = button("Play");
+    play.add_css_class("library-secondary");
+    play.add_css_class("recommendation-play");
+    play.set_valign(gtk4::Align::Center);
+    play.set_sensitive(playable.is_some());
+    play.set_tooltip_text(Some(&format!("Play {}", track.title)));
+    play.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "Play {} by {}",
+        track.title, track.artist
+    ))]);
+    if let Some(playable) = playable {
+        let play_tx = tx.clone();
+        play.connect_clicked(move |_| {
+            let _ = play_tx.send(Action::Play(vec![playable.clone()], 0));
+        });
+    }
+    row.append(&play);
     let add = button("Add");
     add.add_css_class("library-secondary");
     add.add_css_class("recommendation-add");
@@ -1477,25 +1519,31 @@ impl LibraryPane {
     }
 
     pub fn apply(pane: &Rc<RefCell<Self>>, result: Result<LibraryState, String>) {
-        let queued = {
+        let (queued, rebuild) = {
             let mut p = pane.borrow_mut();
             p.busy = false;
-            match result {
+            let rebuild = match result {
                 Ok(state) => {
                     let acknowledged = state.acknowledged;
+                    let rebuild = needs_rebuild(&p.state, &state);
                     p.state = state;
                     if acknowledged
                         && let Some((window, _)) = p.popup.take() {
                             window.close();
                         }
+                    rebuild
                 }
                 Err(_) => {
+                    // Losing the connection has to re-disable the row menus;
+                    // an already-offline pane only needs its status refreshed.
+                    let rebuild = p.state.online;
                     p.state.online = false;
                     p.state.error =
                         "Library request interrupted. Refresh to recover any pending save before editing."
                             .into();
+                    rebuild
                 }
-            }
+            };
             if let Some((window, status)) = &p.popup {
                 window.set_sensitive(true);
                 let message = if !p.state.error.is_empty() {
@@ -1510,9 +1558,13 @@ impl LibraryPane {
                 };
                 status.set_text(&message);
             }
-            p.pending.take()
+            (p.pending.take(), rebuild)
         };
-        Self::render(pane);
+        if rebuild {
+            Self::render(pane);
+        } else {
+            pane.borrow().render_chrome();
+        }
         if let Some(command) = queued {
             Self::request(pane, command);
         }
@@ -1528,23 +1580,30 @@ impl LibraryPane {
         Self::request(pane, json!({"operation":"refresh"}));
     }
 
-    fn render(pane: &Rc<RefCell<Self>>) {
-        let mut p = pane.borrow_mut();
-        let editable = p.state.online && !p.state.pending;
-        p.add.set_sensitive(editable);
-        p.retry.set_visible(p.state.pending);
-        p.discard.set_visible(p.state.pending);
-        p.status.set_text(if !p.state.error.is_empty() {
-            &p.state.error
-        } else if p.state.pending {
+    /// The cheap part of a render: labels and sensitivity that can change
+    /// without the widget structure changing.
+    fn render_chrome(&self) {
+        self.add
+            .set_sensitive(self.state.online && !self.state.pending);
+        self.retry.set_visible(self.state.pending);
+        self.discard.set_visible(self.state.pending);
+        self.status.set_text(if !self.state.error.is_empty() {
+            &self.state.error
+        } else if self.state.pending {
             "A save is pending. Retry it before making another edit."
-        } else if !p.state.online {
+        } else if !self.state.online {
             "Cached library · read only. Refresh to reconnect."
         } else {
             ""
         });
+        self.set_page_header(self.state.detail.is_none());
+    }
+
+    fn render(pane: &Rc<RefCell<Self>>) {
+        let mut p = pane.borrow_mut();
+        p.render_chrome();
+        let editable = p.state.online && !p.state.pending;
         let detail = p.state.detail.take();
-        p.set_page_header(detail.is_none());
         let selected = detail.as_ref().map(|detail| detail.id.clone());
         let selected_cover = detail.as_ref().map(|detail| {
             (
@@ -1931,6 +1990,7 @@ impl LibraryPane {
                 track,
                 editable,
                 &self.artwork_loader,
+                &self.tx,
             ));
         }
         self.songs.append(&section);
@@ -2852,6 +2912,78 @@ mod tests {
         assert!(unsafe_state.validate().is_err());
     }
     #[test]
+    fn unchanged_library_replies_do_not_force_a_rebuild() {
+        let shown = state();
+        assert!(!needs_rebuild(&shown, &shown.clone()));
+
+        // Receipts and status lines only touch labels and dialogs.
+        let mut receipt = shown.clone();
+        receipt.acknowledged = true;
+        assert!(!needs_rebuild(&shown, &receipt));
+        let mut status = shown.clone();
+        status.error = "Library request failed.".into();
+        assert!(!needs_rebuild(&shown, &status));
+
+        // Anything the widgets draw from must rebuild.
+        let mut renamed = shown.clone();
+        renamed.playlists[0].name = "GG nights".into();
+        assert!(needs_rebuild(&shown, &renamed));
+        let mut recommended = shown.clone();
+        recommended.recommendations = vec![LibraryTrack {
+            id: "aaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: youtube(),
+        }];
+        assert!(needs_rebuild(&shown, &recommended));
+        let mut pending = shown.clone();
+        pending.pending = true;
+        assert!(needs_rebuild(&shown, &pending));
+        let mut offline = shown.clone();
+        offline.online = false;
+        assert!(needs_rebuild(&shown, &offline));
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn identical_library_replies_reuse_the_rendered_rows() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, _rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        LibraryPane::apply(&pane, Ok(state()));
+        assert_eq!(pane.borrow().rendered, 2);
+        let first = pane.borrow().rows.first_child().expect("rendered rows");
+        // A refresh sets this before its reply arrives.
+        pane.borrow().status.set_text("Loading shared library…");
+        LibraryPane::apply(&pane, Ok(state()));
+        assert_eq!(
+            pane.borrow().rows.first_child().unwrap(),
+            first,
+            "an unchanged reply must keep the existing row widgets"
+        );
+        assert_eq!(
+            pane.borrow().status.text(),
+            "",
+            "the status line must still clear"
+        );
+        parent.close();
+    }
+
+    #[test]
     fn recommendations_are_bounded_valid_and_filter_against_the_playlist() {
         let mut recommended = state().validate().unwrap();
         let template = LibraryTrack {
@@ -2896,6 +3028,66 @@ mod tests {
         let mut too_long = recommended;
         too_long.recommendation_error = "x".repeat(1001);
         assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn recommendation_play_queues_the_suggestion() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        let mut populated = state();
+        populated.recommendations = vec![LibraryTrack {
+            id: "aaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: youtube(),
+        }];
+        LibraryPane::apply(&pane, Ok(populated));
+        fn find(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+            if widget.has_css_class(class) {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find(&current, class) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let play = find(pane.borrow().page.upcast_ref(), "recommendation-play")
+            .expect("the suggestion row offers Play")
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert!(play.is_sensitive());
+        play.emit_clicked();
+        let Action::Play(tracks, index) = rx.try_recv().unwrap() else {
+            panic!("expected the suggestion to play");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "Suggested");
+        assert_eq!(
+            tracks[0].uri,
+            "https://music.youtube.com/watch?v=aaaaaaaaaaa"
+        );
+        parent.close();
     }
 
     #[test]

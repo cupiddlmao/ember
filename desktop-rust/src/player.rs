@@ -95,8 +95,17 @@ impl Player {
         self.id
     }
 
-    pub fn set_volume(&self, volume: f64) {
-        self.playbin.set_property("volume", volume.clamp(0.0, 1.0));
+    /// Sets the volume from a 0–1 slider position.
+    ///
+    /// playbin's `volume` is a linear amplitude, so a linear slider makes the
+    /// top half of its travel sound almost identical: half amplitude is only
+    /// about −6 dB. Cubing the position gives equal slider steps roughly
+    /// equal loudness steps. Every caller (the 0–100 scale, MPRIS and the
+    /// default) keeps sending a plain position; this is the only place the
+    /// perceptual curve is applied.
+    pub fn set_volume(&self, position: f64) {
+        self.playbin
+            .set_property("volume", volume_amplitude(position));
     }
 
     /// Sets the temporary stream URI and starts playback. The URI is never
@@ -158,6 +167,12 @@ impl Player {
             .map(|_| ())
             .map_err(|_| "This recording could not seek to that timestamp.".to_owned())
     }
+}
+
+/// Maps a 0–1 volume position to the linear amplitude playbin expects.
+fn volume_amplitude(position: f64) -> f64 {
+    let position = position.clamp(0.0, 1.0);
+    position * position * position
 }
 
 impl Drop for Player {
@@ -230,6 +245,17 @@ mod tests {
                 }
             })
             .expect("thread context");
+    }
+
+    #[test]
+    fn volume_positions_follow_a_cubic_curve() {
+        assert_eq!(volume_amplitude(0.0), 0.0);
+        assert_eq!(volume_amplitude(1.0), 1.0);
+        assert_eq!(volume_amplitude(0.5), 0.125);
+        assert!((volume_amplitude(0.7) - 0.343).abs() < 1e-12);
+        // Positions outside the scale are clamped rather than inverted.
+        assert_eq!(volume_amplitude(-0.4), 0.0);
+        assert_eq!(volume_amplitude(1.4), 1.0);
     }
 
     #[test]
