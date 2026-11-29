@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 from .audio_cache import AudioCache
 from .config import Settings
 from .lastfm_service import LastFM
-from .library_store import LibraryError, LibraryStore
+from .library_store import LibraryError, LibraryStore, track_metadata
 from .lyrics_service import LyricsError, LyricsService
 from .music_service import (
     SIGNIN_MISSING,
@@ -56,7 +57,15 @@ LYRICS_ROUTE = re.compile(r"^/v1/tracks/([\w-]{11})/lyrics$", re.ASCII)
 
 LIBRARY_ROOT = "/v1/library/playlists"
 LIBRARY_ROUTE = re.compile(r"^/v1/library/playlists/([a-f0-9-]{36})$", re.ASCII)
+LIBRARY_RECOMMENDATIONS_ROUTE = re.compile(
+    r"^/v1/library/playlists/([a-f0-9-]{36})/recommendations$", re.ASCII
+)
 MAX_LIBRARY_BODY = 8 * 1024 * 1024
+# One Last.fm query per seed, five at a time, and at most fifteen suggestions in
+# the reply. MusicService.radio resolves twelve of those per call, so the reply
+# is bounded by whichever ceiling is lower.
+MAX_PLAYLIST_SEEDS = 5
+MAX_PLAYLIST_RECOMMENDATIONS = 15
 
 logger = logging.getLogger("ember.api")
 logger.addHandler(logging.NullHandler())
@@ -100,6 +109,110 @@ def _cached_signin_state() -> str:
 
 def _reject_json_constant(_value):
     raise ValueError("Non-finite JSON number")
+
+
+def recommendation_identity(title: str, artist: str) -> tuple[str, str]:
+    """A casefolded artist+title pair, ignoring differences in spacing."""
+    return " ".join(title.split()).casefold(), " ".join(artist.split()).casefold()
+
+
+def usable_track_text(title, artist) -> bool:
+    return not any(
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 300
+        or any(ord(character) < 32 for character in value)
+        for value in (title, artist)
+    )
+
+
+def playlist_seeds(entries) -> list[dict]:
+    """Sample up to five recordings spread across a playlist's entries.
+
+    Repeats of one artist+title are collapsed first, so a playlist that holds
+    the same song twice cannot spend every seed on it. The sampling positions
+    are evenly spaced, which keeps a few adjacent favourites from deciding the
+    suggestions for the whole playlist.
+    """
+    tracks, seen = [], set()
+    for entry in entries if isinstance(entries, list) else []:
+        track = entry.get("track") if isinstance(entry, dict) else None
+        if not isinstance(track, dict):
+            continue
+        title, artist = track.get("title"), track.get("artist")
+        if not usable_track_text(title, artist):
+            continue
+        identity = recommendation_identity(title, artist)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        tracks.append({"title": title.strip(), "artist": artist.strip()})
+    count = min(MAX_PLAYLIST_SEEDS, len(tracks))
+    return [tracks[index * len(tracks) // count] for index in range(count)]
+
+
+def playlist_recommendation_candidates(results, entries) -> list[dict]:
+    """Merge per-seed suggestions, one seed at a time, and bound the mix.
+
+    Interleaving keeps the first seed from filling the whole section. Anything
+    already in the playlist, or already taken from an earlier seed, is dropped
+    by its casefolded artist+title identity.
+    """
+    excluded = set()
+    for entry in entries if isinstance(entries, list) else []:
+        track = entry.get("track") if isinstance(entry, dict) else None
+        if isinstance(track, dict) and usable_track_text(track.get("title"), track.get("artist")):
+            excluded.add(recommendation_identity(track["title"], track["artist"]))
+    candidates, seen, row = [], set(), 0
+    while (
+        len(candidates) < MAX_PLAYLIST_RECOMMENDATIONS
+        and any(row < len(result) for result in results)
+    ):
+        for result in results:
+            if row >= len(result):
+                continue
+            item = result[row]
+            title, artist = (item.get("title"), item.get("artist")) if isinstance(item, dict) else (None, None)
+            if not usable_track_text(title, artist):
+                continue
+            identity = recommendation_identity(title, artist)
+            if identity in excluded or identity in seen:
+                continue
+            candidates.append({"title": title.strip(), "artist": artist.strip()})
+            seen.add(identity)
+            if len(candidates) >= MAX_PLAYLIST_RECOMMENDATIONS:
+                break
+        row += 1
+    return candidates
+
+
+def recommendation_track(track) -> dict | None:
+    """One resolved recording, projected onto the fields a suggestion carries.
+
+    The library store's own track validator decides what is playable; artwork
+    on an unapproved host is dropped rather than hiding the whole song.
+    """
+    if not isinstance(track, dict):
+        return None
+    candidate = {
+        key: track.get(key)
+        for key in ("id", "title", "artist", "album", "durationMs", "artworkUrl", "source")
+        if key in track
+    }
+    try:
+        clean = track_metadata(candidate)
+    except LibraryError:
+        try:
+            clean = track_metadata({key: value for key, value in candidate.items() if key != "artworkUrl"})
+        except LibraryError:
+            return None
+    return {
+        "id": clean["id"],
+        "title": clean["title"],
+        "artist": clean["artist"],
+        "durationMs": clean["durationMs"],
+        "artworkUrl": clean["artworkUrl"],
+    }
 
 
 class RateLimiter:
@@ -307,6 +420,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             except LibraryError as error:
                 self._send_error(error.status, error.code, str(error))
                 return error.status
+        recommendation_route = LIBRARY_RECOMMENDATIONS_ROUTE.fullmatch(route_path)
+        if recommendation_route:
+            return self._library_recommendations(recommendation_route.group(1))
         library_match = LIBRARY_ROUTE.fullmatch(route_path)
         if route_path == LIBRARY_ROOT or library_match:
             return self._library(library_match.group(1) if library_match else None)
@@ -399,6 +515,70 @@ class ApiHandler(BaseHTTPRequestHandler):
             return 503
         self._send_json(status, data)
         return status
+
+    def _library_recommendations(self, playlist_id):
+        if self.command != "POST":
+            self._send_error(405, "method_not_allowed", "Use POST.", {"Allow": "POST"})
+            return 405
+        # This route takes no body. Unread bytes would be parsed as the next
+        # request on a kept-alive connection, so refuse to reuse it.
+        if (
+            self.headers.get("Transfer-Encoding") is not None
+            or self.headers.get("Content-Length", "0").strip() not in ("", "0")
+        ):
+            self.close_connection = True
+        try:
+            playlist = self.server.library.get(playlist_id)
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        except sqlite3.OperationalError:
+            self._send_error(503, "library_unavailable", "Playlist storage is busy or unavailable. Retry the same request.")
+            return 503
+        entries = playlist.get("entries") or []
+        seeds = playlist_seeds(entries)
+        if not seeds:
+            # Nothing to base suggestions on, and no upstream call worth a job.
+            self._send_json(HTTPStatus.OK, {"tracks": []})
+            return HTTPStatus.OK
+
+        if not self._begin_job():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        try:
+            failure = None
+            results = []
+            with ThreadPoolExecutor(max_workers=MAX_PLAYLIST_SEEDS) as pool:
+                futures = [pool.submit(self.server.lastfm.recommendations, seed) for seed in seeds]
+                for future in futures:
+                    try:
+                        results.append(future.result())
+                    except LibraryError as error:
+                        # One unavailable seed must not discard the others, but
+                        # when every seed fails the first reason is the real one.
+                        failure = failure or error
+                        results.append([])
+            if failure is not None and not any(results):
+                raise failure
+            candidates = playlist_recommendation_candidates(results, entries)
+            tracks, seen_ids = [], set()
+            # Same resolution path as the Last.fm radio action, which itself
+            # resolves at most twelve suggestions per call.
+            for track in self.server.service.radio(candidates):
+                projected = recommendation_track(track)
+                if projected is None or projected["id"] in seen_ids:
+                    continue
+                seen_ids.add(projected["id"])
+                tracks.append(projected)
+                if len(tracks) >= MAX_PLAYLIST_RECOMMENDATIONS:
+                    break
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        finally:
+            self.server.jobs.release()
+
+        self._send_json(HTTPStatus.OK, {"tracks": tracks})
+        return HTTPStatus.OK
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
