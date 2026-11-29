@@ -136,7 +136,7 @@ def lastfm(command):
     try:
         _, payload = request_json(*connection(), "POST", "/v1/lastfm", body)
     except Rejected as error:
-        code = error.code if error.code in {"event_conflict", "lastfm_disconnected", "invalid_listen"} else "unavailable"
+        code = error.code if error.code in {"event_conflict", "lastfm_disconnected", "invalid_listen", "invalid_id"} else "unavailable"
         message = error.message or "Last.fm could not complete this request. Retry shortly."
         raise LastFMError(code, message) from None
     return payload
