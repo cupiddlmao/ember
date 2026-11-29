@@ -63,19 +63,28 @@ struct PlaybackSyncCheck {
           {"seq":4,"action":"definitely-not-real"},
           {"seq":5,"action":"transfer","trackId":"dQw4w9WgXcQ","positionMs":-5},
           {"seq":6,"action":"next"},
-          {"seq":6,"action":"previous"}
+          {"seq":6,"action":"previous"},
+          {"seq":7,"action":"transfer","trackId":"dQw4w9WgXcQ","positionMs":1500,
+           "track":{"id":"dQw4w9WgXcQ","title":"Relayed Song","artist":"Relayed Artist"}}
         ]}
         """#
         let reply = PlaybackSyncCore.parseHeartbeat(Data(replyJSON.utf8))
         assert(reply?.active == true)
-        assert(reply?.commands.map(\.seq) == [1, 2, 3, 5, 6])
+        assert(reply?.commands.map(\.seq) == [1, 2, 3, 5, 6, 7])
         assert(reply?.commands[0].command == .pause)
         assert(reply?.commands[1].command == .volume(1))
         assert(reply?.commands[2].command == .seek(61_000))
         assert(reply?.commands[3].command == .transfer(
-            trackID: "dQw4w9WgXcQ", positionMs: 0))
+            trackID: "dQw4w9WgXcQ", track: nil, positionMs: 0))
         let repeatedSeq = reply?.commands[4].command
         assert(repeatedSeq == .next || repeatedSeq == .previous)
+        // The newer command carries the source track summary so a receiver
+        // without the recording queued can start it.
+        assert(reply?.commands[5].command == .transfer(
+            trackID: "dQw4w9WgXcQ",
+            track: PlaybackSyncCore.TrackSummary(
+                id: "dQw4w9WgXcQ", title: "Relayed Song", artist: "Relayed Artist"),
+            positionMs: 1_500))
         assert(PlaybackSyncCore.parseHeartbeat(Data(#"{"active":true}"#.utf8)) == nil)
 
         assert(PlaybackSyncCore.command(from: ["action": "play"]) == .play)
@@ -85,10 +94,44 @@ struct PlaybackSyncCheck {
         assert(PlaybackSyncCore.command(from: ["action": "volume", "value": -2]) == .volume(0))
         let legacyTransfer = PlaybackSyncCore.command(
             from: ["action": "transfer", "trackId": "dQw4w9WgXcQ"])
-        assert(legacyTransfer == .transfer(trackID: "dQw4w9WgXcQ", positionMs: nil))
+        assert(legacyTransfer == .transfer(
+            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
         let badTransfer = PlaybackSyncCore.command(
             from: ["action": "transfer", "trackId": "short", "positionMs": 900])
-        assert(badTransfer == .transfer(trackID: nil, positionMs: 900))
+        assert(badTransfer == .transfer(trackID: nil, track: nil, positionMs: 900))
+
+        // A well-formed summary parses into the transfer command.
+        let summarizedTransfer = PlaybackSyncCore.command(from: [
+            "action": "transfer",
+            "trackId": "dQw4w9WgXcQ",
+            "positionMs": 1500,
+            "track": ["id": "dQw4w9WgXcQ", "title": "Song", "artist": "Artist"]
+        ])
+        assert(summarizedTransfer == .transfer(
+            trackID: "dQw4w9WgXcQ",
+            track: PlaybackSyncCore.TrackSummary(
+                id: "dQw4w9WgXcQ", title: "Song", artist: "Artist"),
+            positionMs: 1_500))
+
+        // A malformed or incomplete summary is ignored without losing the
+        // command itself.
+        let badSummary = PlaybackSyncCore.command(from: [
+            "action": "transfer", "trackId": "dQw4w9WgXcQ",
+            "track": ["id": "short", "title": "Song", "artist": "Artist"]
+        ])
+        assert(badSummary == .transfer(
+            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
+        let blankSummary = PlaybackSyncCore.command(from: [
+            "action": "transfer", "trackId": "dQw4w9WgXcQ",
+            "track": ["id": "dQw4w9WgXcQ", "title": "  ", "artist": "Artist"]
+        ])
+        assert(blankSummary == .transfer(
+            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
+        let scalarSummary = PlaybackSyncCore.command(from: [
+            "action": "transfer", "trackId": "dQw4w9WgXcQ", "track": "not-an-object"
+        ])
+        assert(scalarSummary == .transfer(
+            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
 
         let devicesJSON = #"""
         {"devices":[
@@ -104,6 +147,6 @@ struct PlaybackSyncCheck {
         assert(devices?.first?.trackTitle == "Song")
         assert(PlaybackSyncCore.parseDevices(Data(#"{}"#.utf8)) == nil)
 
-        print("Playback sync: stable device identity, heartbeat payload, seq draining, position clamping and device list passed")
+        print("Playback sync: stable device identity, heartbeat payload, seq draining, transfer summaries, position clamping and device list passed")
     }
 }
