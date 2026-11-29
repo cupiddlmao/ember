@@ -136,6 +136,63 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(json.loads(path.read_text()).get("pending"))
         self.assertTrue(state["online"])
 
+    def test_loading_a_playlist_recommends_and_add_appends_the_suggestion(self):
+        detail = self.create()
+        state = self.call("add", id=detail["id"], track=TRACK)
+        self.assertTrue(state["acknowledged"], state)
+        detail = state["detail"]
+        self.server.lastfm.key = "test-key"
+        self.server.lastfm.call = lambda method, **params: {"similartracks": {"track": [
+            {"name": "Suggested Song", "artist": {"name": "Suggested Artist"}}]}}
+        state = self.call("load", id=detail["id"])
+        self.assertEqual(state["recommendationError"], "")
+        [suggestion] = state["recommendations"]
+        self.assertEqual(
+            (suggestion["title"], suggestion["artist"], suggestion["source"]),
+            ("Suggested Song", "Suggested Artist", "youtube"),
+        )
+        self.assertEqual(set(suggestion), {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"})
+        state = self.call("add", id=detail["id"], track=suggestion)
+        self.assertTrue(state["acknowledged"], state)
+        self.assertEqual(
+            [entry["track"]["title"] for entry in state["detail"]["entries"]],
+            ["Awake", "Suggested Song"],
+        )
+        # A recording already in the playlist is never suggested again.
+        state = self.call("recommendations", id=detail["id"])
+        self.assertEqual(state["recommendations"], [])
+
+    def test_recommendation_failures_stay_inside_the_section(self):
+        detail = self.create()
+        original = client.request_json
+
+        def refuse(server, key, method, path, body=None, timeout=15):
+            if path.endswith("/recommendations"):
+                raise client.Rejected(
+                    503,
+                    "lastfm_not_configured",
+                    "Configure Last.fm API credentials on the Ember server for Song radio.",
+                )
+            return original(server, key, method, path, body)
+
+        with patch.object(client, "request_json", side_effect=refuse):
+            state = self.call("recommendations", id=detail["id"])
+        self.assertTrue(state["online"])
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["recommendations"], [])
+        self.assertIn("Last.fm", state["recommendationError"])
+        self.assertEqual(state["detail"]["id"], detail["id"])
+
+        def offline(server, key, method, path, body=None, timeout=15):
+            if path.endswith("/recommendations"):
+                raise TimeoutError()
+            return original(server, key, method, path, body)
+
+        with patch.object(client, "request_json", side_effect=offline):
+            state = self.call("recommendations", id=detail["id"])
+        self.assertTrue(state["online"])
+        self.assertIn("Refresh", state["recommendationError"])
+
     def test_discard_requires_a_pending_save(self):
         self.create()
         state = self.call("discard")
