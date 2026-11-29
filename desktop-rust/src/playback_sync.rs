@@ -11,7 +11,9 @@
 //!   heartbeat: device{id,name,kind}, track{id,title,artist}|null,
 //!              positionMs, playing, volume, claim
 //!   command:   action, target, value, trackId; a transfer also carries the
-//!              server-derived positionMs handoff (absent when no source)
+//!              server-derived positionMs handoff (absent when no source) and
+//!              the source track{id,title,artist} summary, so a device that
+//!              never had the recording queued can still start it
 //!   devices:   id, name, kind, playing, track, positionMs, volume, active,
 //!              lastSeenAgeMs
 //!
@@ -143,6 +145,69 @@ fn default_name() -> String {
     }
 }
 
+/// The source device's track, as a transfer command carries it.
+///
+/// A receiving device that never had this recording in its queue has no other
+/// metadata for it, so this summary is what lets it start playback. It carries
+/// no duration or artwork; those arrive when the resolver answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+}
+
+impl TransferTrack {
+    /// Parses a transfer command's optional summary. A malformed summary is
+    /// ignored rather than dropping the command, so an older server and a
+    /// newer one keep working.
+    fn parse(row: &Value) -> Option<Self> {
+        let value = row.get("track")?.as_object()?;
+        let id = value.get("id")?.as_str().filter(|id| valid_video_id(id))?;
+        Some(Self {
+            id: id.to_owned(),
+            title: summary_text(value.get("title"))?,
+            artist: summary_text(value.get("artist"))?,
+        })
+    }
+
+    /// A playable track built only from the summary. Heartbeat sends the
+    /// artist line (artists joined with " · "), so split it back apart.
+    pub fn to_track(&self) -> Track {
+        let mut artists: Vec<String> = self
+            .artist
+            .split(" · ")
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_owned)
+            .take(8)
+            .collect();
+        if artists.is_empty() {
+            artists.push(self.artist.clone());
+        }
+        Track {
+            id: self.id.clone(),
+            uri: format!("https://music.youtube.com/watch?v={}", self.id),
+            name: self.title.clone(),
+            artists,
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url: None,
+        }
+    }
+}
+
+fn summary_text(value: Option<&Value>) -> Option<String> {
+    let text: String = value?
+        .as_str()?
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(300)
+        .collect();
+    let text = text.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
 /// One transport instruction returned by a heartbeat.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -154,6 +219,9 @@ pub enum Command {
     Volume(f64),
     Transfer {
         track_id: Option<String>,
+        /// The source device's track, when the server knew it. Lets a
+        /// receiver without the recording queued start it anyway.
+        track: Option<TransferTrack>,
         /// The source device's playhead, plus the server's latency allowance.
         position_ms: Option<u64>,
     },
@@ -175,6 +243,7 @@ impl Command {
             "volume" => Self::Volume(row.get("value")?.as_f64()?.clamp(0.0, 1.0)),
             "transfer" => Self::Transfer {
                 track_id,
+                track: TransferTrack::parse(row),
                 position_ms: row
                     .get("positionMs")
                     .and_then(Value::as_u64)
@@ -510,7 +579,12 @@ pub trait Transport {
     fn previous(&mut self);
     fn seek(&mut self, position_ms: u64);
     fn set_volume(&mut self, position: f64);
-    fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>);
+    fn transfer(
+        &mut self,
+        track_id: Option<&str>,
+        track: Option<&TransferTrack>,
+        position_ms: Option<u64>,
+    );
 }
 
 /// Applies one command idempotently: replaying play/pause must not toggle.
@@ -532,9 +606,11 @@ pub fn apply(command: &Command, transport: &mut impl Transport) {
         Command::Volume(position) => transport.set_volume(position.clamp(0.0, 1.0)),
         Command::Transfer {
             track_id,
+            track,
             position_ms,
         } => transport.transfer(
             track_id.as_deref(),
+            track.as_ref(),
             position_ms.map(|position| position.min(MAX_POSITION_MS)),
         ),
     }
@@ -729,7 +805,7 @@ mod tests {
         volume: f64,
         queue: Vec<&'static str>,
         index: usize,
-        transferred: Option<(Option<String>, Option<u64>)>,
+        transferred: Option<(Option<String>, Option<TransferTrack>, Option<u64>)>,
         plays: u32,
         pauses: u32,
     }
@@ -760,8 +836,17 @@ mod tests {
         fn set_volume(&mut self, position: f64) {
             self.volume = position;
         }
-        fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>) {
-            self.transferred = Some((track_id.map(str::to_owned), position_ms));
+        fn transfer(
+            &mut self,
+            track_id: Option<&str>,
+            track: Option<&TransferTrack>,
+            position_ms: Option<u64>,
+        ) {
+            self.transferred = Some((
+                track_id.map(str::to_owned),
+                track.cloned(),
+                position_ms,
+            ));
             self.playing = true;
             if let Some(position) = position_ms {
                 self.position = position.min(MAX_POSITION_MS);
@@ -824,10 +909,12 @@ mod tests {
                 (3, Command::Seek(5000)),
                 (5, Command::Transfer {
                     track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track: None,
                     position_ms: Some(12_500),
                 }),
                 (6, Command::Transfer {
                     track_id: None,
+                    track: None,
                     position_ms: None,
                 }),
             ]
@@ -881,13 +968,14 @@ mod tests {
         apply(
             &Command::Transfer {
                 track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track: None,
                 position_ms: None,
             },
             &mut player,
         );
         assert_eq!(
             player.transferred,
-            Some((Some("dQw4w9WgXcQ".to_owned()), None))
+            Some((Some("dQw4w9WgXcQ".to_owned()), None, None))
         );
     }
 
@@ -904,6 +992,7 @@ mod tests {
         apply(
             &Command::Transfer {
                 track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track: None,
                 position_ms: None,
             },
             &mut player,
@@ -914,6 +1003,7 @@ mod tests {
         apply(
             &Command::Transfer {
                 track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track: None,
                 position_ms: Some(61_300),
             },
             &mut player,
@@ -921,18 +1011,95 @@ mod tests {
         assert_eq!(player.position, 61_300);
         assert_eq!(
             player.transferred,
-            Some((Some("dQw4w9WgXcQ".to_owned()), Some(61_300)))
+            Some((Some("dQw4w9WgXcQ".to_owned()), None, Some(61_300)))
         );
 
         // The handoff position is bounded like every other wire position.
         apply(
             &Command::Transfer {
                 track_id: None,
+                track: None,
                 position_ms: Some(u64::MAX),
             },
             &mut player,
         );
         assert_eq!(player.position, MAX_POSITION_MS);
+    }
+
+    #[test]
+    fn transfer_commands_carry_the_source_track_summary() {
+        let summary = TransferTrack {
+            id: "dQw4w9WgXcQ".to_owned(),
+            title: "Source Song".to_owned(),
+            artist: "One · Two".to_owned(),
+        };
+        let value = json!({
+            "active": false,
+            "commands": [
+                {"seq": 1, "action": "transfer", "value": null,
+                 "trackId": "dQw4w9WgXcQ", "positionMs": 12_500,
+                 "track": {"id": "dQw4w9WgXcQ", "title": "Source Song",
+                           "artist": "One · Two"}},
+                // A malformed summary is ignored; the command still parses.
+                {"seq": 2, "action": "transfer", "value": null,
+                 "trackId": "dQw4w9WgXcQ",
+                 "track": {"id": "short", "title": "Nope", "artist": "Nope"}},
+                {"seq": 3, "action": "transfer", "value": null,
+                 "trackId": "dQw4w9WgXcQ",
+                 "track": {"id": "dQw4w9WgXcQ", "title": "", "artist": "One"}},
+                {"seq": 4, "action": "transfer", "value": null,
+                 "trackId": "dQw4w9WgXcQ", "track": "not-an-object"},
+            ],
+        });
+        let heartbeat = parse_heartbeat(&value).expect("heartbeat");
+        assert_eq!(
+            heartbeat.commands,
+            vec![
+                (1, Command::Transfer {
+                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track: Some(summary.clone()),
+                    position_ms: Some(12_500),
+                }),
+                (2, Command::Transfer {
+                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track: None,
+                    position_ms: None,
+                }),
+                (3, Command::Transfer {
+                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track: None,
+                    position_ms: None,
+                }),
+                (4, Command::Transfer {
+                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track: None,
+                    position_ms: None,
+                }),
+            ]
+        );
+
+        // The summary becomes a playable track without inventing metadata.
+        let track = summary.to_track();
+        assert_eq!(track.id, "dQw4w9WgXcQ");
+        assert_eq!(track.name, "Source Song");
+        assert_eq!(track.artist_line(), "One · Two");
+        assert_eq!(track.uri, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(track.duration_ms, 0);
+        assert!(track.validate().is_ok());
+
+        let mut player = FakeTransport::default();
+        apply(
+            &Command::Transfer {
+                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track: Some(summary.clone()),
+                position_ms: Some(9_000),
+            },
+            &mut player,
+        );
+        assert_eq!(
+            player.transferred,
+            Some((Some("dQw4w9WgXcQ".to_owned()), Some(summary), Some(9_000)))
+        );
     }
 
     #[test]

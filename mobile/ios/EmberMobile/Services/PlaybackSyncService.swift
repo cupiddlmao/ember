@@ -42,7 +42,10 @@ enum PlaybackSyncCore {
         case previous
         case seek(Int)
         case volume(Double)
-        case transfer(trackID: String?, positionMs: Int?)
+        /// `track` is the source device's summary: a receiver that never had
+        /// the recording queued needs it to start playback. Older servers
+        /// omit it, and the case then behaves exactly as it always did.
+        case transfer(trackID: String?, track: TrackSummary?, positionMs: Int?)
     }
 
     struct QueuedCommand: Equatable {
@@ -195,10 +198,33 @@ enum PlaybackSyncCore {
             return .volume(clampVolume(value))
         case "transfer":
             let position = (row["positionMs"] as? Int).map(clampPosition)
-            return .transfer(trackID: trackID, positionMs: position)
+            return .transfer(
+                trackID: trackID,
+                track: transferTrack(from: row["track"]),
+                positionMs: position
+            )
         default:
             return nil
         }
+    }
+
+    /// The transfer command's optional source track summary. A malformed
+    /// summary is ignored: the command still applies with the older fallback.
+    static func transferTrack(from value: Any?) -> TrackSummary? {
+        guard let row = value as? [String: Any],
+              let id = row["id"] as? String, validTrackID(id),
+              let title = summaryText(row["title"]),
+              let artist = summaryText(row["artist"]) else { return nil }
+        return TrackSummary(id: id, title: title, artist: artist)
+    }
+
+    static func summaryText(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        let cleaned = String(text
+            .filter { !$0.isNewline && !$0.isControlCharacter }
+            .prefix(300))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     static func parseDevices(_ data: Data) -> [DeviceRow]? {
@@ -535,14 +561,33 @@ extension PlaybackSyncService {
         case .volume(let position):
             volume = position
             player.setVolume(position)
-        case .transfer(let trackID, let positionMs):
+        case .transfer(let trackID, let summary, let positionMs):
             // A transfer is allowed to restart playback after it resolves.
             suppressClaimUntil = Date().addingTimeInterval(4)
-            if let trackID, player.track?.id != trackID,
-               let entry = model?.queue.entries.first(where: { $0.track.id == trackID }) {
-                model?.playQueueEntry(entry)
-                if let positionMs {
-                    pendingTransferSeek = (trackID, positionMs)
+            if let trackID, player.track?.id != trackID {
+                if let entry = model?.queue.entries.first(where: { $0.track.id == trackID }) {
+                    model?.playQueueEntry(entry)
+                    if let positionMs {
+                        pendingTransferSeek = (trackID, positionMs)
+                    }
+                } else if let summary, summary.id == trackID, let model {
+                    // This device never had the recording queued, so the
+                    // command summary is the only copy of its metadata. Start
+                    // it the way a search result does; the handoff seek waits
+                    // for the resolved player exactly like the queue path.
+                    model.play(Track(
+                        id: summary.id,
+                        title: summary.title,
+                        artist: summary.artist,
+                        album: "",
+                        durationMs: 0,
+                        artworkUrl: nil
+                    ))
+                    if let positionMs {
+                        pendingTransferSeek = (trackID, positionMs)
+                    }
+                } else if let positionMs {
+                    player.seek(to: Double(positionMs) / 1000)
                 }
             } else if let positionMs {
                 player.seek(to: Double(positionMs) / 1000)
