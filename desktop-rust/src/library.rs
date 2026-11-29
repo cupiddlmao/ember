@@ -651,8 +651,10 @@ fn cover_body(
     grid.set_vexpand(true);
     grid.set_column_homogeneous(true);
     grid.set_row_homogeneous(true);
-    grid.set_column_spacing(1);
-    grid.set_row_spacing(1);
+    // Flush tiles: a spacing gutter painted the dark cover surface between
+    // every tile, which read as four bordered squares instead of one collage.
+    grid.set_column_spacing(0);
+    grid.set_row_spacing(0);
     let urls: Vec<&String> = urls.iter().take(MAX_COVER_ART).collect();
     if urls.is_empty() {
         grid.attach(&cover_fallback(name, large), 0, 0, 2, 2);
@@ -725,14 +727,18 @@ fn hero_cover(
     urls: &[String],
     name: &str,
     loader: &Rc<RefCell<ArtworkLoader>>,
-) -> gtk4::AspectFrame {
-    let cover = gtk4::AspectFrame::new(0.5, 0.5, 1.0, false);
+) -> crate::artwork::SquareCover {
+    let cover: crate::artwork::SquareCover = glib::Object::new();
     cover.add_css_class("hero-cover");
     cover.set_hexpand(false);
     cover.set_vexpand(false);
     cover.set_halign(gtk4::Align::Start);
     cover.set_valign(gtk4::Align::Start);
-    cover.set_child(Some(&cover_body(urls, name, true, loader)));
+    // SquareCover clips its child, so the collage carries one radius on its
+    // outer edge and every tile stays square; an AspectFrame scaled the child
+    // instead of allocating it, which left the clip and the tile radii to
+    // disagree at the corners.
+    cover_body(urls, name, true, loader).set_parent(&cover);
     cover
 }
 fn card_cover(
@@ -2087,8 +2093,10 @@ impl LibraryPane {
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         header.add_css_class("playlist-songs-header");
         header.set_margin_bottom(4);
+        // The titles keep their natural width so Refresh sits directly beside
+        // them in this section instead of being pushed to the window edge.
+        header.set_halign(gtk4::Align::Start);
         let titles = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        titles.set_hexpand(true);
         titles.append(&label("Recommended", "section-title"));
         titles.append(&label("Based on what's in this playlist", "page-meta"));
         header.append(&titles);
@@ -3218,6 +3226,140 @@ mod tests {
             tracks[0].uri,
             "https://music.youtube.com/watch?v=aaaaaaaaaaa"
         );
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn hero_collage_is_flush_and_recommendations_stay_in_their_section() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, _rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        let mut populated = state();
+        populated.recommendations = vec![LibraryTrack {
+            id: "aaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: youtube(),
+        }];
+        {
+            // Four distinct covers, so the hero is a real 2x2 collage.
+            let detail = populated.detail.as_mut().unwrap();
+            let entries = detail.entries.as_mut().unwrap();
+            let template = entries[0].clone();
+            *entries = (0..4)
+                .map(|index| {
+                    let mut entry = template.clone();
+                    entry.id = format!("{index:08x}-2222-4222-8222-222222222222");
+                    entry.track.artwork_url =
+                        Some(format!("https://i.ytimg.com/{index}.jpg"));
+                    entry
+                })
+                .collect();
+            detail.track_count = 4;
+        }
+        LibraryPane::apply(&pane, Ok(populated));
+        fn find(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+            if widget.has_css_class(class) {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find(&current, class) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(include_str!("style.css"));
+        gtk4::style_context_add_provider_for_display(
+            &gdk::Display::default().unwrap(),
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let page = pane.borrow().page.clone();
+        parent.set_child(Some(&page));
+        parent.set_default_size(1180, 760);
+        parent.present();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < until {
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let cover = find(page.upcast_ref(), "hero-cover").expect("hero cover");
+        assert!(
+            cover.is::<crate::artwork::SquareCover>(),
+            "the hero must clip one shared radius around the whole collage"
+        );
+        let collage = find(page.upcast_ref(), "playlist-cover")
+            .expect("hero collage")
+            .downcast::<gtk4::Grid>()
+            .unwrap();
+        assert!(collage.is_column_homogeneous() && collage.is_row_homogeneous());
+        assert_eq!(collage.column_spacing(), 0, "tile gutters must be gone");
+        assert_eq!(collage.row_spacing(), 0, "tile gutters must be gone");
+        let mut tiles = Vec::new();
+        let mut child = collage.first_child();
+        while let Some(current) = child {
+            tiles.push(current.width());
+            child = current.next_sibling();
+        }
+        assert_eq!(tiles.len(), 4, "four equal covers make the square");
+        assert!(
+            cover.width() >= 200 && cover.width() == cover.height(),
+            "hero collapsed to {}x{}",
+            cover.width(),
+            cover.height()
+        );
+        assert_eq!(collage.width(), cover.width());
+        assert!(
+            tiles
+                .iter()
+                .all(|width| (*width - collage.width() / 2).abs() <= 1),
+            "collage tiles are not flush halves: {tiles:?} in {} px",
+            collage.width()
+        );
+
+        let section = find(page.upcast_ref(), "playlist-recommendations")
+            .expect("recommended section");
+        assert!(section.is_visible());
+        assert!(
+            section.next_sibling().is_none(),
+            "Recommended must be the last section on the page"
+        );
+        assert_eq!(
+            section.prev_sibling().unwrap(),
+            pane.borrow().rows.clone().upcast::<gtk4::Widget>(),
+            "Recommended must sit below the song rows"
+        );
+        let header = section.first_child().expect("section header");
+        assert!(header.has_css_class("playlist-songs-header"));
+        let titles = header.first_child().expect("section titles");
+        let refresh = titles
+            .next_sibling()
+            .expect("Refresh sits directly right of the titles")
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert_eq!(refresh.label().as_deref(), Some("Refresh"));
+        assert_eq!(refresh.parent().unwrap(), header);
         parent.close();
     }
 
