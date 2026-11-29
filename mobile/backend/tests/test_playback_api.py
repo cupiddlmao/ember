@@ -167,11 +167,79 @@ class PlaybackCoordinatorTests(unittest.TestCase):
         self.assertTrue(response["active"])
         self.assertEqual(
             response["commands"],
-            [{"seq": 1, "action": "transfer", "value": None, "trackId": TRACK_ID}],
+            [
+                {
+                    "seq": 1,
+                    "action": "transfer",
+                    "value": None,
+                    "trackId": TRACK_ID,
+                    "positionMs": 1534,
+                }
+            ],
         )
         devices = self.coordinator.devices()["devices"]
         active = [device["id"] for device in devices if device["active"]]
         self.assertEqual(active, ["desktop-two"])
+
+    def test_transfer_hands_off_the_source_position_with_latency_compensation(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one", positionMs=61_000))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=0))
+        self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-two",
+                "value": None,
+                "trackId": TRACK_ID,
+            }
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        self.assertEqual(command["action"], "transfer")
+        self.assertEqual(command["positionMs"], 61_300)
+
+        # A second handoff reads the new source's own last heartbeat, so a
+        # transfer never carries a stale position from the first device.
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=5_000))
+        self.coordinator.command(
+            {
+                "action": "transfer",
+                "target": "desktop-one",
+                "value": None,
+                "trackId": TRACK_ID,
+            }
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
+        self.assertEqual(command["positionMs"], 5_300)
+
+    def test_transfer_position_is_clamped_to_the_wire_contract(self):
+        self.coordinator.heartbeat(heartbeat_body("desktop-one", positionMs=0))
+        self.coordinator.heartbeat(heartbeat_body("desktop-two", positionMs=0))
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-two", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
+        # Never negative, even for a source sitting at the very start.
+        self.assertEqual(command["positionMs"], 300)
+
+        # A source at the far end of the day is clamped to the same bound the
+        # heartbeat and seek fields use rather than overflowing it.
+        self.coordinator.heartbeat(
+            heartbeat_body("desktop-two", positionMs=86_400_000)
+        )
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-one", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
+        self.assertEqual(command["positionMs"], 86_400_000)
+
+    def test_transfer_without_a_live_source_omits_the_position(self):
+        # The only device transfers to itself: there is no other playhead to
+        # hand off, so the field is absent rather than zero.
+        self.coordinator.heartbeat(heartbeat_body("desktop-one"))
+        self.coordinator.command(
+            {"action": "transfer", "target": "desktop-one", "value": None, "trackId": TRACK_ID}
+        )
+        command = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"][0]
+        self.assertNotIn("positionMs", command)
 
     def test_unknown_device_id_shapes_and_actions_are_rejected(self):
         self.coordinator.heartbeat(heartbeat_body("desktop-one"))

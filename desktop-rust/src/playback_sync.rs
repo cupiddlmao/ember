@@ -10,7 +10,8 @@
 //! Wire keys are camelCase to match the rest of the backend API:
 //!   heartbeat: device{id,name,kind}, track{id,title,artist}|null,
 //!              positionMs, playing, volume, claim
-//!   command:   action, target, value, trackId
+//!   command:   action, target, value, trackId; a transfer also carries the
+//!              server-derived positionMs handoff (absent when no source)
 //!   devices:   id, name, kind, playing, track, positionMs, volume, active,
 //!              lastSeenAgeMs
 
@@ -139,7 +140,11 @@ pub enum Command {
     Previous,
     Seek(u64),
     Volume(f64),
-    Transfer { track_id: Option<String> },
+    Transfer {
+        track_id: Option<String>,
+        /// The source device's playhead, plus the server's latency allowance.
+        position_ms: Option<u64>,
+    },
 }
 
 impl Command {
@@ -156,7 +161,13 @@ impl Command {
             "prev" => Self::Previous,
             "seek" => Self::Seek(row.get("value")?.as_u64()?.min(MAX_POSITION_MS)),
             "volume" => Self::Volume(row.get("value")?.as_f64()?.clamp(0.0, 1.0)),
-            "transfer" => Self::Transfer { track_id },
+            "transfer" => Self::Transfer {
+                track_id,
+                position_ms: row
+                    .get("positionMs")
+                    .and_then(Value::as_u64)
+                    .map(|position| position.min(MAX_POSITION_MS)),
+            },
             _ => return None,
         })
     }
@@ -447,7 +458,7 @@ pub trait Transport {
     fn previous(&mut self);
     fn seek(&mut self, position_ms: u64);
     fn set_volume(&mut self, position: f64);
-    fn transfer(&mut self, track_id: Option<&str>);
+    fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>);
 }
 
 /// Applies one command idempotently: replaying play/pause must not toggle.
@@ -467,7 +478,13 @@ pub fn apply(command: &Command, transport: &mut impl Transport) {
         Command::Previous => transport.previous(),
         Command::Seek(position) => transport.seek((*position).min(MAX_POSITION_MS)),
         Command::Volume(position) => transport.set_volume(position.clamp(0.0, 1.0)),
-        Command::Transfer { track_id } => transport.transfer(track_id.as_deref()),
+        Command::Transfer {
+            track_id,
+            position_ms,
+        } => transport.transfer(
+            track_id.as_deref(),
+            position_ms.map(|position| position.min(MAX_POSITION_MS)),
+        ),
     }
 }
 
@@ -643,7 +660,7 @@ mod tests {
         volume: f64,
         queue: Vec<&'static str>,
         index: usize,
-        transferred: Option<Option<String>>,
+        transferred: Option<(Option<String>, Option<u64>)>,
         plays: u32,
         pauses: u32,
     }
@@ -674,9 +691,12 @@ mod tests {
         fn set_volume(&mut self, position: f64) {
             self.volume = position;
         }
-        fn transfer(&mut self, track_id: Option<&str>) {
-            self.transferred = Some(track_id.map(str::to_owned));
+        fn transfer(&mut self, track_id: Option<&str>, position_ms: Option<u64>) {
+            self.transferred = Some((track_id.map(str::to_owned), position_ms));
             self.playing = true;
+            if let Some(position) = position_ms {
+                self.position = position.min(MAX_POSITION_MS);
+            }
         }
     }
 
@@ -719,12 +739,14 @@ mod tests {
                 {"seq": 2, "action": "volume", "value": 0.25, "trackId": null},
                 {"seq": 2, "action": "pause", "value": null, "trackId": null},
                 {"seq": 4, "action": "warp", "value": null, "trackId": null},
-                {"seq": 5, "action": "transfer", "value": null, "trackId": "dQw4w9WgXcQ"},
+                {"seq": 5, "action": "transfer", "value": null, "trackId": "dQw4w9WgXcQ",
+                 "positionMs": 12_500},
+                {"seq": 6, "action": "transfer", "value": null, "trackId": null},
             ],
         });
         let heartbeat = parse_heartbeat(&value).expect("heartbeat");
         assert!(heartbeat.active);
-        assert_eq!(heartbeat.latest_seq, 5);
+        assert_eq!(heartbeat.latest_seq, 6);
         assert_eq!(
             heartbeat.commands,
             vec![
@@ -732,7 +754,12 @@ mod tests {
                 (2, Command::Volume(0.25)),
                 (3, Command::Seek(5000)),
                 (5, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned())
+                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    position_ms: Some(12_500),
+                }),
+                (6, Command::Transfer {
+                    track_id: None,
+                    position_ms: None,
                 }),
             ]
         );
@@ -785,13 +812,58 @@ mod tests {
         apply(
             &Command::Transfer {
                 track_id: Some("dQw4w9WgXcQ".to_owned()),
+                position_ms: None,
             },
             &mut player,
         );
         assert_eq!(
             player.transferred,
-            Some(Some("dQw4w9WgXcQ".to_owned()))
+            Some((Some("dQw4w9WgXcQ".to_owned()), None))
         );
+    }
+
+    #[test]
+    fn transfer_seeks_to_the_handoff_position_and_only_then() {
+        let mut player = FakeTransport {
+            playing: false,
+            position: 4_200,
+            ..FakeTransport::default()
+        };
+
+        // A phase-1 server (or a transfer with no live source) carries no
+        // position: the receiving track starts where it always did.
+        apply(
+            &Command::Transfer {
+                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                position_ms: None,
+            },
+            &mut player,
+        );
+        assert_eq!(player.position, 4_200);
+        assert!(player.playing);
+
+        apply(
+            &Command::Transfer {
+                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                position_ms: Some(61_300),
+            },
+            &mut player,
+        );
+        assert_eq!(player.position, 61_300);
+        assert_eq!(
+            player.transferred,
+            Some((Some("dQw4w9WgXcQ".to_owned()), Some(61_300)))
+        );
+
+        // The handoff position is bounded like every other wire position.
+        apply(
+            &Command::Transfer {
+                track_id: None,
+                position_ms: Some(u64::MAX),
+            },
+            &mut player,
+        );
+        assert_eq!(player.position, MAX_POSITION_MS);
     }
 
     #[test]
