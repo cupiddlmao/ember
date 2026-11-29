@@ -358,7 +358,9 @@ impl LastFmReporter {
             Inflight::Scrobble => match job.result {
                 Ok(BridgePayload::LastFm(_)) => self.complete_first(),
                 Err(error)
-                    if error.code() == "event_conflict" || error.code() == "invalid_listen" =>
+                    if error.code() == "event_conflict"
+                        || error.code() == "invalid_listen"
+                        || error.code() == "invalid_id" =>
                 {
                     self.complete_first();
                 }
@@ -587,14 +589,9 @@ fn unix_seconds() -> u64 {
 }
 
 fn uuid_like() -> String {
-    format!(
-        "{:x}-{:x}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0),
-        std::process::id()
-    )
+    // The backend keys scrobbles by a strict UUID; nanos-pid strings were
+    // rejected with 400 invalid_id and wedged the outbox forever.
+    glib::uuid_string_random().to_string()
 }
 
 /// Song radio is a read-only backend query, so it talks to the server directly
