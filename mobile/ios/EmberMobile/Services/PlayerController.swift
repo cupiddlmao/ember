@@ -134,6 +134,14 @@ final class PlayerController: NSObject, ObservableObject {
         }
     }
 
+    /// Applies a 0–1 volume position sent by another Ember device.
+    ///
+    /// iOS has no in-app volume slider; AVPlayer's item gain is the only level
+    /// this app controls, so a remote volume command maps onto it here.
+    func setVolume(_ position: Double) {
+        player.volume = Float(max(0, min(1, position)))
+    }
+
     func stop() {
         lastFM.breakContinuity()
         playbackRequested = false
