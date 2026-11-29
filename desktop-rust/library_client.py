@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 import urllib.error
 import urllib.parse
@@ -13,6 +14,14 @@ from pathlib import Path
 
 MAX_BYTES = 10 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
+MAX_RECOMMENDATIONS = 15
+# Suggestions are resolved server-side with Last.fm and a YouTube search per
+# seed, so they get a longer budget than an ordinary library read while still
+# fitting inside the bridge's 35-second library job.
+RECOMMENDATIONS_TIMEOUT = 25
+TRACK_ID = re.compile(r"[A-Za-z0-9_-]{11}", re.ASCII)
+ARTWORK_HOSTS = {"i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"}
+ARTWORK_HOSTS.update(f"lh{index}.googleusercontent.com" for index in range(3, 7))
 
 
 def root():
@@ -81,7 +90,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request_json(server, key, method, path, body=None):
+def request_json(server, key, method, path, body=None, timeout=15):
     data = None if body is None else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
     if data is not None and len(data) > 8 * 1024 * 1024:
         raise Rejected(413)
@@ -90,7 +99,7 @@ def request_json(server, key, method, path, body=None):
         headers.update({"Content-Type": "application/json", "Content-Length": str(len(data))})
     req = urllib.request.Request(server + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as response:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
             raw = response.read(MAX_BYTES + 1)
             status = response.status
     except urllib.error.HTTPError as error:
@@ -142,6 +151,86 @@ def lastfm(command):
     return payload
 
 
+def valid_artwork(value):
+    """Only the thumbnail hosts the server may store, or nothing."""
+    if not isinstance(value, str) or len(value) > 2048 or any(
+        character.isspace() or ord(character) < 32 for character in value
+    ):
+        return None
+    parsed = urllib.parse.urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or (parsed.hostname or "").lower() not in ARTWORK_HOSTS
+    ):
+        return None
+    return value
+
+
+def recommendation_track(value):
+    """One suggested recording, shaped like a library track so Add can reuse it."""
+    if not isinstance(value, dict):
+        raise ValueError("Invalid recommendation.")
+    track_id, title, artist = value.get("id"), value.get("title"), value.get("artist")
+    if not isinstance(track_id, str) or not TRACK_ID.fullmatch(track_id):
+        raise ValueError("Invalid recommendation.")
+    if any(
+        not isinstance(text, str)
+        or not 1 <= len(text.strip()) <= 300
+        or any(ord(character) < 32 for character in text)
+        for text in (title, artist)
+    ):
+        raise ValueError("Invalid recommendation.")
+    duration = value.get("durationMs", 0)
+    if type(duration) is not int or not 0 <= duration <= 86_400_000:
+        duration = 0
+    return {
+        "id": track_id,
+        "title": title.strip(),
+        "artist": artist.strip(),
+        "album": "",
+        "durationMs": duration,
+        "artworkUrl": valid_artwork(value.get("artworkUrl")),
+        "source": "youtube",
+    }
+
+
+def refresh_recommendations(server, key, playlist_id, state):
+    """Refresh one playlist's suggestions, keeping failures inside the section.
+
+    A failed suggestion request proves nothing about the rest of the library,
+    which has already answered, so it records a section error instead of
+    marking the whole cache offline.
+    """
+    state["recommendations"] = []
+    state["recommendationError"] = ""
+    try:
+        _, payload = request_json(
+            server,
+            key,
+            "POST",
+            "/v1/library/playlists/" + playlist_id + "/recommendations",
+            timeout=RECOMMENDATIONS_TIMEOUT,
+        )
+    except Rejected as error:
+        state["recommendationError"] = error.message or "Recommended songs are unavailable right now."
+        return
+    except (OSError, ValueError):
+        state["recommendationError"] = "Recommended songs are unavailable right now. Refresh to try again."
+        return
+    tracks = payload.get("tracks") if isinstance(payload, dict) else None
+    if not isinstance(tracks, list) or len(tracks) > MAX_RECOMMENDATIONS:
+        state["recommendationError"] = "Recommended songs were not understood. Refresh to try again."
+        return
+    for track in tracks:
+        try:
+            state["recommendations"].append(recommendation_track(track))
+        except ValueError:
+            continue
+
+
 def identifier(value):
     if not isinstance(value, str) or str(uuid.UUID(value)) != value:
         raise ValueError("Invalid playlist identifier.")
@@ -155,7 +244,13 @@ def name(value):
 
 
 def empty_state():
-    return {"playlists": [], "detail": None, "pending": None}
+    return {
+        "playlists": [],
+        "detail": None,
+        "pending": None,
+        "recommendations": [],
+        "recommendationError": "",
+    }
 
 
 def execute(command):
@@ -194,6 +289,10 @@ def execute(command):
                 except OSError:
                     state["pending"] = pending
                     raise
+            elif action == "recommendations":
+                pid = identifier(command.get("id"))
+                state["detail"] = request(server, key, "GET", "/" + pid)
+                refresh_recommendations(server, key, pid, state)
             elif action in {"create", "rename", "delete", "add", "remove", "move"}:
                 if state.get("pending") is not None:
                     raise ValueError("Retry the pending save before editing.")
@@ -241,7 +340,7 @@ def execute(command):
                 except Exception:
                     state["pending"] = None
                     raise
-            elif action not in {"refresh", "load"}:
+            elif action not in {"refresh", "load", "recommendations"}:
                 raise ValueError("Unknown library operation.")
 
             if action == "retry" or action in {"create", "rename", "delete", "add", "remove", "move"}:
@@ -266,6 +365,7 @@ def execute(command):
                 if not state.get("detail") or state["detail"].get("id") != pid:
                     state["detail"] = None
                 state["detail"] = request(server, key, "GET", "/" + pid)
+                refresh_recommendations(server, key, pid, state)
             state["playlists"] = request(server, key, "GET")["playlists"]
             ids = {p["id"] for p in state["playlists"]}
             if state.get("detail") and state["detail"]["id"] not in ids:

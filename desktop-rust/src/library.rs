@@ -71,6 +71,10 @@ pub struct LibraryState {
     pub error: String,
     #[serde(default)]
     pub acknowledged: bool,
+    #[serde(default)]
+    pub recommendations: Vec<LibraryTrack>,
+    #[serde(rename = "recommendationError", default)]
+    pub recommendation_error: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -150,8 +154,19 @@ impl LibraryTrack {
 }
 impl LibraryState {
     pub fn validate(self) -> Result<Self, String> {
-        if self.playlists.len() > 200 || self.error.len() > 1000 {
+        if self.playlists.len() > 200
+            || self.error.len() > 1000
+            || self.recommendation_error.chars().count() > 1000
+            || self.recommendations.len() > 15
+        {
             return Err("Invalid library".into());
+        }
+        let mut recommended = std::collections::HashSet::new();
+        for track in &self.recommendations {
+            track.playable()?;
+            if !recommended.insert(&track.id) {
+                return Err("Invalid recommendations".into());
+            }
         }
         let mut ids = std::collections::HashSet::new();
         for p in &self.playlists {
@@ -193,6 +208,29 @@ fn validate_playlist(p: &Playlist) -> Result<(), String> {
 fn valid_name(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty() && value.chars().count() <= 120 && !value.chars().any(char::is_control)
+}
+
+/// Recommended songs that the playlist does not already hold.
+///
+/// Identity is the recording ID plus the casefolded title and artist a person
+/// reads, so adding a suggestion makes its row disappear whether the server
+/// deduplicated the new entry or not.
+fn visible_recommendations(recommendations: &[LibraryTrack], entries: &[Entry]) -> Vec<LibraryTrack> {
+    let mut seen = HashSet::new();
+    recommendations
+        .iter()
+        .filter(|track| {
+            let title = track.title.trim().to_lowercase();
+            let artist = track.artist.trim().to_lowercase();
+            let present = entries.iter().any(|entry| {
+                entry.track.id == track.id
+                    || (entry.track.title.trim().to_lowercase() == title
+                        && entry.track.artist.trim().to_lowercase() == artist)
+            });
+            !present && seen.insert(track.id.clone())
+        })
+        .cloned()
+        .collect()
 }
 fn count_label(count: usize) -> String {
     format!("{count} {}", if count == 1 { "song" } else { "songs" })
@@ -1048,6 +1086,68 @@ fn playlist_song_row(
     row
 }
 
+fn recommendation_duration(duration_ms: u64) -> String {
+    let seconds = duration_ms.saturating_add(500) / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn recommendation_row(
+    pane: &Rc<RefCell<LibraryPane>>,
+    detail: &Playlist,
+    track: &LibraryTrack,
+    editable: bool,
+    loader: &Rc<RefCell<ArtworkLoader>>,
+) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    row.add_css_class("library-song");
+    row.add_css_class("recommendation-row");
+    row.set_valign(gtk4::Align::Center);
+    let (artwork_frame, artwork_picture) = artwork_view(40, 14);
+    artwork_frame.set_valign(gtk4::Align::Center);
+    let slot = ArtworkSlot::new(&artwork_picture);
+    if let Some(url) = track.artwork_url.as_deref() {
+        ArtworkLoader::request(loader, url, slot);
+    }
+    row.append(&artwork_frame);
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    text.set_hexpand(true);
+    text.set_valign(gtk4::Align::Center);
+    let title = label(&track.title, "song-title");
+    title.set_hexpand(true);
+    ellipsized(&title, 54);
+    let artist = label(&track.artist, "song-artist");
+    artist.set_hexpand(true);
+    ellipsized(&artist, 54);
+    text.append(&title);
+    text.append(&artist);
+    row.append(&text);
+    let duration = label(&recommendation_duration(track.duration_ms), "song-duration");
+    duration.set_valign(gtk4::Align::Center);
+    row.append(&duration);
+    let add = button("Add");
+    add.add_css_class("library-secondary");
+    add.add_css_class("recommendation-add");
+    add.set_valign(gtk4::Align::Center);
+    add.set_sensitive(editable);
+    add.set_tooltip_text(Some(&format!("Add {} to this playlist", track.title)));
+    add.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "Add {} by {} to this playlist",
+        track.title, track.artist
+    ))]);
+    let command = json!({"operation": "add", "id": detail.id.clone(), "track": track});
+    let weak = Rc::downgrade(pane);
+    add.connect_clicked(move |button| {
+        // One click, one append: a second click before the receipt arrives
+        // would otherwise replay the queued command and add a duplicate.
+        button.set_sensitive(false);
+        if let Some(pane) = weak.upgrade() {
+            LibraryPane::request(&pane, command.clone());
+        }
+    });
+    row.append(&add);
+    row
+}
+
 /// The Home rail starts hidden so an empty "Shared playlists" header cannot
 /// flash before the first render.
 fn home_rail() -> (gtk4::Box, gtk4::FlowBox, gtk4::Label) {
@@ -1728,6 +1828,7 @@ impl LibraryPane {
         self.playlist_tracks = tracks;
         self.songs.append(&self.rows);
         self.append_rows(pane, detail, editable);
+        self.append_recommendations(pane, detail, editable);
     }
 
     fn jump_to_song(&mut self, pane: &Rc<RefCell<Self>>, ch: char) {
@@ -1779,6 +1880,60 @@ impl LibraryPane {
                         .clamp_page(bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
                 }
         });
+    }
+
+    /// The suggestion section, drawn only once there is something to show.
+    ///
+    /// It sits after the song list, its Refresh reuses the library request
+    /// gate, and each Add reuses the ordinary shared-library append so the
+    /// server receipt is verified exactly like every other mutation.
+    fn append_recommendations(&mut self, pane: &Rc<RefCell<Self>>, detail: &Playlist, editable: bool) {
+        let entries = detail.entries.as_deref().unwrap_or_default();
+        let tracks = visible_recommendations(&self.state.recommendations, entries);
+        let error = self.state.recommendation_error.trim().to_owned();
+        if tracks.is_empty() && error.is_empty() {
+            return;
+        }
+        let section = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        section.add_css_class("playlist-recommendations");
+        section.set_margin_top(26);
+        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        header.add_css_class("playlist-songs-header");
+        header.set_margin_bottom(4);
+        let titles = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        titles.set_hexpand(true);
+        titles.append(&label("Recommended", "section-title"));
+        titles.append(&label("Based on what's in this playlist", "page-meta"));
+        header.append(&titles);
+        let refresh = button("Refresh");
+        refresh.add_css_class("library-secondary");
+        refresh.set_valign(gtk4::Align::Center);
+        refresh.set_tooltip_text(Some("Refresh recommended songs"));
+        refresh.update_property(&[gtk4::accessible::Property::Label("Refresh recommended songs")]);
+        let command = json!({"operation": "recommendations", "id": detail.id.clone()});
+        let weak = Rc::downgrade(pane);
+        refresh.connect_clicked(move |_| {
+            if let Some(pane) = weak.upgrade() {
+                Self::request(&pane, command.clone());
+            }
+        });
+        header.append(&refresh);
+        section.append(&header);
+        if !error.is_empty() {
+            let line = label(&error, "library-status");
+            line.set_wrap(true);
+            section.append(&line);
+        }
+        for track in &tracks {
+            section.append(&recommendation_row(
+                pane,
+                detail,
+                track,
+                editable,
+                &self.artwork_loader,
+            ));
+        }
+        self.songs.append(&section);
     }
 
     fn append_rows(&mut self, pane: &Rc<RefCell<Self>>, detail: &Playlist, editable: bool) {
@@ -2696,6 +2851,53 @@ mod tests {
             .artwork_url = Some("https://evil.test/art".into());
         assert!(unsafe_state.validate().is_err());
     }
+    #[test]
+    fn recommendations_are_bounded_valid_and_filter_against_the_playlist() {
+        let mut recommended = state().validate().unwrap();
+        let template = LibraryTrack {
+            id: "aaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180000,
+            artwork_url: None,
+            source: youtube(),
+        };
+        recommended.recommendations = vec![template.clone()];
+        assert!(recommended.clone().validate().is_ok());
+        let entries = recommended
+            .detail
+            .as_ref()
+            .unwrap()
+            .entries
+            .clone()
+            .unwrap();
+        let existing = entries[0].track.clone();
+        let visible = visible_recommendations(&[existing, template.clone()], &entries);
+        assert_eq!(
+            visible.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(),
+            vec!["aaaaaaaaaaa"]
+        );
+        assert_eq!(
+            visible_recommendations(&[template.clone(), template.clone()], &entries).len(),
+            1,
+            "the same recording must not appear twice"
+        );
+        let mut unsafe_artwork = recommended.clone();
+        unsafe_artwork.recommendations[0].artwork_url = Some("https://evil.test/a.jpg".into());
+        assert!(unsafe_artwork.validate().is_err());
+        let mut too_many = recommended.clone();
+        while too_many.recommendations.len() < 16 {
+            let mut extra = template.clone();
+            extra.id = format!("{:011}", too_many.recommendations.len());
+            too_many.recommendations.push(extra);
+        }
+        assert!(too_many.validate().is_err());
+        let mut too_long = recommended;
+        too_long.recommendation_error = "x".repeat(1001);
+        assert!(too_long.validate().is_err());
+    }
+
     #[test]
     fn shuffle_preserves_recordings_duplicates_and_original_order() {
         assert!(shuffled_tracks(&[]).is_empty());
