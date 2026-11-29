@@ -31,6 +31,7 @@ from .music_service import (
     UpstreamError,
     youtube_signin_state,
 )
+from .playback_service import MAX_PLAYBACK_BODY, PlaybackCoordinator
 from .playlist_service import PlaylistInputError, PlaylistService
 
 VERSION = "0.6.0"
@@ -253,12 +254,15 @@ class EmberServer(ThreadingHTTPServer):
         playlists=None,
         lyrics=None,
         library=None,
+        playback=None,
     ):
         self.settings = settings
         self.service = service
         self.playlists = playlists or PlaylistService()
         self.lyrics = lyrics or LyricsService()
         self.library = library if library is not None else LibraryStore(settings.library_dir)
+        # Playback is a live session, so it is intentionally in memory only.
+        self.playback = playback if playback is not None else PlaybackCoordinator()
         self.lastfm = LastFM(settings)
         self.limiter = limiter or RateLimiter(settings.rate_limit_per_minute)
         # Failed sign-ins are limited on their own, so unauthenticated traffic can
@@ -426,6 +430,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         library_match = LIBRARY_ROUTE.fullmatch(route_path)
         if route_path == LIBRARY_ROOT or library_match:
             return self._library(library_match.group(1) if library_match else None)
+        if route_path.startswith("/v1/playback/"):
+            return self._playback(route_path)
         if self.command != "GET":
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
@@ -464,6 +470,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         return HTTPStatus.NOT_FOUND
 
     def _library_body(self):
+        return self._bounded_json(
+            MAX_LIBRARY_BODY, "Playlist requests must be between 1 byte and 8 MiB."
+        )
+
+    def _playback_body(self):
+        return self._bounded_json(
+            MAX_PLAYBACK_BODY, "Playback requests are limited to 8 KiB."
+        )
+
+    def _bounded_json(self, limit, too_large):
         lengths = self.headers.get_all("Content-Length", [])
         if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
             raise LibraryError(400, "invalid_body", "Exactly one Content-Length is required; chunked bodies are unsupported.")
@@ -473,8 +489,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             size = int(lengths[0])
         except ValueError:
             raise LibraryError(400, "invalid_body", "Invalid Content-Length.") from None
-        if not 0 < size <= MAX_LIBRARY_BODY:
-            raise LibraryError(413, "body_too_large", "Playlist requests must be between 1 byte and 8 MiB.")
+        if not 0 < size <= limit:
+            raise LibraryError(413, "body_too_large", too_large)
         if self.headers.get_content_type() != "application/json":
             raise LibraryError(415, "invalid_body", "Use application/json.")
         deadline = time.monotonic() + 10
@@ -578,6 +594,42 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.server.jobs.release()
 
         self._send_json(HTTPStatus.OK, {"tracks": tracks})
+        return HTTPStatus.OK
+
+    def _playback(self, route_path: str) -> int:
+        if route_path == "/v1/playback/heartbeat":
+            return self._playback_post(self.server.playback.heartbeat)
+        if route_path == "/v1/playback/command":
+            return self._playback_post(self.server.playback.command)
+        if route_path == "/v1/playback/devices":
+            if self.command != "GET":
+                self._send_error(405, "method_not_allowed", "Use GET.", {"Allow": "GET"})
+                return 405
+            # This route takes no body; unread bytes would be parsed as the
+            # next request on a kept-alive connection.
+            if (
+                self.headers.get("Transfer-Encoding") is not None
+                or self.headers.get("Content-Length", "0").strip() not in ("", "0")
+            ):
+                self.close_connection = True
+            self._send_json(HTTPStatus.OK, self.server.playback.devices())
+            return HTTPStatus.OK
+        self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown playback route.")
+        return HTTPStatus.NOT_FOUND
+
+    def _playback_post(self, operation) -> int:
+        if self.command != "POST":
+            self._send_error(405, "method_not_allowed", "Use POST.", {"Allow": "POST"})
+            return 405
+        try:
+            body = self._playback_body()
+            if not isinstance(body, dict):
+                raise LibraryError(400, "invalid_body", "Expected a JSON object.")
+            result = operation(body)
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        self._send_json(HTTPStatus.OK, result)
         return HTTPStatus.OK
 
     def _authorized(self) -> bool:
@@ -912,6 +964,7 @@ def create_server(
     playlists=None,
     lyrics=None,
     library=None,
+    playback=None,
 ) -> EmberServer:
     if service is None:
         cache = AudioCache(
@@ -928,4 +981,5 @@ def create_server(
         playlists=playlists,
         lyrics=lyrics,
         library=library,
+        playback=playback,
     )
