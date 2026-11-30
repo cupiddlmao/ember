@@ -20,7 +20,7 @@ MAX_LYRICS_FILE_BYTES = 512_000
 MAX_LINES = 5000
 MAX_WORDS_PER_LINE = 500
 MAX_TIMESTAMP_MS = 24 * 60 * 60 * 1000
-TRACK_ID = re.compile(r"^[\w-]{11}$", re.ASCII)
+TRACK_ID = re.compile(r"^[0-9a-f]{16}$", re.ASCII)
 LRC_TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 LRC_OFFSET = re.compile(r"\[offset:([+-]?\d+)\]", re.IGNORECASE)
 

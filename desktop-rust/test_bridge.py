@@ -184,32 +184,32 @@ class CsvImportTests(unittest.TestCase):
     def setUp(self):
         self.out = io.StringIO()
         # Validation must not depend on the real import module being importable.
-        self.previous_module = sys.modules.get("tools.import_ember_playlist")
-        self.fake = types.ModuleType("tools.import_ember_playlist")
-        sys.modules["tools.import_ember_playlist"] = self.fake
+        self.previous_module = sys.modules.get("tools.import_local_playlists")
+        self.fake = types.ModuleType("tools.import_local_playlists")
+        sys.modules["tools.import_local_playlists"] = self.fake
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.music_root = temporary.name
+        patcher = patch.dict(os.environ, {"EMBER_MUSIC_ROOT": self.music_root})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         if self.previous_module is not None:
-            sys.modules["tools.import_ember_playlist"] = self.previous_module
+            sys.modules["tools.import_local_playlists"] = self.previous_module
         else:
-            sys.modules.pop("tools.import_ember_playlist", None)
+            sys.modules.pop("tools.import_local_playlists", None)
         import tools
-        tools.__dict__.pop("import_ember_playlist", None)
+        tools.__dict__.pop("import_local_playlists", None)
 
     def install_calls(self):
         calls = []
 
-        def make(name):
-            def action(source, report, title, apply):
-                calls.append((name, str(source), str(report), title, apply))
-                print(f"{title}: 2 approved occurrences.")
-                return {"id": "pid", "revision": 1} if apply else None
+        def run(source, title, mode, root, apply):
+            calls.append((mode, str(source), title, apply))
+            return [f"{title}: 2 matched rows."], {"id": "pid", "revision": 1} if apply else None
 
-            return action
-
-        self.fake.run = make("run")
-        self.fake.add_new = make("add_new")
-        self.fake.repair_albums = make("repair_albums")
+        self.fake.run = run
         return calls
 
     def envelope(self):
@@ -227,10 +227,10 @@ class CsvImportTests(unittest.TestCase):
         return self.envelope()
 
     def test_relative_and_missing_paths_are_refused(self):
-        for value in (None, 5, "", "relative.csv", "/nonexistent/ember-report.json"):
+        for value in (None, 5, "", "relative.csv", "/nonexistent/ember-rows.csv"):
             with self.subTest(value=value):
                 envelope = self.run_action(
-                    {"source": value, "report": value, "title": "T", "mode": "import"}
+                    {"source": value, "title": "T", "mode": "import"}
                 )
                 self.assertFalse(envelope["ok"])
                 self.assertIn(envelope["error"]["code"], {"input", "invalid_input"})
@@ -242,12 +242,12 @@ class CsvImportTests(unittest.TestCase):
             path = handle.name
             for title in ("", "x" * 121, "bad\x01title"):
                 envelope = self.run_action(
-                    {"source": path, "report": path, "title": title, "mode": "import"}
+                    {"source": path, "title": title, "mode": "import"}
                 )
                 self.assertFalse(envelope["ok"])
             for mode in ("upload", None, 3):
                 envelope = self.run_action(
-                    {"source": path, "report": path, "title": "T", "mode": mode}
+                    {"source": path, "title": "T", "mode": mode}
                 )
                 self.assertFalse(envelope["ok"])
                 self.assertEqual(envelope["error"]["code"], "input")
@@ -259,17 +259,16 @@ class CsvImportTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as handle:
             path = handle.name
             envelope = self.run_action(
-                {"source": path, "report": path, "title": "GG", "mode": "import"}
+                {"source": path, "title": "GG", "mode": "import"}
             )
             self.assertTrue(envelope["ok"])
-            self.assertEqual(envelope["data"]["messages"], ["GG: 2 approved occurrences."])
+            self.assertEqual(envelope["data"]["messages"], ["GG: 2 matched rows."])
             self.assertIsNone(envelope["data"]["playlist"])
-            self.assertEqual(calls[-1], ("run", path, path, "GG", False))
+            self.assertEqual(calls[-1], ("import", path, "GG", False))
 
             envelope = self.run_action(
                 {
                     "source": path,
-                    "report": path,
                     "title": "GG",
                     "mode": "add",
                     "apply": True,
@@ -277,34 +276,30 @@ class CsvImportTests(unittest.TestCase):
             )
             self.assertTrue(envelope["ok"])
             self.assertEqual(envelope["data"]["playlist"], {"id": "pid", "revision": 1})
-            self.assertEqual(calls[-1][0], "add_new")
-            self.assertTrue(calls[-1][4])
+            self.assertEqual(calls[-1], ("add", path, "GG", True))
 
             envelope = self.run_action(
                 {
                     "source": path,
-                    "report": path,
                     "title": "GG",
                     "mode": "repair",
                     "apply": True,
                 }
             )
             self.assertTrue(envelope["ok"])
-            self.assertEqual(calls[-1][0], "repair_albums")
+            self.assertEqual(calls[-1][0], "repair")
 
     def test_value_error_from_script_reaches_the_user_sanitized(self):
         import tempfile
 
-        def run(source, report, title, apply):
+        def run(source, title, mode, root, apply):
             raise ValueError("A playlist with this name already exists. https://leak.example")
 
         self.fake.run = run
-        self.fake.add_new = lambda *a: None
-        self.fake.repair_albums = lambda *a: None
         with tempfile.NamedTemporaryFile() as handle:
             path = handle.name
             envelope = self.run_action(
-                {"source": path, "report": path, "title": "GG", "mode": "import"}
+                {"source": path, "title": "GG", "mode": "import"}
             )
         self.assertFalse(envelope["ok"])
         self.assertEqual(envelope["error"]["code"], "invalid_input")

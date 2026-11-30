@@ -18,8 +18,6 @@ MAX_PLAYLIST_IDS = 10000  # Includes deleted IDs, which must never be reused.
 MAX_ENTRIES = 5000
 MAX_RECEIPTS = 1000
 TRACK_FIELDS = {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"}
-ARTWORK_HOSTS = {"i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"}
-ARTWORK_HOSTS.update(f"lh{i}.googleusercontent.com" for i in range(3, 7))
 
 SCHEMA_VERSION = 1
 
@@ -84,10 +82,10 @@ def track_metadata(value):
     if not isinstance(value, dict) or set(value) - TRACK_FIELDS:
         raise invalid("Only canonical track metadata may be stored.")
     track_id = value.get("id")
-    if not isinstance(track_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", track_id):
-        raise invalid("A canonical YouTube recording ID is required.")
-    if value.get("source", "youtube") != "youtube":
-        raise invalid("Only YouTube recording references are supported.")
+    if not isinstance(track_id, str) or not re.fullmatch(r"[0-9a-f]{16}", track_id):
+        raise invalid("A local library track ID is required.")
+    if value.get("source", "local") != "local":
+        raise invalid("Only local library recordings are supported.")
     duration = value.get("durationMs", 0)
     if type(duration) is not int or not 0 <= duration <= 86400000:
         raise invalid("Invalid recording duration.")
@@ -96,14 +94,15 @@ def track_metadata(value):
         artwork = text(artwork, 2048)
         try:
             url = urlsplit(artwork)
-            valid = (url.scheme == "https" and url.hostname in ARTWORK_HOSTS
+            valid = (url.scheme == "https"
                      and url.username is None and url.password is None and url.port is None
+                     and url.path == f"/v1/tracks/{track_id}/artwork"
                      and not any(ch.isspace() for ch in artwork))
         except ValueError:
             valid = False
         if not valid:
-            raise invalid("Artwork must use an approved HTTPS thumbnail host.")
-    return {"id": track_id, "source": "youtube", "title": text(value.get("title"), 300),
+            raise invalid("Artwork must be this track's own HTTPS artwork URL.")
+    return {"id": track_id, "source": "local", "title": text(value.get("title"), 300),
             "artist": text(value.get("artist"), 300), "album": text(value.get("album", ""), 300, True),
             "durationMs": duration, "artworkUrl": artwork}
 

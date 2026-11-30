@@ -27,7 +27,7 @@ from mobile.backend.playlist_service import PlaylistInputError
 
 TOKEN = "test-token-that-is-long-enough-1234"
 TRACK = {
-    "id": "dQw4w9WgXcQ",
+    "id": "0123456789abcdef",
     "title": "Test Song",
     "artist": "Test Artist",
     "album": "Test Album",
@@ -64,7 +64,7 @@ class FakeService:
             raise self.error
         return [
             {
-                "id": f"rec{index:08d}",
+                "id": f"{index:016x}",
                 "title": item["title"],
                 "artist": item["artist"],
                 "album": "",
@@ -368,15 +368,15 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.error_body(body)[0], "upstream_error")
 
     def test_lyrics_route_is_authenticated_and_bounded(self):
-        path = "/v1/tracks/dQw4w9WgXcQ/lyrics?title=Song&artist=Artist&album=Album&durationMs=213000"
+        path = "/v1/tracks/0123456789abcdef/lyrics?title=Song&artist=Artist&album=Album&durationMs=213000"
         status, _, body = self.request(path)
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["kind"], "plain")
-        self.assertEqual(self.lyrics.calls[-1], ("dQw4w9WgXcQ", "Song", "Artist", "Album", 213000))
+        self.assertEqual(self.lyrics.calls[-1], ("0123456789abcdef", "Song", "Artist", "Album", 213000))
 
         status, _, _ = self.request(path, token=None)
         self.assertEqual(status, 401)
-        status, _, body = self.request("/v1/tracks/dQw4w9WgXcQ/lyrics?title=Song")
+        status, _, body = self.request("/v1/tracks/0123456789abcdef/lyrics?title=Song")
         self.assertEqual(status, 400)
         self.assertEqual(self.error_body(body)[0], "invalid_lyrics")
 
@@ -401,7 +401,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(json.loads(raw)["revision"], 1)
         self.assertEqual(self.request(base, method="POST", body=body)[0], 201)
-        track = {**TRACK, "artworkUrl": "https://i.ytimg.com/a.jpg"}
+        track = {**TRACK, "artworkUrl": "https://music.example/v1/tracks/0123456789abcdef/artwork"}
         entries = [{"id": str(uuid.uuid4()), "track": track} for _ in range(2)]
         edit = {"requestId": str(uuid.uuid4()), "expectedRevision": 1,
                 "name": "GG renamed", "entries": entries}
@@ -445,7 +445,7 @@ class ApiTests(unittest.TestCase):
     def playlist_tracks(self, count):
         return [
             {
-                "id": f"seed{index:07d}",
+                "id": f"{index:016x}",
                 "title": f"Seed {index}",
                 "artist": f"Artist {index}",
                 "album": "",
@@ -608,7 +608,7 @@ class PlaylistRecommendationTests(unittest.TestCase):
         self.assertEqual(
             recommendation_track(
                 {
-                    "id": "dQw4w9WgXcQ",
+                    "id": "0123456789abcdef",
                     "title": " Song ",
                     "artist": "Artist",
                     "album": "Album",
@@ -617,7 +617,7 @@ class PlaylistRecommendationTests(unittest.TestCase):
                 }
             ),
             {
-                "id": "dQw4w9WgXcQ",
+                "id": "0123456789abcdef",
                 "title": "Song",
                 "artist": "Artist",
                 "durationMs": 1000,
@@ -627,14 +627,14 @@ class PlaylistRecommendationTests(unittest.TestCase):
         self.assertIsNone(recommendation_track({"id": "short", "title": "Song", "artist": "A"}))
         good = recommendation_track(
             {
-                "id": "dQw4w9WgXcQ",
+                "id": "0123456789abcdef",
                 "title": "Song",
                 "artist": "Artist",
                 "durationMs": 1000,
-                "artworkUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg",
+                "artworkUrl": "https://music.example/v1/tracks/0123456789abcdef/artwork",
             }
         )
-        self.assertEqual(good["artworkUrl"], "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg")
+        self.assertEqual(good["artworkUrl"], "https://music.example/v1/tracks/0123456789abcdef/artwork")
 
 
 class RateLimiterTests(unittest.TestCase):

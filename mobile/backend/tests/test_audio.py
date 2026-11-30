@@ -32,8 +32,8 @@ class AudioCacheTests(unittest.TestCase):
             path.write_bytes(b"m4a" * 100)
             return path
 
-        first = cache.get_or_create("dQw4w9WgXcQ", create)
-        second = cache.get_or_create("dQw4w9WgXcQ", create)
+        first = cache.get_or_create("0123456789abcdef", create)
+        second = cache.get_or_create("0123456789abcdef", create)
         self.assertEqual(first, second)
         self.assertEqual(first.read_bytes(), b"m4a" * 100)
         self.assertEqual(len(calls), 1)

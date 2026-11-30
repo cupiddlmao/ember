@@ -63,7 +63,7 @@ ARTWORK_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
 LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
 LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
 PLAYLIST_ROUTE = re.compile(r"^/v1/playlists/([\w-]{10,200})$", re.ASCII)
-LYRICS_ROUTE = re.compile(r"^/v1/tracks/([\w-]{11})/lyrics$", re.ASCII)
+LYRICS_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/lyrics$", re.ASCII)
 
 LIBRARY_ROOT = "/v1/library/playlists"
 LIBRARY_ROUTE = re.compile(r"^/v1/library/playlists/([a-f0-9-]{36})$", re.ASCII)

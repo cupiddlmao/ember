@@ -386,7 +386,7 @@ pub struct LibraryPane {
 struct ImportDialogState {
     status: glib::WeakRef<gtk4::Label>,
     save: glib::WeakRef<gtk4::Button>,
-    paths: Rc<RefCell<Option<(String, String)>>>,
+    paths: Rc<RefCell<Option<String>>>,
 }
 
 /// One file dialog per import input. Picking a file records its full path
@@ -416,8 +416,7 @@ fn open_import_file(
     dialog: &gtk4::FileDialog,
     window: &gtk4::Window,
     name_label: &gtk4::Label,
-    paths: &Rc<RefCell<Option<(String, String)>>>,
-    csv: bool,
+    paths: &Rc<RefCell<Option<String>>>,
 ) {
     let name_label = name_label.downgrade();
     let paths = Rc::clone(paths);
@@ -434,15 +433,7 @@ fn open_import_file(
                 |name| name.to_string_lossy().to_string(),
             ));
         }
-        let picked = path.to_string_lossy().to_string();
-        let mut current = paths.borrow_mut();
-        let mut next = current.take().unwrap_or_default();
-        if csv {
-            next.0 = picked;
-        } else {
-            next.1 = picked;
-        }
-        *current = Some(next);
+        *paths.borrow_mut() = Some(path.to_string_lossy().to_string());
     });
 }
 
@@ -2670,41 +2661,29 @@ impl LibraryPane {
         content.set_margin_end(22);
         content.append(&label("Import from CSV", "dialog-title"));
         let intro = label(
-            "Pick the Spotify CSV and its approved match report from the transfer step.",
+            "Pick the Spotify CSV. Songs are matched against the files in your music library.",
             "dialog-copy",
         );
         intro.set_wrap(true);
         content.append(&intro);
 
-        let paths: Rc<RefCell<Option<(String, String)>>> = Rc::new(RefCell::new(None));
+        let paths: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let csv_name = label("", "dialog-copy");
-        let report_name = label("", "dialog-copy");
         let csv_button = button("Choose CSV…");
-        let report_button = button("Choose report…");
         let csv_dialog = import_file_dialog("Choose CSV", &["*.csv"], "text/csv");
-        let report_dialog = import_file_dialog("Choose match report", &["*.json"], "application/json");
         let csv_dialog_ref = Rc::new(csv_dialog);
-        let report_dialog_ref = Rc::new(report_dialog);
         let csv_window = window.clone();
         let csv_label = csv_name.clone();
         let csv_paths = Rc::clone(&paths);
         csv_button.connect_clicked(move |_| {
-            open_import_file(&csv_dialog_ref, &csv_window, &csv_label, &csv_paths, true);
+            open_import_file(&csv_dialog_ref, &csv_window, &csv_label, &csv_paths);
         });
-        let report_window = window.clone();
-        let report_label = report_name.clone();
-        let report_paths = Rc::clone(&paths);
-        let report_dialog_ref2 = Rc::clone(&report_dialog_ref);
-        report_button.connect_clicked(move |_| {
-            open_import_file(&report_dialog_ref2, &report_window, &report_label, &report_paths, false);
-        });
-        for (row_button, row_name) in [(&csv_button, &csv_name), (&report_button, &report_name)] {
+        {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-            row.append(row_button);
-            let name_label = row_name.clone();
-            name_label.set_hexpand(true);
-            name_label.set_xalign(0.0);
-            row.append(&name_label);
+            row.append(&csv_button);
+            csv_name.set_hexpand(true);
+            csv_name.set_xalign(0.0);
+            row.append(&csv_name);
             content.append(&row);
         }
 
@@ -2830,7 +2809,7 @@ impl LibraryPane {
             2 => "repair",
             _ => return,
         };
-        let Some((source, report)) = dialog.paths.borrow().clone() else {
+        let Some(source) = dialog.paths.borrow().clone() else {
             return;
         };
         Self::request(
@@ -2838,7 +2817,6 @@ impl LibraryPane {
             json!({
                 "operation": "csv_import",
                 "source": source,
-                "report": report,
                 "title": title,
                 "mode": mode,
                 "apply": apply,

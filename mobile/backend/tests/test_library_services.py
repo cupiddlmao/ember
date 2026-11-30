@@ -93,7 +93,7 @@ class PlaylistServiceTests(unittest.TestCase):
 
     def test_invalid_links_and_provider_failures_are_safe(self):
         with self.assertRaises(PlaylistInputError):
-            self.service.preview("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+            self.service.preview("https://music.youtube.com/watch?v=0123456789abcdef")
         with self.assertRaises(PlaylistInputError):
             self.service.preview("not a URL")
         with patch("mobile.backend.playlist_service.music.search", side_effect=RuntimeError("secret")) as search:
@@ -194,7 +194,7 @@ class LyricsServiceTests(unittest.TestCase):
             "syncedLyrics": None,
             "plainLyrics": "One\nTwo",
         }))
-        result = service.lookup("dQw4w9WgXcQ", "Song", "Artist", duration_ms=1000)
+        result = service.lookup("0123456789abcdef", "Song", "Artist", duration_ms=1000)
         self.assertEqual(result["kind"], "plain")
         self.assertIsNone(result["lines"][0]["startMs"])
         self.assertEqual(result["lines"][0]["words"], [])
@@ -204,7 +204,7 @@ class LyricsServiceTests(unittest.TestCase):
             "plainLyrics": None,
             "syncedLyrics": None,
         }))
-        result = service.lookup("dQw4w9WgXcQ", "Song", "Artist")
+        result = service.lookup("0123456789abcdef", "Song", "Artist")
         self.assertEqual(result["kind"], "instrumental")
         self.assertEqual(result["lines"], [])
 
@@ -216,7 +216,7 @@ class LyricsServiceTests(unittest.TestCase):
             "plainLyrics": None,
             "lyricsfile": "lines:\n  - text: Hello world\n    start_ms: 1000\n    words:\n      - text: Hello \n        start_ms: 1000\n        end_ms: 1500\n      - text: world\n        start_ms: 1500\n",
         }))
-        result = service.lookup("dQw4w9WgXcQ", "Song", "Artist")
+        result = service.lookup("0123456789abcdef", "Song", "Artist")
         self.assertEqual(result["kind"], "synced")
         self.assertEqual(result["lines"][0]["words"][0]["endMs"], 1500)
 
@@ -224,7 +224,7 @@ class LyricsServiceTests(unittest.TestCase):
         def missing(*_args, **_kwargs):
             raise urllib.error.HTTPError("https://lrclib.net", 404, "not found", {}, None)
 
-        result = LyricsService(opener=missing).lookup("dQw4w9WgXcQ", "Song", "Artist")
+        result = LyricsService(opener=missing).lookup("0123456789abcdef", "Song", "Artist")
         self.assertEqual(result["kind"], "none")
         self.assertEqual(result["lines"], [])
 
@@ -233,7 +233,7 @@ class LyricsServiceTests(unittest.TestCase):
             raise urllib.error.HTTPError("https://lrclib.net", 429, "limited", {"Retry-After": "12"}, None)
 
         with self.assertRaises(LyricsError) as raised:
-            LyricsService(opener=limited).lookup("dQw4w9WgXcQ", "Song", "Artist")
+            LyricsService(opener=limited).lookup("0123456789abcdef", "Song", "Artist")
         self.assertIn("rate limited", str(raised.exception))
 
     def test_invalid_track_id_is_rejected_before_network(self):

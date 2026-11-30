@@ -15,7 +15,7 @@ from mobile.backend.config import Settings
 from mobile.backend.http_api import create_server
 from mobile.backend.tests.test_http_api import FakeService, FakePlaylists, FakeLyrics, TOKEN
 
-TRACK = {"id": "dm4tkSNKfFI", "title": "Awake", "artist": "Tycho", "album": "Awake", "durationMs": 284000, "artworkUrl": None, "source": "youtube"}
+TRACK = {"id": "0123456789abcdef", "title": "Awake", "artist": "Tycho", "album": "Awake", "durationMs": 284000, "artworkUrl": None, "source": "local"}
 
 class LibraryTests(unittest.TestCase):
     def setUp(self):
@@ -155,7 +155,7 @@ class LibraryTests(unittest.TestCase):
         [suggestion] = state["recommendations"]
         self.assertEqual(
             (suggestion["title"], suggestion["artist"], suggestion["source"]),
-            ("Suggested Song", "Suggested Artist", "youtube"),
+            ("Suggested Song", "Suggested Artist", "local"),
         )
         self.assertEqual(set(suggestion), {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"})
         state = self.call("add", id=detail["id"], track=suggestion)

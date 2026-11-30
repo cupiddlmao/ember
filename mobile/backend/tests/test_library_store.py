@@ -23,9 +23,9 @@ def uid():
 
 
 def entry():
-    return {"id": uid(), "track": {"id": "dQw4w9WgXcQ", "title": "Song", "artist": "Artist",
+    return {"id": uid(), "track": {"id": "0123456789abcdef", "title": "Song", "artist": "Artist",
                                   "album": "Album", "durationMs": 1000,
-                                  "artworkUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/default.jpg"}}
+                                  "artworkUrl": "https://music.example/v1/tracks/0123456789abcdef/artwork"}}
 
 
 class LibraryTests(unittest.TestCase):
