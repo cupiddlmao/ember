@@ -445,11 +445,17 @@ pub fn play_track_body(
         .iter()
         .filter(|track| valid_video_id(&track.id))
         .map(|track| {
-            json!({
+            let mut summary = json!({
                 "id": track.id,
                 "title": track.name,
                 "artist": track.artist_line(),
-            })
+            });
+            // A receiver's mirror needs a real seek bar, so the summary
+            // carries the duration whenever this device knows it.
+            if track.duration_ms > 0 {
+                summary["durationMs"] = json!(track.duration_ms);
+            }
+            summary
         })
         .collect();
     if summaries.len() != tracks.len() {
@@ -1385,6 +1391,23 @@ mod tests {
         apply(command, &mut player);
         assert_eq!(player.played.as_ref().map(|(_, index, _)| *index), Some(1));
         assert_eq!(player.position, 4_000);
+    }
+
+    #[test]
+    fn play_track_bodies_carry_the_duration_for_mirrors() {
+        let body = play_track_body("desktop-one", &[track("dQw4w9WgXcQ", "One")], 0, None)
+            .expect("play_track body");
+        assert_eq!(
+            body,
+            json!({
+                "action": "play_track",
+                "target": "desktop-one",
+                "tracks": [{"id": "dQw4w9WgXcQ", "title": "One",
+                            "artist": "Test Artist", "durationMs": 180_000}],
+                "index": 0,
+                "positionMs": null,
+            })
+        );
     }
 
     #[test]
