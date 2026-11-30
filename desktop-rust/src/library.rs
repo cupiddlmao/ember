@@ -104,11 +104,11 @@ pub struct LibraryTrack {
     #[serde(default)]
     pub duration_ms: u64,
     pub artwork_url: Option<String>,
-    #[serde(default = "youtube")]
+    #[serde(default = "local")]
     pub source: String,
 }
-fn youtube() -> String {
-    "youtube".into()
+fn local() -> String {
+    "local".into()
 }
 fn uuid(value: &str) -> bool {
     value.len() == 36
@@ -122,7 +122,7 @@ fn uuid(value: &str) -> bool {
 }
 impl LibraryTrack {
     pub fn playable(&self) -> Result<Track, String> {
-        if self.source != "youtube"
+        if self.source != "local"
             || self.artist.chars().count() > 300
             || self.artist.chars().any(char::is_control)
         {
@@ -130,7 +130,6 @@ impl LibraryTrack {
         }
         Track {
             id: self.id.clone(),
-            uri: format!("https://music.youtube.com/watch?v={}", self.id),
             name: self.title.clone(),
             artists: vec![self.artist.chars().take(200).collect()],
             album: self.album.clone(),
@@ -148,7 +147,7 @@ impl LibraryTrack {
             album: track.album.clone(),
             duration_ms: track.duration_ms,
             artwork_url: track.artwork_url.clone(),
-            source: youtube(),
+            source: local(),
         }
     }
 }
@@ -2939,8 +2938,8 @@ mod tests {
             {"id":"44444444-4444-4444-8444-444444444444","name":"Other","revision":1,"trackCount":0}
         ],
           "detail":{"id":"11111111-1111-4111-8111-111111111111","name":"GG","revision":1,"trackCount":2,"entries":[
-            {"id":"22222222-2222-4222-8222-222222222222","track":{"id":"dm4tkSNKfFI","title":"Awake","artist":"Tycho","durationMs":284000}},
-            {"id":"33333333-3333-4333-8333-333333333333","track":{"id":"dm4tkSNKfFI","title":"Awake","artist":"Tycho","durationMs":284000}}]},
+            {"id":"22222222-2222-4222-8222-222222222222","track":{"id":"0123456789abcdef","title":"Awake","artist":"Tycho","durationMs":284000}},
+            {"id":"33333333-3333-4333-8333-333333333333","track":{"id":"0123456789abcdef","title":"Awake","artist":"Tycho","durationMs":284000}}]},
           "online":true,"pending":false})).unwrap()
     }
     #[test]
@@ -3047,13 +3046,13 @@ mod tests {
         assert!(needs_rebuild(&shown, &renamed));
         let mut recommended = shown.clone();
         recommended.recommendations = vec![LibraryTrack {
-            id: "aaaaaaaaaaa".into(),
+            id: "aaaaaaaaaaaaaaaa".into(),
             title: "Suggested".into(),
             artist: "Someone".into(),
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
-            source: youtube(),
+            source: local(),
         }];
         assert!(needs_rebuild(&shown, &recommended));
         let mut pending = shown.clone();
@@ -3104,13 +3103,13 @@ mod tests {
     fn recommendations_are_bounded_valid_and_filter_against_the_playlist() {
         let mut recommended = state().validate().unwrap();
         let template = LibraryTrack {
-            id: "aaaaaaaaaaa".into(),
+            id: "aaaaaaaaaaaaaaaa".into(),
             title: "Suggested".into(),
             artist: "Someone".into(),
             album: String::new(),
             duration_ms: 180000,
             artwork_url: None,
-            source: youtube(),
+            source: local(),
         };
         recommended.recommendations = vec![template.clone()];
         assert!(recommended.clone().validate().is_ok());
@@ -3125,7 +3124,7 @@ mod tests {
         let visible = visible_recommendations(&[existing, template.clone()], &entries);
         assert_eq!(
             visible.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(),
-            vec!["aaaaaaaaaaa"]
+            vec!["aaaaaaaaaaaaaaaa"]
         );
         assert_eq!(
             visible_recommendations(&[template.clone(), template.clone()], &entries).len(),
@@ -3166,13 +3165,13 @@ mod tests {
         );
         let mut populated = state();
         populated.recommendations = vec![LibraryTrack {
-            id: "aaaaaaaaaaa".into(),
+            id: "aaaaaaaaaaaaaaaa".into(),
             title: "Suggested".into(),
             artist: "Someone".into(),
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
-            source: youtube(),
+            source: local(),
         }];
         LibraryPane::apply(&pane, Ok(populated));
         fn find(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
@@ -3200,10 +3199,7 @@ mod tests {
         assert_eq!(index, 0);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].name, "Suggested");
-        assert_eq!(
-            tracks[0].uri,
-            "https://music.youtube.com/watch?v=aaaaaaaaaaa"
-        );
+        assert_eq!(tracks[0].id, "aaaaaaaaaaaaaaaa");
         parent.close();
     }
 
@@ -3226,13 +3222,13 @@ mod tests {
         );
         let mut populated = state();
         populated.recommendations = vec![LibraryTrack {
-            id: "aaaaaaaaaaa".into(),
+            id: "aaaaaaaaaaaaaaaa".into(),
             title: "Suggested".into(),
             artist: "Someone".into(),
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
-            source: youtube(),
+            source: local(),
         }];
         {
             // Four distinct covers, so the hero is a real 2x2 collage.
@@ -3244,7 +3240,7 @@ mod tests {
                     let mut entry = template.clone();
                     entry.id = format!("{index:08x}-2222-4222-8222-222222222222");
                     entry.track.artwork_url =
-                        Some(format!("https://i.ytimg.com/{index}.jpg"));
+                        Some(format!("https://music.example/v1/tracks/{index:016x}/artwork"));
                     entry
                 })
                 .collect();
@@ -3375,13 +3371,13 @@ mod tests {
         );
         let mut reply = state();
         reply.recommendations = vec![LibraryTrack {
-            id: "aaaaaaaaaaa".into(),
+            id: "aaaaaaaaaaaaaaaa".into(),
             title: "Suggested".into(),
             artist: "Someone".into(),
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
-            source: youtube(),
+            source: local(),
         }];
         LibraryPane::apply_recommendations(&pane, &id, Ok(reply));
         assert_eq!(pane.borrow().state.recommendations.len(), 1);
@@ -3450,7 +3446,8 @@ mod tests {
     fn cover_art_is_deduplicated_and_bounded() {
         let mut entries = state().validate().unwrap().detail.unwrap().entries.unwrap();
         for index in 0..6 {
-            entries[0].track.artwork_url = Some(format!("https://i.ytimg.com/{index}.jpg"));
+            entries[0].track.artwork_url =
+                Some(format!("https://music.example/v1/tracks/{index:016x}/artwork"));
             entries.push(entries[0].clone());
         }
         let urls = cover_urls(&entries);
@@ -3864,7 +3861,7 @@ mod tests {
         let mut populated = state();
         populated.detail.as_mut().unwrap().entries.as_mut().unwrap()[0]
             .track
-            .artwork_url = Some("https://i.ytimg.com/vi/dm4tkSNKfFI/default.jpg".into());
+            .artwork_url = Some("https://music.example/v1/tracks/0123456789abcdef/artwork".into());
         let id = populated.detail.as_ref().unwrap().id.clone();
         LibraryPane::apply(&pane, Ok(populated.clone()));
         assert!(pane.borrow().cover_art.contains_key(&id));

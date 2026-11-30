@@ -1136,16 +1136,16 @@ mod tests {
 
     fn search_json() -> &'static [u8] {
         br#"{"ok":true,"data":{"tracks":[
-            {"id":"dm4tkSNKfFI","uri":"https://music.youtube.com/watch?v=dm4tkSNKfFI","name":"Awake","artists":["Tycho"],"album":"Awake","duration_ms":284000},
-            {"id":"abcdefghijk","uri":"https://music.youtube.com/watch?v=abcdefghijk","name":"A Walk","artists":["Tycho"],"album":"Dive","duration_ms":315000}
+            {"id":"0123456789abcdef","name":"Awake","artists":["Tycho"],"album":"Awake","duration_ms":284000},
+            {"id":"fedcba9876543210","name":"A Walk","artists":["Tycho"],"album":"Dive","duration_ms":315000}
         ]}}"#
     }
 
     fn fake_checkout(script: &str) -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("temp checkout");
-        let core = root.path().join("core");
-        fs::create_dir_all(&core).expect("core dir");
-        fs::write(core.join("music.py"), "# fake\n").expect("music.py");
+        let backend = root.path().join("mobile/backend");
+        fs::create_dir_all(&backend).expect("backend dir");
+        fs::write(backend.join("lyrics_service.py"), "# fake\n").expect("lyrics_service.py");
         let bridge_dir = root.path().join("desktop-rust");
         fs::create_dir_all(&bridge_dir).expect("bridge dir");
         fs::write(bridge_dir.join("bridge.py"), "# fake bridge\n").expect("bridge.py");
@@ -1184,18 +1184,18 @@ mod tests {
                 .code(),
             "bridge"
         );
-        let bad_url = br#"{"ok":true,"data":{"track":{"id":"dm4tkSNKfFI","uri":"https://music.youtube.com/watch?v=dm4tkSNKfFI","name":"Awake","artists":["Tycho"],"album":"Awake","duration_ms":284000},"stream_url":"https://evil.test/audio"}}"#;
+        let bad_url = br#"{"ok":true,"data":{"track":{"id":"0123456789abcdef","name":"Awake","artists":["Tycho"],"album":"Awake","duration_ms":284000},"stream_url":"https://evil.test/audio"}}"#;
         assert!(decode_resolve(bad_url).is_err());
     }
 
     #[test]
     fn decodes_lyrics_states_and_rejects_bad_timestamps() {
-        let lyrics = br#"{"ok":true,"data":{"track_id":"dm4tkSNKfFI","source":"lrclib","kind":"synced","lines":[{"text":"Awake","start_ms":1000,"end_ms":2000}],"message":null}}"#;
+        let lyrics = br#"{"ok":true,"data":{"track_id":"0123456789abcdef","source":"lrclib","kind":"synced","lines":[{"text":"Awake","start_ms":1000,"end_ms":2000}],"message":null}}"#;
         let decoded = decode_lyrics(lyrics).expect("valid lyrics");
         assert_eq!(decoded.lines.len(), 1);
         assert_eq!(decoded.active_index(1500), Some(0));
 
-        let invalid = br#"{"ok":true,"data":{"track_id":"dm4tkSNKfFI","source":"lrclib","kind":"synced","lines":[{"text":"Awake","start_ms":2000,"end_ms":1000}],"message":null}}"#;
+        let invalid = br#"{"ok":true,"data":{"track_id":"0123456789abcdef","source":"lrclib","kind":"synced","lines":[{"text":"Awake","start_ms":2000,"end_ms":1000}],"message":null}}"#;
         assert!(decode_lyrics(invalid).is_err());
     }
 

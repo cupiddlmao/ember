@@ -9,9 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-# The bridge imports the core and tools packages from the checkout root; the
-# CSV-import tests stub those imports and must not depend on sibling test
-# modules having already put the root on sys.path.
+# The bridge imports the checkout's local library modules and the tools
+# package from the checkout root; the CSV-import tests stub those imports and
+# must not depend on sibling test modules having already put the root on
+# sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bridge import (
@@ -20,24 +21,21 @@ from bridge import (
     MAX_OUTPUT_BYTES,
     DependencyError,
     RequestError,
+    bounded_artwork_url,
     csv_import_action,
     emit,
     fail,
     lyrics_for,
     normalize_lyrics_payload,
-    playable_audio,
     request_track,
-    signin_refusal_message,
-    slim_track,
-    stream_url,
+    track_from_row,
 )
 
 TRACK = {
-    "id": "dm4tkSNKfFI",
-    "uri": "https://music.youtube.com/watch?v=dm4tkSNKfFI",
+    "id": "0123456789abcdef",
     "name": "Awake",
-    "artists": [{"name": "Tycho"}],
-    "album": {"name": "Awake"},
+    "artists": ["Tycho"],
+    "album": "Awake",
     "duration_ms": 284000,
 }
 
@@ -111,7 +109,10 @@ class LyricBridgeTests(unittest.TestCase):
         )
         result = lyrics_for(service, TRACK)
         self.assertEqual(service.arguments[0], TRACK["id"])
+        self.assertEqual(service.arguments[1], "Awake")
+        self.assertEqual(service.arguments[2], "Tycho")
         self.assertEqual(service.arguments[3], "Awake")
+        self.assertEqual(service.arguments[4], 284000)
         self.assertEqual(len(result["lines"]), MAX_LYRIC_LINES)
         self.assertTrue(all(len(line["text"]) <= MAX_LYRIC_TEXT_CHARS for line in result["lines"]))
 
@@ -130,54 +131,63 @@ class LyricBridgeTests(unittest.TestCase):
             normalize_lyrics_payload({"kind": "synced", "lines": "nope"}, TRACK["id"])
 
 
-class StreamURLTests(unittest.TestCase):
-    def test_accepts_realistic_https_stream(self):
-        url = "https://rr1.example.googlevideo.com/videoplayback?id=fake&sig=fake"
-        self.assertEqual(stream_url(url), url)
-
-    def test_rejects_whitespace_and_controls(self):
-        for character in [" ", "\t", "\n", "\x00", "\x7f", "\x80"]:
-            with self.subTest(character=repr(character)):
-                with self.assertRaises(RuntimeError):
-                    stream_url("https://rr1.googlevideo.com/audio?x=" + character)
-
-    def test_rejects_other_hosts_and_protocols(self):
-        for url in [
-            "http://rr1.googlevideo.com/audio",
-            "https://googlevideo.com.example.org/audio",
-        ]:
-            with self.subTest(url=url):
-                with self.assertRaises(RuntimeError):
-                    stream_url(url)
-
-
-class ArtworkTests(unittest.TestCase):
-    def test_extracts_bounded_canonical_artwork(self):
-        item = {
-            "id": TRACK["id"],
-            "uri": TRACK["uri"],
-            "name": TRACK["name"],
-            "artists": TRACK["artists"],
-            "album": {
-                "name": "Awake",
-                "images": [
-                    {"url": "https://example.com/fake.jpg", "width": 900},
-                    {"url": "https://i.ytimg.com/vi/dm4tkSNKfFI/mqdefault.jpg", "width": 320},
-                    {"url": "https://lh3.googleusercontent.com/cover=w1200", "width": 1200},
-                ],
-            },
-            "duration_ms": 284000,
-        }
-        track = slim_track(item)
-        self.assertEqual(
-            track["artwork_url"],
-            "https://i.ytimg.com/vi/dm4tkSNKfFI/mqdefault.jpg",
+class LocalTrackTests(unittest.TestCase):
+    def test_catalog_rows_map_to_the_desktop_shape(self):
+        track = track_from_row(
+            {
+                "id": TRACK["id"],
+                "title": "Awake",
+                "artist": "Tycho",
+                "album": "Awake",
+                "durationMs": 284000,
+                "artworkUrl": f"https://music.example/v1/tracks/{TRACK['id']}/artwork",
+                "size": 123,
+                "format": "flac",
+                "path": "Tycho/Awake/01 Awake.flac",
+            }
         )
+        self.assertEqual(
+            set(track),
+            {"id", "name", "artists", "album", "duration_ms", "artwork_url"},
+        )
+        self.assertEqual(track["artists"], ["Tycho"])
+        self.assertEqual(track["name"], "Awake")
         self.assertEqual(request_track(track)["artwork_url"], track["artwork_url"])
 
-        bad = dict(item)
-        bad["album"] = {"name": "Awake", "images": [{"url": "http://i.ytimg.com/fake.jpg"}]}
-        self.assertNotIn("artwork_url", slim_track(bad))
+    def test_non_local_ids_and_foreign_artwork_are_refused(self):
+        for track_id in ("dm4tkSNKfFI", "0123456789ABCDEF", "", None):
+            with self.subTest(track_id=track_id):
+                with self.assertRaises(ValueError):
+                    request_track({**TRACK, "id": track_id})
+        for url in (
+            f"http://music.example/v1/tracks/{TRACK['id']}/artwork",
+            "https://i.ytimg.com/vi/dm4tkSNKfFI/default.jpg",
+            f"https://music.example/v1/tracks/{TRACK['id']}/audio",
+            f"https://music.example/elsewhere/v1/tracks/{TRACK['id']}/artwork",
+            f"https://music.example/v1/tracks/{TRACK['id']}/artwork/",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(bounded_artwork_url(url, TRACK["id"]))
+        for url in (
+            f"https://music.example/v1/tracks/{TRACK['id']}/artwork",
+            f"https://music.example/ember/v1/tracks/{TRACK['id']}/artwork",
+            f"http://127.0.0.1:18080/v1/tracks/{TRACK['id']}/artwork",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(bounded_artwork_url(url, TRACK["id"]), url)
+
+    def test_artwork_for_another_track_is_refused(self):
+        self.assertNotIn(
+            "artwork_url",
+            track_from_row(
+                {
+                    "id": TRACK["id"],
+                    "title": "Awake",
+                    "artist": "Tycho",
+                    "artworkUrl": "https://music.example/v1/tracks/aaaaaaaaaaaaaaaa/artwork",
+                }
+            ),
+        )
 
 
 class CsvImportTests(unittest.TestCase):
@@ -236,8 +246,6 @@ class CsvImportTests(unittest.TestCase):
                 self.assertIn(envelope["error"]["code"], {"input", "invalid_input"})
 
     def test_bad_title_and_mode_are_refused(self):
-        import tempfile
-
         with tempfile.NamedTemporaryFile() as handle:
             path = handle.name
             for title in ("", "x" * 121, "bad\x01title"):
@@ -253,8 +261,6 @@ class CsvImportTests(unittest.TestCase):
                 self.assertEqual(envelope["error"]["code"], "input")
 
     def test_action_routes_by_mode_and_captures_messages(self):
-        import tempfile
-
         calls = self.install_calls()
         with tempfile.NamedTemporaryFile() as handle:
             path = handle.name
@@ -290,8 +296,6 @@ class CsvImportTests(unittest.TestCase):
             self.assertEqual(calls[-1][0], "repair")
 
     def test_value_error_from_script_reaches_the_user_sanitized(self):
-        import tempfile
-
         def run(source, title, mode, root, apply):
             raise ValueError("A playlist with this name already exists. https://leak.example")
 
@@ -306,46 +310,6 @@ class CsvImportTests(unittest.TestCase):
         self.assertNotIn("https://", envelope["error"]["message"])
 
 
-class PlayableAudioTests(unittest.TestCase):
-    """A first play must not hand YouTube's address-bound stream URL to the player."""
-
-    def setUp(self):
-        self.downloads = []
-
-    def resolve_with(self, lookups, enabled, error=None):
-        queue = list(lookups)
-
-        def fake_cached_audio(_track):
-            return queue.pop(0) if queue else None
-
-        def fake_cache_action(action, track=None):
-            self.downloads.append(action)
-            if error:
-                raise error
-
-        with patch("bridge.cached_audio", fake_cached_audio), \
-                patch("bridge.cache_enabled", return_value=enabled), \
-                patch("bridge.cache_action", fake_cache_action):
-            return playable_audio(TRACK)
-
-    def test_a_cached_copy_is_played_without_another_download(self):
-        self.assertEqual(self.resolve_with(["file:///audio/a.m4a"], True), "file:///audio/a.m4a")
-        self.assertEqual(self.downloads, [])
-
-    def test_an_uncached_recording_is_fetched_before_the_player_touches_youtube(self):
-        self.assertEqual(self.resolve_with([None, "file:///audio/a.m4a"], True), "file:///audio/a.m4a")
-        self.assertEqual(self.downloads, ["download"])
-
-    def test_a_disabled_cache_streams_the_url_instead(self):
-        self.assertIsNone(self.resolve_with([None], False))
-        self.assertEqual(self.downloads, [])
-
-    def test_a_refused_fetch_falls_back_to_streaming(self):
-        error = RuntimeError("YouTube could not provide this audio for download.")
-        self.assertIsNone(self.resolve_with([None], True, error))
-        self.assertEqual(self.downloads, ["download"])
-
-
 class CheckoutValidationTests(unittest.TestCase):
     """The real bridge script's checkout probe runs before any worker; the
     Rust suites fake the Python binary, so this executes bridge.py itself."""
@@ -358,17 +322,19 @@ class CheckoutValidationTests(unittest.TestCase):
             input="", capture_output=True, text=True, timeout=60,
         )
 
-    def test_a_checkout_without_the_core_package_is_refused(self):
+    def test_a_checkout_without_the_local_library_modules_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             result = self.run_bridge(d)
             self.assertEqual(result.returncode, 2)
-            self.assertIn("does not contain core/music.py", result.stderr)
+            self.assertIn("local-library modules", result.stderr)
 
     def test_a_structured_checkout_passes_validation(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            (root / "core").mkdir()
-            (root / "core" / "music.py").write_text("# stub\n")
+            (root / "mobile/backend").mkdir(parents=True)
+            (root / "mobile/backend/lyrics_service.py").write_text("# stub\n")
+            (root / "desktop-rust").mkdir()
+            (root / "desktop-rust/library_client.py").write_text("# stub\n")
             result = self.run_bridge(d)
             # Past the checkout probe: the empty request fails as input, not setup.
             self.assertNotIn("does not contain", result.stderr)

@@ -633,15 +633,15 @@ mod tests {
 
     #[test]
     fn a_slot_only_accepts_its_latest_url() {
-        let slot = ArtworkSlot::for_test("https://i.ytimg.com/a");
-        assert!(slot.accepts("https://i.ytimg.com/a"));
-        assert!(!slot.accepts("https://i.ytimg.com/b"));
+        let slot = ArtworkSlot::for_test("https://music.example/v1/tracks/0000000000000001/artwork");
+        assert!(slot.accepts("https://music.example/v1/tracks/0000000000000001/artwork"));
+        assert!(!slot.accepts("https://music.example/v1/tracks/0000000000000002/artwork"));
     }
 
     #[test]
     fn cancelled_tint_request_is_dropped() {
         let mut loader = ArtworkLoader::default();
-        let token = loader.begin_tint("https://i.ytimg.com/a");
+        let token = loader.begin_tint("https://music.example/v1/tracks/0000000000000001/artwork");
         loader.cancel_tint_token(token);
         assert_eq!(loader.pending_tint_waiters(), 0);
     }
@@ -650,11 +650,14 @@ mod tests {
     fn backlog_is_bounded_and_dead_targets_are_pruned() {
         let mut loader = ArtworkLoader::default();
         for index in 0..PENDING_LIMIT * 3 {
-            loader.enqueue(&format!("https://i.ytimg.com/{index}"), empty_slot());
+            loader.enqueue(
+                &format!("https://music.example/v1/tracks/{index:016x}/artwork"),
+                empty_slot(),
+            );
         }
         assert_eq!(loader.pending.len(), PENDING_LIMIT);
         assert_eq!(loader.queue.len(), PENDING_LIMIT);
-        assert!(!loader.pending.contains_key("https://i.ytimg.com/0"));
+        assert!(!loader.pending.contains_key("https://music.example/v1/tracks/0000000000000000/artwork"));
         loader.prune();
         assert!(loader.pending.is_empty());
         assert!(loader.queue.is_empty());
@@ -665,12 +668,15 @@ mod tests {
         let mut loader = ArtworkLoader::default();
         // Opening a playlist queues 100 rows; type-to-jump can queue all 5000.
         for index in 0..5000 {
-            loader.enqueue(&format!("https://i.ytimg.com/vi/{index}/hqdefault.jpg"), empty_slot());
+            loader.enqueue(
+                &format!("https://music.example/v1/tracks/{index:016x}/artwork"),
+                empty_slot(),
+            );
         }
         assert_eq!(loader.pending.len(), 5000);
         assert_eq!(loader.queue.len(), 5000);
-        assert!(loader.pending.contains_key("https://i.ytimg.com/vi/0/hqdefault.jpg"));
-        assert!(loader.pending.contains_key("https://i.ytimg.com/vi/99/hqdefault.jpg"));
+        assert!(loader.pending.contains_key("https://music.example/v1/tracks/0000000000000000/artwork"));
+        assert!(loader.pending.contains_key("https://music.example/v1/tracks/0000000000000063/artwork"));
     }
 
     #[test]
@@ -678,9 +684,12 @@ mod tests {
         let mut loader = ArtworkLoader::default();
         let slot = empty_slot();
         for _ in 0..WAITERS_LIMIT * 3 {
-            loader.enqueue("https://i.ytimg.com/test", slot.clone());
+            loader.enqueue("https://music.example/v1/tracks/ffffffffffffffff/artwork", slot.clone());
         }
-        assert_eq!(loader.pending["https://i.ytimg.com/test"].len(), 1);
+        assert_eq!(
+            loader.pending["https://music.example/v1/tracks/ffffffffffffffff/artwork"].len(),
+            1
+        );
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {

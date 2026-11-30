@@ -73,9 +73,9 @@ impl BridgeConfig {
     pub fn from_root(root: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let root = fs::canonicalize(root.as_ref())
             .map_err(|_| ConfigError::new("The configured Ember checkout path does not exist."))?;
-        if !root.join("core/music.py").is_file() {
+        if !root.join("mobile/backend/lyrics_service.py").is_file() {
             return Err(ConfigError::new(
-                "The configured checkout does not contain core/music.py.",
+                "The configured checkout does not contain the Ember local-library modules.",
             ));
         }
         let python = root.join(".venv/bin/python");
@@ -132,13 +132,9 @@ mod tests {
 
     fn fake_checkout() -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("temp checkout");
-        let core = root.path().join("core");
-        fs::create_dir_all(&core).expect("core dir");
-        fs::write(
-            core.join("music.py"),
-            "def search(query):\n    return {}\n",
-        )
-        .expect("music.py");
+        let backend = root.path().join("mobile/backend");
+        fs::create_dir_all(&backend).expect("backend dir");
+        fs::write(backend.join("lyrics_service.py"), "# lyrics\n").expect("lyrics_service.py");
         let bridge_dir = root.path().join("desktop-rust");
         fs::create_dir_all(&bridge_dir).expect("bridge dir");
         fs::write(bridge_dir.join("bridge.py"), "#!/usr/bin/env python3\n").expect("bridge");
@@ -181,9 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_directory_without_core_music_py() {
+    fn rejects_a_directory_without_the_local_library_modules() {
         let root = tempfile::tempdir().expect("temp dir");
         let error = BridgeConfig::from_root(root.path()).expect_err("must reject empty root");
-        assert!(error.to_string().contains("music.py"));
+        assert!(error.to_string().contains("local-library"));
     }
 }

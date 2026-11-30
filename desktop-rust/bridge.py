@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Bounded JSON bridge to the checkout's existing YouTube music helpers.
+"""Bounded JSON bridge to Ember's local catalog and shared services.
 
-Only public search and public stream resolution are exposed. The bridge never
-reads or writes Ember's private login/configuration files and never prints
-stream URLs or raw subprocess diagnostics.
+The bridge exposes the checkout's local library search, authenticated audio
+stream URLs, the existing playback cache, LRCLIB lyrics, shared playlists and
+Last.fm. It never reads or writes login configuration and never prints stream
+URLs, access keys or raw subprocess diagnostics.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
-import io
+import fcntl
 import json
 import os
-import fcntl
 import re
 import sys
 import unicodedata
@@ -27,22 +27,14 @@ MAX_LYRIC_LINES = 800
 MAX_LYRIC_TEXT_CHARS = 500
 MAX_LYRIC_TIMESTAMP_MS = 24 * 60 * 60 * 1000
 MAX_ARTWORK_URL_CHARS = 2048
-ARTWORK_HOSTS = {
-    "i.ytimg.com",
-    "img.youtube.com",
-    "lh3.googleusercontent.com",
-    "lh4.googleusercontent.com",
-    "lh5.googleusercontent.com",
-    "lh6.googleusercontent.com",
-    "yt3.ggpht.com",
-    "yt3.googleusercontent.com",
-}
-VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+MAX_DURATION_MS = 86_400_000
+TRACK_ID = re.compile(r"[0-9a-f]{16}", re.ASCII)
 URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 SECRET_PATTERN = re.compile(
     r"\b(token|signature|sig|key|auth|password|secret)=([^&\s]+)",
     re.IGNORECASE,
 )
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class RequestError(ValueError):
@@ -110,7 +102,28 @@ def text_value(value: object, label: str, limit: int) -> str:
     return value
 
 
-def bounded_artwork_url(value: object) -> str | None:
+def optional_text(value: object, label: str, limit: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > limit or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in value
+    ):
+        raise ValueError(f"Invalid {label}.")
+    return value.strip()
+
+
+def valid_track_id(value: object) -> str:
+    if not isinstance(value, str) or not TRACK_ID.fullmatch(value):
+        raise ValueError("Invalid local track identifier.")
+    return value
+
+
+def bounded_artwork_url(value: object, track_id: str) -> str | None:
+    """This track's own cover-art URL, or nothing.
+
+    The local server mints ``/v1/tracks/<id>/artwork``. HTTPS is required
+    except on loopback, where development servers run over plain HTTP.
+    """
     if not isinstance(value, str):
         return None
     value = value.strip()
@@ -121,131 +134,82 @@ def bounded_artwork_url(value: object) -> str | None:
     ):
         return None
     parsed = urlsplit(value)
+    host = (parsed.hostname or "").lower()
+    route = f"/v1/tracks/{track_id}/artwork"
     if (
-        parsed.scheme != "https"
-        or parsed.username is not None
+        parsed.username is not None
         or parsed.password is not None
-        or parsed.port is not None
-        or (parsed.hostname or "").lower() not in ARTWORK_HOSTS
+        or not host
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in (route, "/ember" + route)
+    ):
+        return None
+    if parsed.scheme != "https" and not (
+        parsed.scheme == "http" and host in LOOPBACK_HOSTS
     ):
         return None
     return value
 
 
-def artwork_from(item: dict) -> str | None:
-    groups = []
-    album = item.get("album")
-    if isinstance(album, dict):
-        groups.append(album.get("images"))
-    groups.append(item.get("thumbnails"))
-    if item.get("thumbnail"):
-        groups.append([item.get("thumbnail")])
-
-    candidates: list[tuple[int, str]] = []
-    for group in groups:
-        if not isinstance(group, list):
-            continue
-        for entry in group:
-            width = 0
-            if isinstance(entry, dict):
-                width = entry.get("width", 0)
-                raw = entry.get("url")
-            else:
-                raw = entry
-            url = bounded_artwork_url(raw)
-            if url is None:
-                continue
-            try:
-                width = int(width)
-            except (TypeError, ValueError):
-                width = 0
-            if width < 0 or width > 1024:
-                width = 0
-            candidates.append((width, url))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
-    return candidates[0][1]
-
-
-def slim_track(item: object) -> dict:
-    if not isinstance(item, dict):
-        raise ValueError("Invalid recording metadata.")
-    video = item.get("id")
-    if not isinstance(video, str) or not VIDEO_ID.fullmatch(video):
-        raise ValueError("Invalid recording identifier.")
-    expected_uri = f"https://music.youtube.com/watch?v={video}"
-    if item.get("uri") != expected_uri:
-        raise ValueError("Invalid recording link.")
-    name = text_value(item.get("name"), "recording title", 300)
-    raw_artists = item.get("artists")
-    if not isinstance(raw_artists, list) or not raw_artists:
-        raise ValueError("Invalid recording artist.")
-    artists = []
-    for artist in raw_artists[:8]:
-        if isinstance(artist, dict):
-            artist = artist.get("name")
-        artists.append(text_value(artist, "recording artist", 200))
-    album = item.get("album")
-    if isinstance(album, dict):
-        album = album.get("name")
-    if album is None:
-        album = ""
-    if not isinstance(album, str) or len(album) > 300 or any(ord(ch) < 32 or ord(ch) == 127 for ch in album):
-        raise ValueError("Invalid recording album.")
-    duration = item.get("duration_ms", 0)
+def track_from_row(row: object) -> dict:
+    """Map one local-catalog row to the bridge's playable track shape."""
+    if not isinstance(row, dict):
+        raise ValueError("Invalid local track.")
+    track_id = valid_track_id(row.get("id"))
+    name = text_value(row.get("title"), "track title", 300)
+    artist = text_value(row.get("artist"), "track artist", 300)
+    album = optional_text(row.get("album"), "track album", 300)
+    duration = row.get("durationMs", 0)
     try:
         duration = int(duration)
     except (TypeError, ValueError):
-        raise ValueError("Invalid recording duration.") from None
-    if duration < 0 or duration > 86_400_000:
-        raise ValueError("Invalid recording duration.")
-    artwork = artwork_from(item)
+        raise ValueError("Invalid track duration.") from None
+    if duration < 0 or duration > MAX_DURATION_MS:
+        raise ValueError("Invalid track duration.")
     result = {
-        "id": video,
-        "uri": expected_uri,
+        "id": track_id,
         "name": name,
-        "artists": artists,
-        "album": album.strip(),
+        "artists": [artist],
+        "album": album,
         "duration_ms": duration,
     }
+    artwork = bounded_artwork_url(row.get("artworkUrl"), track_id)
     if artwork:
         result["artwork_url"] = artwork
     return result
 
 
-def signin_refusal_message(detail: str) -> str | None:
-    """A refusal explained by unusable saved sign-in, or None.
-
-    The desktop app has no health endpoint, so a refused stream is the only
-    place the saved-cookie state can be named. Imported lazily because a
-    checkout without the mobile backend must still stream public recordings.
-    """
-    try:
-        from mobile.backend.music_service import SIGNIN_BROKEN_MESSAGE, refusal_is_signin
-    except ImportError:
-        # The bridge runs from desktop-rust; in a bare test run the checkout
-        # root is the sibling of this file rather than the process directory.
-        root = str(Path(__file__).resolve().parents[1])
-        if root not in sys.path:
-            sys.path.insert(0, root)
-        try:
-            from mobile.backend.music_service import SIGNIN_BROKEN_MESSAGE, refusal_is_signin
-        except ImportError:
-            return None
-    return SIGNIN_BROKEN_MESSAGE if refusal_is_signin(detail) else None
-
-
-def stream_url(value: object) -> str:
-    if not isinstance(value, str) or len(value) > 4096:
-        raise RuntimeError("YouTube returned an unsupported audio stream.")
-    if any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in value):
-        raise RuntimeError("YouTube returned an unsupported audio stream.")
-    parsed = urlsplit(value)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or not (host == "googlevideo.com" or host.endswith(".googlevideo.com")):
-        raise RuntimeError("YouTube returned an unsupported audio stream.")
-    return value
+def request_track(value: object) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("Select a valid recording.")
+    track_id = valid_track_id(value.get("id"))
+    name = optional_text(value.get("name"), "track title", 300) or "Unknown recording"
+    artists = value.get("artists")
+    if not isinstance(artists, list):
+        artists = []
+    artist_names = [
+        text_value(artist, "track artist", 200)
+        for artist in artists[:8]
+        if isinstance(artist, str) and artist.strip()
+    ]
+    if not artist_names:
+        artist_names = ["Unknown artist"]
+    album = optional_text(value.get("album"), "track album", 300)
+    duration = value.get("duration_ms", 0)
+    if type(duration) is not int or not 0 <= duration <= MAX_DURATION_MS:
+        duration = 0
+    result = {
+        "id": track_id,
+        "name": name,
+        "artists": artist_names,
+        "album": album,
+        "duration_ms": duration,
+    }
+    artwork = bounded_artwork_url(value.get("artwork_url"), track_id)
+    if artwork:
+        result["artwork_url"] = artwork
+    return result
 
 
 def bounded_milliseconds(value: object) -> int | None:
@@ -321,8 +285,6 @@ def normalize_lyrics_payload(payload: object, track_id: str) -> dict:
         elif not message:
             message = "LRCLIB has no lyrics for this recording."
 
-    if provider_kind == "synced" and lines and not message:
-        message = None
     provider_message = lyric_text(payload.get("message"))
     if provider_message:
         message = provider_message
@@ -338,59 +300,14 @@ def normalize_lyrics_payload(payload: object, track_id: str) -> dict:
 
 
 def lyrics_for(service: object, track: dict) -> dict:
-    album = track.get("album")
-    if isinstance(album, dict):
-        album = album.get("name", "")
     payload = service.lookup(
         track["id"],
         track["name"],
-        track["artists"][0]["name"],
-        album if isinstance(album, str) else "",
+        track["artists"][0],
+        track["album"],
         track["duration_ms"],
     )
     return normalize_lyrics_payload(payload, track["id"])
-
-
-def request_track(value: object) -> dict:
-    if not isinstance(value, dict):
-        raise ValueError("Select a valid recording.")
-    video = value.get("id")
-    if not isinstance(video, str) or not VIDEO_ID.fullmatch(video):
-        raise ValueError("Select a valid recording.")
-    uri = f"https://music.youtube.com/watch?v={video}"
-    if value.get("uri") != uri:
-        raise ValueError("Select a valid recording.")
-    name = value.get("name")
-    artists = value.get("artists")
-    album = value.get("album", "")
-    duration = value.get("duration_ms", 0)
-    if not isinstance(name, str) or not name.strip():
-        name = "Unknown recording"
-    if not isinstance(artists, list):
-        artists = []
-    artist_dicts = [
-        {"name": str(artist)[:200]}
-        for artist in artists[:8]
-        if isinstance(artist, str) and artist.strip()
-    ]
-    if not artist_dicts:
-        artist_dicts = [{"name": "Unknown artist"}]
-    if not isinstance(album, str):
-        album = ""
-    if not isinstance(duration, int) or duration < 0:
-        duration = 0
-    artwork = bounded_artwork_url(value.get("artwork_url"))
-    result = {
-        "id": video,
-        "uri": uri,
-        "name": name.strip()[:300],
-        "artists": artist_dicts,
-        "album": {"name": album.strip()[:300]},
-        "duration_ms": duration,
-    }
-    if artwork:
-        result["artwork_url"] = artwork
-    return result
 
 
 def cache_root() -> Path:
@@ -404,14 +321,10 @@ def cache_store():
                       index_path=root / "index.sqlite3")
 
 
-def cache_enabled() -> bool:
-    try:
-        value = json.loads((cache_root() / "settings.json").read_text())
-        return value.get("enabled") is True
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError, AttributeError):
-        return False
+def fetch_audio(track, folder):
+    """Download one local-library file from the configured Ember server."""
+    from library_client import download_audio
+    return download_audio(track, folder)
 
 
 def cached_audio(track):
@@ -423,28 +336,12 @@ def cached_audio(track):
                 return path.as_uri()
         return None
     except Exception:
-        return None  # A broken/unwritable cache must never prevent streaming.
+        return None  # A broken/unwritable cache must never prevent playback.
 
 
-def playable_audio(track):
-    """Return a local file URI for a track, or None when it must be streamed.
-
-    YouTube signs every stream URL to the address that minted it, so a player
-    that fetches the URL itself fails whenever its request leaves by a
-    different address than the extraction did - which IPv6 temporary addresses
-    guarantee it will, most of the time. yt-dlp re-mints and retries inside one
-    session, so an uncached recording is fetched here and played as a file, the
-    way the phone plays it. A cache that cannot be written falls back to
-    streaming the URL.
-    """
-    local = cached_audio(track)
-    if local or not cache_enabled():
-        return local
-    try:
-        cache_action("download", track)
-    except (RuntimeError, OSError, ValueError):
-        return None
-    return cached_audio(track)
+def audio_url(track_id: str) -> str:
+    from library_client import audio_url as local_audio_url
+    return local_audio_url(track_id)
 
 
 def cache_action(action, track=None):
@@ -461,8 +358,8 @@ def cache_action(action, track=None):
                 path.unlink(missing_ok=True)
         if action == "clear_cache":
             store.clear_auto()
-        elif cache_enabled():
-            store.download(track)
+        elif action == "download":
+            store.download(track, fetch=fetch_audio)
 
 
 CSV_IMPORT_MODES = {"import", "add", "repair"}
@@ -536,6 +433,12 @@ def csv_import_action(command: object, real_stdout) -> None:
     emit(real_stdout, {"ok": True, "data": {"messages": messages, "playlist": detail}})
 
 
+def configure_error() -> RequestError:
+    return RequestError(
+        "Configure the Ember server and music library in Ember Settings, then try again."
+    )
+
+
 def run(real_stdout) -> None:
     request = read_request()
     action = request.get("action")
@@ -583,41 +486,42 @@ def run(real_stdout) -> None:
             emit(real_stdout, {"ok": True, "data": payload})
         return
 
-    # Library imports can be noisy; keep stdout exclusively for the protocol.
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            from core import music  # type: ignore
-    except ImportError:
-        raise DependencyError(
-            "The checkout Python environment is missing music dependencies. "
-            "Run the checkout setup and try again."
-        ) from None
-
     if action in {"cache", "clear_cache"}:
         track = request_track(request.get("track")) if action == "cache" else None
-        with contextlib.redirect_stdout(sys.stderr):
-            cache_action(action, track)
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                cache_action("download" if action == "cache" else action, track)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError(
+                sanitize(str(error)) or "The audio cache could not be updated."
+            ) from None
         emit(real_stdout, {"ok": True, "data": {"cleared": action == "clear_cache"}})
         return
 
     if action == "search":
+        from library_client import catalog_tracks
         query = request.get("query")
         if not isinstance(query, str):
             raise RequestError("Enter a song or artist.")
         query = query.strip()
         if not query or len(query) > MAX_QUERY_CHARS or any(ord(ch) < 32 or ord(ch) == 127 for ch in query):
             raise RequestError("Enter a song or artist (200 characters max).")
-        with contextlib.redirect_stdout(sys.stderr):
-            result = music.search(query)
-        if not isinstance(result, dict) or not isinstance(result.get("tracks"), list):
-            raise RuntimeError("YouTube Music returned an invalid search result.")
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                rows = catalog_tracks(query)
+        except FileNotFoundError:
+            raise configure_error() from None
+        except ValueError:
+            raise configure_error() from None
+        except OSError:
+            raise RuntimeError("The local music library is unavailable. Check the connection and retry.") from None
         tracks = []
         seen = set()
-        for item in result["tracks"]:
+        for row in rows:
             if len(tracks) >= MAX_TRACKS:
                 break
             try:
-                track = slim_track(item)
+                track = track_from_row(row)
             except ValueError:
                 continue
             if track["id"] not in seen:
@@ -628,36 +532,18 @@ def run(real_stdout) -> None:
 
     track = request_track(request.get("track"))
     with contextlib.redirect_stdout(sys.stderr):
-        local = playable_audio(track)
+        local = cached_audio(track)
     if local:
-        emit(real_stdout, {"ok": True, "data": {"track": slim_track(track), "stream_url": local}})
+        emit(real_stdout, {"ok": True, "data": {"track": track, "stream_url": local}})
         return
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            resolved_track, url = music.resolve(track)
-    except RuntimeError as error:
-        # Keep the existing "unavailable" code so the app's branches do not
-        # change; only the message distinguishes broken sign-in.
-        message = signin_refusal_message(str(error))
-        if message:
-            fail(real_stdout, "unavailable", message)
-            return
-        raise
-    if not isinstance(resolved_track, dict):
-        raise RuntimeError("YouTube returned invalid recording metadata.")
-    slimmed = slim_track(resolved_track)
-    if not slimmed.get("artwork_url") and track.get("artwork_url"):
-        slimmed["artwork_url"] = track["artwork_url"]
-    emit(
-        real_stdout,
-        {
-            "ok": True,
-            "data": {
-                "track": slimmed,
-                "stream_url": stream_url(url),
-            },
-        },
-    )
+            url = audio_url(track["id"])
+    except FileNotFoundError:
+        raise configure_error() from None
+    except ValueError:
+        raise configure_error() from None
+    emit(real_stdout, {"ok": True, "data": {"track": track, "stream_url": url}})
 
 
 def main() -> int:
@@ -674,8 +560,11 @@ def main() -> int:
     except OSError:
         print("Checkout path is unavailable.", file=sys.stderr)
         return 2
-    if not (root / "core/music.py").is_file():
-        print("Checkout does not contain core/music.py.", file=sys.stderr)
+    if not (
+        (root / "mobile/backend/lyrics_service.py").is_file()
+        and (root / "desktop-rust/library_client.py").is_file()
+    ):
+        print("Checkout does not contain the Ember local-library modules.", file=sys.stderr)
         return 2
 
     global ROOT
@@ -696,7 +585,7 @@ def main() -> int:
         fail(
             real_stdout,
             "internal",
-            "YouTube Music could not complete the request. Check the connection and try again.",
+            "Ember could not complete the request. Check the connection and try again.",
         )
     return 0
 

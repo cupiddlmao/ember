@@ -80,7 +80,7 @@ class InstallerTest(unittest.TestCase):
         # rebuilt the checkout while the icon started whatever was copied.
         self.assertIn(binary, script, "launcher must exec the checkout build")
         self.assertNotIn(str(self.home), script, "launcher must not freeze the HOME it was written in")
-        for step in ("desktop-env.sh", "ember_ensure_venv", "ember_export_cookies"):
+        for step in ("desktop-env.sh", "ember_ensure_venv"):
             self.assertIn(step, script, f"launcher skips {step}, which run.sh does not")
 
     def test_desktop_entry_names_the_launcher_and_the_app_class(self):
