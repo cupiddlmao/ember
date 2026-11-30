@@ -274,14 +274,32 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Wire summaries for a queue this phone wants to play: routed to the
+    /// active device when one is mirrored.
+    private func trackSummaries(_ tracks: [Track]) -> [PlaybackSyncCore.TrackSummary] {
+        tracks.map {
+            PlaybackSyncCore.TrackSummary(
+                id: $0.id, title: $0.title, artist: $0.artist, durationMs: $0.durationMs)
+        }
+    }
+
     func play(_ track: Track) {
+        // Tapping a song while another device plays: that device takes it,
+        // like Spotify, instead of this phone claiming the session.
+        if PlaybackSyncService.shared.routeStart(tracks: trackSummaries([track]), index: 0) {
+            return
+        }
         guard client != nil else { return }
         let entry = queue.start(track: track)
         beginPlayback(entry)
     }
 
     func play(tracks: [Track], startingAt index: Int) {
-        guard client != nil, !tracks.isEmpty else { return }
+        guard !tracks.isEmpty else { return }
+        if PlaybackSyncService.shared.routeStart(tracks: trackSummaries(tracks), index: index) {
+            return
+        }
+        guard client != nil else { return }
         guard let entry = queue.replace(tracks: tracks, startingAt: index) else { return }
         beginPlayback(entry)
     }
@@ -317,16 +335,27 @@ final class AppModel: ObservableObject {
     }
 
     func playQueueEntry(_ entry: QueueEntry) {
+        // Tapping a queue row while another device plays hands it this queue,
+        // starting at that entry: the remote plays from there.
+        if let index = queue.entries.firstIndex(where: { $0.id == entry.id }),
+           PlaybackSyncService.shared.routeStart(
+               tracks: trackSummaries(queue.entries.map(\.track)), index: index) {
+            return
+        }
         guard client != nil, let selected = queue.select(id: entry.id) else { return }
         beginPlayback(selected)
     }
 
     func playNextTrack() {
+        // A next press commands the active device while this phone mirrors.
+        if PlaybackSyncService.shared.routeTransport(.next) { return }
         guard let entry = queue.advanceAfterEnd() else { return }
         beginPlayback(entry)
     }
 
     func playPreviousTrack() {
+        // A previous press commands the active device while this phone mirrors.
+        if PlaybackSyncService.shared.routeTransport(.previous) { return }
         if isCurrentTrackLoaded, player.currentTime > 4 {
             player.seek(to: 0)
             return

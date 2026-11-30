@@ -5,7 +5,8 @@ import Foundation
 /// Compiled together with `Services/PlaybackSyncService.swift` on macOS CI.
 /// The service's UIKit half is behind `#if canImport(UIKit)`, so everything
 /// here runs with Foundation only: identity persistence, the heartbeat payload,
-/// command parsing and draining, position/volume clamping and the device list.
+/// command parsing and draining, transport routing shapes, `play_track` queues,
+/// mirror snapshots, position/volume clamping and the device list.
 @main
 struct PlaybackSyncCheck {
     @MainActor
@@ -46,6 +47,15 @@ struct PlaybackSyncCheck {
         assert(body["volume"] as? Double == 1)
         assert(body["claim"] as? Bool == true)
         assert((body["track"] as? [String: Any])?["id"] as? String == "dQw4w9WgXcQ")
+        // The recording length travels when known: mirrors build their seek
+        // bar from it.
+        let durationed = PlaybackSyncCore.TrackSummary(
+            id: "dQw4w9WgXcQ", title: "Song", artist: "Artist", durationMs: 212_000)
+        let durationedBody = PlaybackSyncCore.heartbeatBody(
+            identity: identity, track: durationed, positionMs: 0,
+            playing: true, volume: 1, claim: false)
+        assert((durationedBody["track"] as? [String: Any])?["durationMs"] as? Int == 212_000)
+        assert((body["track"] as? [String: Any])?["durationMs"] == nil)
         let idle = PlaybackSyncCore.heartbeatBody(
             identity: identity, track: nil, positionMs: 1234,
             playing: false, volume: 0.25, claim: false)
@@ -147,6 +157,109 @@ struct PlaybackSyncCheck {
         assert(devices?.first?.trackTitle == "Song")
         assert(PlaybackSyncCore.parseDevices(Data(#"{}"#.utf8)) == nil)
 
-        print("Playback sync: stable device identity, heartbeat payload, seq draining, transfer summaries, position clamping and device list passed")
+        // Transport presses map onto the wire: a toggle becomes the press the
+        // remote's state calls for, and nothing claims the session.
+        assert(PlaybackSyncCore.TransportAction.toggle.wireAction(remotePlaying: true)?
+                .action == "pause")
+        assert(PlaybackSyncCore.TransportAction.toggle.wireAction(remotePlaying: false)?
+                .action == "play")
+        assert(PlaybackSyncCore.TransportAction.play.wireAction(remotePlaying: true)?
+                .action == "play")
+        assert(PlaybackSyncCore.TransportAction.next.wireAction(remotePlaying: true)?
+                .action == "next")
+        assert(PlaybackSyncCore.TransportAction.previous.wireAction(remotePlaying: false)?
+                .action == "prev")
+        assert(PlaybackSyncCore.TransportAction.seek(61_500).wireAction(remotePlaying: true)?
+                .value == 61_500)
+        assert(PlaybackSyncCore.claimRecovery(playing: true, active: false))
+        assert(!PlaybackSyncCore.claimRecovery(playing: true, active: true))
+        assert(!PlaybackSyncCore.claimRecovery(playing: false, active: false))
+        assert(!PlaybackSyncCore.claimRecovery(playing: false, active: true))
+
+        // A play_track command carries the queue and its index; a bad queue
+        // (empty, oversized entry-less) is never sent.
+        let playTrackBody = PlaybackSyncCore.playTrackBody(
+            target: "desktop-one",
+            tracks: [durationed, PlaybackSyncCore.TrackSummary(
+                id: "abc12345678", title: "Other", artist: "Artist")],
+            index: 1)
+        assert(playTrackBody?["action"] as? String == "play_track")
+        assert(playTrackBody?["target"] as? String == "desktop-one")
+        assert(playTrackBody?["index"] as? Int == 1)
+        assert((playTrackBody?["tracks"] as? [[String: Any]])?.count == 2)
+        assert((playTrackBody?["tracks"] as? [[String: Any]])?[0]["durationMs"] as? Int == 212_000)
+        assert((playTrackBody?["positionMs"] as? NSNull) != nil)
+        assert(PlaybackSyncCore.playTrackBody(
+            target: "desktop-one", tracks: [durationed], index: 3) == nil)
+        assert(PlaybackSyncCore.playTrackBody(
+            target: "desktop-one", tracks: [], index: 0) == nil)
+
+        // A play_track wire row parses into the command, including the queue.
+        let playTrackCommand = PlaybackSyncCore.command(from: [
+            "action": "play_track",
+            "index": 1,
+            "positionMs": 4_000,
+            "tracks": [
+                ["id": "dQw4w9WgXcQ", "title": "One", "artist": "A", "durationMs": 100],
+                ["id": "abc12345678", "title": "Two", "artist": "B"]
+            ]
+        ])
+        assert(playTrackCommand == .playTrack(
+            tracks: [
+                PlaybackSyncCore.TrackSummary(
+                    id: "dQw4w9WgXcQ", title: "One", artist: "A", durationMs: 100),
+                PlaybackSyncCore.TrackSummary(id: "abc12345678", title: "Two", artist: "B")
+            ],
+            index: 1,
+            positionMs: 4_000))
+        // A malformed row or a bad index degrades the whole command: a
+        // receiver must not silently drop a recording the sender ordered.
+        assert(PlaybackSyncCore.command(from: [
+            "action": "play_track", "index": 0,
+            "tracks": [["id": "short", "title": "One", "artist": "A"]]
+        ]) == nil)
+        assert(PlaybackSyncCore.command(from: [
+            "action": "play_track", "index": 2,
+            "tracks": [["id": "dQw4w9WgXcQ", "title": "One", "artist": "A"]]
+        ]) == nil)
+
+        // The mirror snapshot: a playing remote drifts forward by the reply's
+        // staleness and the time since it arrived; a paused one stands still
+        // however stale its last report is.
+        let listeningJSON = #"""
+        {"active":false,"commands":[],"listening":{
+          "deviceId":"desktop-one","name":"Noah's PC","kind":"desktop",
+          "track":{"id":"dQw4w9WgXcQ","title":"Song","artist":"Artist","durationMs":212000},
+          "positionMs":30000,"playing":true,"volume":0.4,"ageMs":1500}}
+        """#
+        let mirrorReply = PlaybackSyncCore.parseHeartbeat(Data(listeningJSON.utf8))
+        assert(mirrorReply?.active == false)
+        let mirror = mirrorReply?.listening
+        assert(mirror?.deviceID == "desktop-one")
+        assert(mirror?.name == "Noah's PC")
+        assert(mirror?.kind == "desktop")
+        assert(mirror?.playing == true)
+        assert(mirror?.volume == 0.4)
+        assert(mirror?.track == PlaybackSyncCore.TrackSummary(
+            id: "dQw4w9WgXcQ", title: "Song", artist: "Artist", durationMs: 212_000))
+        assert(mirror?.position(elapsedMs: 500) == 32_000)
+        let pausedMirror = PlaybackSyncCore.ListeningSnapshot(
+            deviceID: "desktop-one", name: "Noah's PC", kind: "desktop", track: nil,
+            positionMs: 30_000, playing: false, volume: 0.4, ageMs: 9_000)
+        assert(pausedMirror.position(elapsedMs: 5_000) == 30_000)
+        // A malformed summary degrades the mirror to no track, not no mirror.
+        let noTrackJSON = #"""
+        {"active":false,"commands":[],"listening":{
+          "deviceId":"desktop-one","name":"Noah's PC",
+          "track":{"id":"short","title":"Song","artist":"Artist"},
+          "positionMs":30000,"playing":false}}
+        """#
+        let noTrack = PlaybackSyncCore.parseHeartbeat(Data(noTrackJSON.utf8))?.listening
+        assert(noTrack?.deviceID == "desktop-one")
+        assert(noTrack?.track == nil)
+        assert(PlaybackSyncCore.parseHeartbeat(
+            Data(#"{"active":true,"commands":[]}"#.utf8))?.listening == nil)
+
+        print("Playback sync: stable device identity, heartbeat payload, seq draining, transfer summaries, transport routing, play_track queues, mirror snapshots, position clamping and device list passed")
     }
 }
