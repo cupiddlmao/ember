@@ -15,16 +15,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import logging
-import math
 import re
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
+
+from .replaygain import SIDECAR_NAME, clean_row, load_sidecar, write_sidecar
 
 logger = logging.getLogger("ember.library_catalog")
 
@@ -44,8 +44,6 @@ AUDIO_EXTENSIONS = {
 
 # Directory names that are never music, whatever their contents.
 SKIPPED_DIRS = {"lost+found", "__pycache__"}
-
-REPLAYGAIN_SIDECAR = ".replaygain.json"
 
 _HASH_WINDOW = 64 * 1024
 
@@ -256,8 +254,9 @@ class LibraryCatalog:
     """The scanned library: immutable between refreshes, safe to read from
     request threads."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, gains_path: Path | None = None):
         self.root = Path(root)
+        self.gains_path = Path(gains_path) if gains_path else None
         self._lock = threading.Lock()
         self._tracks: dict[str, TrackEntry] = {}
         self._gains: dict[str, dict] = {}
@@ -303,41 +302,63 @@ class LibraryCatalog:
         )
 
     def _load_gains(self) -> dict[str, dict]:
-        """ReplayGain measurements from the scan sidecar.
+        """ReplayGain measurements from both sidecar files.
 
-        The values live outside the audio files on purpose: tagging the
-        files would change the content-hash ids the playlists are built
-        on. tools/replaygain_scan.py writes the sidecar; rows that fail
-        the sanity bounds are dropped rather than trusted.
+        The bulk of the numbers lives next to the collection in the file
+        tools/replaygain_scan.py writes; imported recordings are measured
+        at import time and recorded in the import sidecar inside the
+        writable library directory. Both are keyed by the content-hash
+        ids, so the import rows simply win where they overlap. Values
+        that fail the sanity bounds are dropped rather than trusted.
         """
-        try:
-            data = json.loads((self.root / REPLAYGAIN_SIDECAR).read_text())
-        except (OSError, ValueError):
-            return {}
-        tracks = data.get("tracks") if isinstance(data, dict) else None
-        if not isinstance(tracks, dict):
-            return {}
-        clean: dict[str, dict] = {}
-        for track_id_, values in tracks.items():
-            if not isinstance(values, dict):
+        merged: dict[str, dict] = {}
+        for path in (self.root / SIDECAR_NAME, self.gains_path):
+            if path is None:
                 continue
-            row = {}
-            for key, low, high in (
-                ("gain_db", -60.0, 60.0),
-                ("peak", 0.0, 4.0),
-                ("album_gain_db", -60.0, 60.0),
-                ("album_peak", 0.0, 4.0),
-            ):
-                value = values.get(key)
-                if (
-                    isinstance(value, (int, float))
-                    and math.isfinite(value)
-                    and low <= value <= high
-                ):
-                    row[key] = float(value)
-            if row:
-                clean[str(track_id_)] = row
-        return clean
+            for track_id_, values in load_sidecar(path).items():
+                row = clean_row(values)
+                if row:
+                    merged[str(track_id_)] = row
+        return merged
+
+    def set_gain(self, track_id: str, gain: dict) -> TrackEntry:
+        """Records one loudness measurement and serves it from now on.
+
+        The row is merged over what is already known and persisted in the
+        import sidecar; the scan sidecar next to the collection belongs
+        to tools/replaygain_scan.py. Returns the refreshed entry.
+        """
+        row = clean_row(gain)
+        with self._lock:
+            entry = self._tracks.get(track_id)
+            if entry is None:
+                raise KeyError(track_id)
+            merged = {**self._gains.get(track_id, {}), **row}
+            if not merged:
+                return entry
+            self._gains[track_id] = merged
+            entry = replace(
+                entry,
+                gain_db=merged.get("gain_db"),
+                peak=merged.get("peak"),
+                album_gain_db=merged.get("album_gain_db"),
+                album_peak=merged.get("album_peak"),
+            )
+            self._tracks[track_id] = entry
+            self._persist_gain(track_id, merged)
+        return entry
+
+    def _persist_gain(self, track_id: str, row: dict) -> None:
+        """Read-modify-write of the import sidecar, under the lock."""
+        if self.gains_path is None:
+            return
+        rows = load_sidecar(self.gains_path)
+        rows[track_id] = clean_row({**rows.get(track_id, {}), **row})
+        try:
+            self.gains_path.parent.mkdir(parents=True, exist_ok=True)
+            write_sidecar(self.gains_path, rows)
+        except OSError as error:
+            logger.warning("Could not record the gain (%s)", type(error).__name__)
 
     def add_file(self, path: Path) -> tuple[TrackEntry, bool]:
         """Register one file that just appeared under the root.

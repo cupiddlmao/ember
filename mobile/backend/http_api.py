@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog, track_id
+from .replaygain import SIDECAR_NAME, measure_row
 from .config import Settings
 from .lastfm_service import LastFM
 from .library_store import LibraryError, LibraryStore
@@ -219,7 +220,12 @@ class EmberServer(ThreadingHTTPServer):
             self.local = local
         else:
             self.local = (
-                LibraryCatalog(settings.music_root) if settings.music_root else None
+                LibraryCatalog(
+                    settings.music_root,
+                    gains_path=settings.library_dir / SIDECAR_NAME,
+                )
+                if settings.music_root
+                else None
             )
         self.lastfm = LastFM(settings)
         self.limiter = limiter or RateLimiter(settings.rate_limit_per_minute)
@@ -827,6 +833,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
         return 200
 
+    def _measure_gain(self, catalog, entry):
+        """Fills in one recording's loudness, best effort.
+
+        The upload has already succeeded at this point; a missing
+        measurement only means the row reports no gain until the
+        collection is scanned again.
+        """
+        row = measure_row(catalog.root / entry.path)
+        if row is None:
+            logger.warning("No loudness measurement for %s", entry.path)
+            return entry
+        return catalog.set_gain(entry.id, row)
+
     def _import_name(self) -> str | None:
         """The upload's file name: a plain name with an audio extension."""
         query = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
@@ -904,6 +923,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             existing = catalog.get(entry_id)
             if existing is not None:
                 temp.unlink(missing_ok=True)
+                if existing.gain_db is None:
+                    existing = self._measure_gain(catalog, existing)
                 self._send_json(
                     200,
                     {"track": track_row(existing, self._request_base()), "existing": True},
@@ -928,6 +949,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return 400
             if not created:
                 target.unlink(missing_ok=True)
+            if entry.gain_db is None:
+                entry = self._measure_gain(catalog, entry)
             self._send_json(
                 200,
                 {"track": track_row(entry, self._request_base()), "existing": not created},

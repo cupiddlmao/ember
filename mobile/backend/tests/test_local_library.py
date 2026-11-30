@@ -375,7 +375,9 @@ class ImportRoutes(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.catalog = LibraryCatalog(self.root)
+        self.catalog = LibraryCatalog(
+            self.root, gains_path=self.root / "library" / ".replaygain.json"
+        )
         self.server = create_server(
             Settings(
                 token=TOKEN,
@@ -480,6 +482,21 @@ class ImportRoutes(unittest.TestCase):
         self.assertEqual(served.status, 200)
         self.assertEqual(served.read(), data)
         connection.close()
+
+    def test_imports_are_measured_for_replaygain(self):
+        status, body = self.upload("Measured.flac", self.audio_bytes(title="Measured"))
+        self.assertEqual(status, 200, body)
+        row = json.loads(body)["track"]
+        # The row answers with its measurement already filled in.
+        self.assertIsInstance(row["gainDb"], (int, float))
+        self.assertTrue(abs(row["gainDb"]) <= 60, row["gainDb"])
+        self.assertTrue(0 < row["peak"] <= 4, row["peak"])
+        self.assertEqual(self.catalog.get(row["id"]).gain_db, row["gainDb"])
+        # And it is recorded in the import sidecar, so it survives restarts.
+        rows = json.loads(
+            (self.root / "library" / ".replaygain.json").read_text()
+        )["tracks"]
+        self.assertEqual(rows[row["id"]]["gain_db"], row["gainDb"])
 
     def test_reimporting_identical_content_is_idempotent(self):
         data = self.audio_bytes(title="Twice")
