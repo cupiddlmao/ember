@@ -4,21 +4,20 @@
 The catalog's track ids hash file size and content edges, so tagging the
 audio files themselves would change every id and orphan the playlists.
 The measured gains therefore live in `.replaygain.json` next to the
-collection, keyed by those same ids; the backend serves them as part of
-each track row and every player normalizes from there.
+collection, keyed by those same ids; the backend merges that file with
+its import sidecar and serves the values on every track row.
 
-Gains follow the ReplayGain 2.0 convention (reference −18 LUFS): the
-track gain is the reference minus the integrated loudness, and the album
-gain is the reference minus the album's energy-mean loudness so the
-dynamics inside an album survive. Peaks are true peaks in linear
-amplitude, which lets a player clamp a positive gain before it clips.
+Gains follow the ReplayGain 2.0 convention; see mobile/backend/replaygain.py
+for the math and the sidecar format. ffmpeg does the measuring
+(loudnorm's analysis pass); nothing here re-encodes audio and nothing
+here writes into the collection's files. Re-runs skip already-measured
+ids unless --force is given, so the scan can stop and resume at any
+point. Album gains are recomputed from every measured member on each
+write, so a resumed run cannot leave an album with two different gains.
 
-ffmpeg does the measuring (loudnorm's analysis pass); nothing here
-re-encodes audio and nothing here writes into the collection's files.
-Re-runs skip already-measured ids unless --force is given, so the scan
-can stop and resume at any point. Album gains are recomputed from every
-measured member on each write, so a resumed run cannot leave an album
-with two different gains.
+Imported recordings are measured automatically by the backend at import
+time; running this tool again is only needed to pick up files that were
+dropped in by hand, and it measures those alone.
 
 Usage (on the machine that can see the collection):
 
@@ -27,13 +26,9 @@ Usage (on the machine that can see the collection):
 from __future__ import annotations
 
 import argparse
-import json
-import math
-import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -43,101 +38,16 @@ for _entry in (str(REPO_ROOT), str(REPO_ROOT / "mobile")):
         sys.path.insert(0, _entry)
 
 from backend.library_catalog import LibraryCatalog  # noqa: E402  (path setup first)
+from backend.replaygain import (  # noqa: E402
+    SIDECAR_NAME,
+    album_gain,
+    load_sidecar,
+    measure,
+    track_values,
+    write_sidecar,
+)
 
-SIDECAR_NAME = ".replaygain.json"
-REFERENCE_LUFS = -18.0
-SILENCE_LUFS = -70.0
-MEASURE_TIMEOUT = 180
 WRITE_EVERY = 20
-
-
-def parse_loudnorm(stderr: str) -> tuple[float, float] | None:
-    """(integrated LUFS, true-peak dB) from ffmpeg's printed analysis."""
-    start = stderr.rfind("{")
-    end = stderr.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        data = json.loads(stderr[start : end + 1])
-        return float(data["input_i"]), float(data["input_tp"])
-    except (ValueError, TypeError, KeyError):
-        return None
-
-
-def track_values(lufs: float, peak_db: float) -> tuple[float, float]:
-    """ReplayGain-style (gain dB, linear peak) for one measurement.
-
-    Silence gets no gain rather than a wild correction. A positive gain
-    may still push the peak over full scale; the players clamp against
-    the peak at playback time.
-    """
-    if lufs <= SILENCE_LUFS:
-        return 0.0, 0.0
-    return REFERENCE_LUFS - lufs, 10.0 ** (peak_db / 20.0)
-
-
-def album_gain(loudnesses: list[float]) -> float | None:
-    """One gain for a whole album from its tracks' loudness.
-
-    The energy mean keeps quieter and louder songs as they were
-    recorded relative to each other, which is the point of album gain.
-    """
-    audible = [value for value in loudnesses if value > SILENCE_LUFS]
-    if not audible:
-        return None
-    mean_power = sum(10.0 ** (value / 10.0) for value in audible) / len(audible)
-    return REFERENCE_LUFS - 10.0 * math.log10(mean_power)
-
-
-def measure(path: Path) -> tuple[float, float] | None:
-    """One analysis pass of a file. Never re-encodes or writes audio."""
-    completed = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-nostats",
-            "-i",
-            str(path),
-            "-map",
-            "0:a:0",
-            "-af",
-            "loudnorm=I=-18:TP=-1.0:LRA=11:print_format=json",
-            "-f",
-            "null",
-            "-",
-        ],
-        capture_output=True,
-        timeout=MEASURE_TIMEOUT,
-    )
-    return parse_loudnorm(completed.stderr.decode("utf-8", "replace"))
-
-
-def load_sidecar(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
-    tracks = data.get("tracks") if isinstance(data, dict) else None
-    return tracks if isinstance(tracks, dict) else {}
-
-
-def write_sidecar(path: Path, tracks: dict) -> None:
-    payload = json.dumps(
-        {"version": 1, "tracks": tracks}, ensure_ascii=False, indent=1
-    )
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".replaygain.")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(payload)
-        # mkstemp is 0600, but the backend reads this as another user.
-        os.chmod(temp, 0o644)
-        os.replace(temp, path)
-    except BaseException:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
-        raise
 
 
 def merge(known: dict, fresh: dict, album_of: dict) -> None:
