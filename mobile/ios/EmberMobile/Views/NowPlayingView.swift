@@ -20,7 +20,10 @@ struct NowPlayingView: View {
                 topBar
                 Spacer(minLength: 8)
 
-                if let track = model.queue.current?.track {
+                if sync.mirror != nil {
+                    // Another device plays: mirror it and command it.
+                    MirrorNowPlaying(sync: sync, model: model, player: player)
+                } else if let track = model.queue.current?.track {
                     artwork(track)
                     details(track)
                     progress
@@ -206,7 +209,6 @@ struct NowPlayingView: View {
                         scrubTime = player.currentTime
                         isScrubbing = true
                     } else {
-                        sync.markLocalAction()
                         player.seek(to: scrubTime)
                         isScrubbing = false
                     }
@@ -229,7 +231,6 @@ struct NowPlayingView: View {
     private var controls: some View {
         HStack(spacing: 22) {
             Button {
-                sync.markLocalAction()
                 model.playPreviousTrack()
             } label: {
                 Image(systemName: "backward.fill")
@@ -241,7 +242,6 @@ struct NowPlayingView: View {
             .accessibilityLabel("Previous track")
 
             Button {
-                sync.markLocalAction()
                 player.seek(to: max(0, player.currentTime - 15))
             } label: {
                 Image(systemName: "gobackward.15")
@@ -253,7 +253,6 @@ struct NowPlayingView: View {
             .disabled(!model.isCurrentTrackLoaded)
 
             Button {
-                sync.markLocalAction()
                 player.togglePlayPause()
             } label: {
                 ZStack {
@@ -271,7 +270,6 @@ struct NowPlayingView: View {
             .accessibilityLabel(model.isPlaybackActive ? "Pause" : "Play or retry selected track")
 
             Button {
-                sync.markLocalAction()
                 player.seek(to: min(player.duration, player.currentTime + 15))
             } label: {
                 Image(systemName: "goforward.15")
@@ -283,7 +281,6 @@ struct NowPlayingView: View {
             .disabled(!model.isCurrentTrackLoaded)
 
             Button {
-                sync.markLocalAction()
                 model.playNextTrack()
             } label: {
                 Image(systemName: "forward.fill")
@@ -306,6 +303,171 @@ struct NowPlayingView: View {
         }
         .foregroundStyle(EmberTheme.faintText)
         .padding(.bottom, 12)
+    }
+}
+
+/// The Now Playing panel while another device plays: this phone mirrors its
+/// track and playhead, and every press commands that device rather than
+/// claiming the session.
+private struct MirrorNowPlaying: View {
+    @ObservedObject var sync: PlaybackSyncService
+    let model: AppModel
+    let player: PlayerController
+    @State private var scrubTime: Double = 0
+    @State private var isScrubbing = false
+
+    var body: some View {
+        if let mirror = sync.mirror {
+            VStack(spacing: 0) {
+                VStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 18)
+                            .fill(Color.white.opacity(0.05))
+                        Image(systemName: mirror.kind == "desktop" ? "desktopcomputer" : "iphone")
+                            .font(.system(size: 52, weight: .light))
+                            .foregroundStyle(EmberTheme.pink.opacity(0.85))
+                    }
+                    .frame(width: 240, height: 240)
+
+                    VStack(spacing: 5) {
+                        Text(mirror.track?.title ?? "Nothing playing")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        if let track = mirror.track {
+                            Text(track.artist)
+                                .font(.system(size: 14))
+                                .foregroundStyle(EmberTheme.secondaryText)
+                                .lineLimit(1)
+                        }
+                        Text("Listening on \(mirror.name)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .tracking(0.6)
+                            .foregroundStyle(EmberTheme.pink)
+                            .padding(.top, 4)
+                    }
+                }
+                .padding(.top, 22)
+
+                progress(mirror)
+                controls(mirror)
+            }
+        }
+    }
+
+    private func progress(_ mirror: PlaybackSyncCore.ListeningSnapshot) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            VStack(spacing: 4) {
+                Slider(
+                    value: Binding(
+                        get: {
+                            isScrubbing ? scrubTime : position(now: context.date)
+                        },
+                        set: { scrubTime = $0 }
+                    ),
+                    in: 0...max(duration(mirror), 0.01),
+                    onEditingChanged: { editing in
+                        if editing {
+                            scrubTime = position()
+                            isScrubbing = true
+                        } else {
+                            // Routes to the mirrored device like any scrub.
+                            player.seek(to: scrubTime)
+                            isScrubbing = false
+                        }
+                    }
+                )
+                .tint(EmberTheme.pink)
+
+                HStack {
+                    Text(Track.format(isScrubbing ? scrubTime : position(now: context.date)))
+                    Spacer()
+                    Text(Track.format(duration(mirror)))
+                }
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(EmberTheme.faintText)
+            }
+            .padding(.top, 20)
+        }
+    }
+
+    private func controls(_ mirror: PlaybackSyncCore.ListeningSnapshot) -> some View {
+        HStack(spacing: 22) {
+            Button {
+                model.playPreviousTrack()
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 40, height: 48)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Previous track")
+
+            Button {
+                player.seek(to: max(0, position() - 15))
+            } label: {
+                Image(systemName: "gobackward.15")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Back 15 seconds")
+
+            Button {
+                player.togglePlayPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(EmberTheme.accentGradient)
+                        .frame(width: 76, height: 76)
+                        .shadow(color: EmberTheme.pink.opacity(0.35), radius: 18, y: 6)
+                    Image(systemName: mirror.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.8))
+                        .offset(x: mirror.playing ? 0 : 2)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(mirror.playing ? "Pause" : "Play")
+
+            Button {
+                let target = position() + 15
+                player.seek(to: duration(mirror) > 0 ? min(duration(mirror), target) : target)
+            } label: {
+                Image(systemName: "goforward.15")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Forward 15 seconds")
+
+            Button {
+                model.playNextTrack()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 40, height: 48)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Next track")
+        }
+        .padding(.top, 10)
+    }
+
+    /// The mirrored playhead in seconds at `now`, ticking between replies.
+    private func position(now: Date = Date()) -> Double {
+        Double(sync.mirrorPosition(now: now) ?? 0) / 1000
+    }
+
+    /// The mirrored recording's length. Without one the seek bar grows past
+    /// the known playhead instead of clamping it.
+    private func duration(_ mirror: PlaybackSyncCore.ListeningSnapshot) -> Double {
+        guard let ms = mirror.track?.durationMs, ms > 0 else {
+            return position() + 1
+        }
+        return Double(ms) / 1000
     }
 }
 
@@ -386,6 +548,10 @@ private struct PlaybackDevicesSheet: View {
 
     private func row(_ device: PlaybackSyncCore.DeviceRow) -> some View {
         let isSelf = device.id == sync.identity.id
+        // The self row is "listen here": it takes the session back only while
+        // someone else holds it. The active row is where playback already is.
+        let canTakeHere = isSelf && sync.mirror != nil
+        let enabled = !device.active && (!isSelf || canTakeHere)
         return Button {
             Task {
                 await sync.transfer(to: device.id)
@@ -403,7 +569,8 @@ private struct PlaybackDevicesSheet: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(isSelf ? "This iPhone" : (device.playing ? "Playing now" : "Paused"))
+                    Text(isSelf ? (canTakeHere ? "Listen here" : "This iPhone")
+                         : (device.playing ? "Playing now" : "Paused"))
                         .font(.system(size: 12))
                         .foregroundStyle(EmberTheme.faintText)
                         .lineLimit(1)
@@ -424,8 +591,8 @@ private struct PlaybackDevicesSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(isSelf || device.active)
-        .opacity(isSelf || device.active ? 0.72 : 1)
-        .accessibilityLabel("Listen on \(device.name)")
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.72)
+        .accessibilityLabel(canTakeHere ? "Listen here" : "Listen on \(device.name)")
     }
 }

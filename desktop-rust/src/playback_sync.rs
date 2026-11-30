@@ -46,6 +46,7 @@ pub const DEVICES_INTERVAL: Duration = Duration::from_secs(15);
 pub const MAX_POSITION_MS: u64 = 86_400_000;
 const DEVICE_KIND: &str = "desktop";
 const REQUEST_TIMEOUT_SECS: u32 = 6;
+const MAX_PLAY_TRACKS: usize = 2000;
 const MAX_HEARTBEAT_BYTES: usize = 16 * 1024;
 const MAX_DEVICES_BYTES: usize = 64 * 1024;
 
@@ -155,6 +156,8 @@ pub struct TransferTrack {
     pub id: String,
     pub title: String,
     pub artist: String,
+    /// Known to the sending device; absent on older wire shapes.
+    pub duration_ms: Option<u64>,
 }
 
 impl TransferTrack {
@@ -162,12 +165,21 @@ impl TransferTrack {
     /// ignored rather than dropping the command, so an older server and a
     /// newer one keep working.
     fn parse(row: &Value) -> Option<Self> {
-        let value = row.get("track")?.as_object()?;
+        Self::parse_summary(row.get("track")?)
+    }
+
+    /// Parses one bare summary object, as play_track's queue sends them.
+    fn parse_summary(value: &Value) -> Option<Self> {
+        let value = value.as_object()?;
         let id = value.get("id")?.as_str().filter(|id| valid_video_id(id))?;
         Some(Self {
             id: id.to_owned(),
             title: summary_text(value.get("title"))?,
             artist: summary_text(value.get("artist"))?,
+            duration_ms: value
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .map(|duration| duration.min(MAX_POSITION_MS)),
         })
     }
 
@@ -191,7 +203,7 @@ impl TransferTrack {
             name: self.title.clone(),
             artists,
             album: String::new(),
-            duration_ms: 0,
+            duration_ms: self.duration_ms.unwrap_or(0),
             artwork_url: None,
         }
     }
@@ -225,6 +237,11 @@ pub enum Command {
         /// The source device's playhead, plus the server's latency allowance.
         position_ms: Option<u64>,
     },
+    PlayTrack {
+        tracks: Vec<TransferTrack>,
+        index: usize,
+        position_ms: Option<u64>,
+    },
 }
 
 impl Command {
@@ -249,6 +266,31 @@ impl Command {
                     .and_then(Value::as_u64)
                     .map(|position| position.min(MAX_POSITION_MS)),
             },
+            "play_track" => {
+                let rows = row.get("tracks")?.as_array()?;
+                if rows.is_empty() || rows.len() > MAX_PLAY_TRACKS {
+                    return None;
+                }
+                let tracks: Vec<TransferTrack> = rows
+                    .iter()
+                    .filter_map(TransferTrack::parse_summary)
+                    .collect();
+                if tracks.len() != rows.len() {
+                    return None;
+                }
+                let index = row.get("index")?.as_u64()? as usize;
+                if index >= tracks.len() {
+                    return None;
+                }
+                Self::PlayTrack {
+                    tracks,
+                    index,
+                    position_ms: row
+                        .get("positionMs")
+                        .and_then(Value::as_u64)
+                        .map(|position| position.min(MAX_POSITION_MS)),
+                }
+            }
             _ => return None,
         })
     }
@@ -260,6 +302,76 @@ pub struct Heartbeat {
     /// Commands in ascending seq order, each with its queue seq.
     pub commands: Vec<(u64, Command)>,
     pub latest_seq: u64,
+    /// The active device's live state, for a passive controller to mirror.
+    pub listening: Option<ListeningSnapshot>,
+}
+
+/// The active device's live state as of one heartbeat reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListeningSnapshot {
+    pub device_id: String,
+    pub name: String,
+    pub kind: String,
+    pub track: Option<TransferTrack>,
+    pub position_ms: u64,
+    pub playing: bool,
+    pub volume: f64,
+    /// Milliseconds since that device's last heartbeat when the reply was
+    /// built; the mirror advances the playhead by this before ticking on.
+    pub age_ms: u64,
+}
+
+impl ListeningSnapshot {
+    /// The mirrored playhead, ticking locally between heartbeat replies.
+    ///
+    /// `elapsed_ms` is the time since this reply arrived. A stopped remote
+    /// does not drift forward; a playing one does.
+    pub fn position(&self, elapsed_ms: u64) -> u64 {
+        // Staleness only counts as drift while the remote plays: a paused
+        // playhead stands still however old its last report is.
+        let drift = if self.playing {
+            self.age_ms.saturating_add(elapsed_ms)
+        } else {
+            0
+        };
+        self.position_ms
+            .saturating_add(drift)
+            .min(MAX_POSITION_MS)
+    }
+}
+
+fn parse_listening(value: &Value) -> Option<ListeningSnapshot> {
+    let row = value.get("listening")?;
+    if row.is_null() {
+        return None;
+    }
+    let row = row.as_object()?;
+    let device_id = row.get("deviceId")?.as_str()?.to_owned();
+    let name = summary_text(row.get("name"))?;
+    let kind = row
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("device")
+        .to_owned();
+    // A malformed summary degrades the mirror to no track rather than
+    // dropping the reply.
+    let track = match row.get("track") {
+        Some(value) if !value.is_null() => TransferTrack::parse_summary(value),
+        _ => None,
+    };
+    Some(ListeningSnapshot {
+        device_id,
+        name,
+        kind,
+        track,
+        position_ms: row
+            .get("positionMs")?
+            .as_u64()
+            .map(|position| position.min(MAX_POSITION_MS))?,
+        playing: row.get("playing")?.as_bool()?,
+        volume: row.get("volume")?.as_f64()?.clamp(0.0, 1.0),
+        age_ms: row.get("ageMs")?.as_u64()?.min(MAX_POSITION_MS),
+    })
 }
 
 /// Parses one heartbeat reply. Unknown actions and malformed rows are skipped
@@ -297,13 +409,72 @@ pub fn parse_heartbeat(value: &Value) -> Result<Heartbeat, String> {
         active,
         commands,
         latest_seq,
+        listening: parse_listening(value),
     })
+}
+
+/// Builds the POST body for `/v1/playback/command` for a transport press.
+///
+/// A controller that is not the active device sends these instead of playing
+/// locally; transport never claims the session. `value` is Null, a volume,
+/// or a seek position in whole milliseconds (the server rejects floats).
+pub fn command_body(action: &str, target: &str, value: Value) -> Value {
+    json!({
+        "action": action,
+        "target": target,
+        "value": value,
+        "trackId": null,
+    })
+}
+
+/// Builds the POST body for a `play_track` command: the queue a local play
+/// would have started, delivered to the active device instead.
+pub fn play_track_body(
+    target: &str,
+    tracks: &[Track],
+    index: usize,
+    position_ms: Option<u64>,
+) -> Result<Value, String> {
+    if tracks.is_empty() || tracks.len() > MAX_PLAY_TRACKS {
+        return Err("That queue is too large to send to another device.".to_owned());
+    }
+    if index >= tracks.len() {
+        return Err("No recording was selected.".to_owned());
+    }
+    let summaries: Vec<Value> = tracks
+        .iter()
+        .filter(|track| valid_video_id(&track.id))
+        .map(|track| {
+            let mut summary = json!({
+                "id": track.id,
+                "title": track.name,
+                "artist": track.artist_line(),
+            });
+            // A receiver's mirror needs a real seek bar, so the summary
+            // carries the duration whenever this device knows it.
+            if track.duration_ms > 0 {
+                summary["durationMs"] = json!(track.duration_ms);
+            }
+            summary
+        })
+        .collect();
+    if summaries.len() != tracks.len() {
+        return Err("That queue holds a recording another device cannot play.".to_owned());
+    }
+    Ok(json!({
+        "action": "play_track",
+        "target": target,
+        "tracks": summaries,
+        "index": index,
+        "positionMs": position_ms,
+    }))
 }
 
 /// Builds the POST body for `/v1/playback/heartbeat`.
 ///
-/// `claim` is set by the next heartbeat after a local transport action, which
-/// is what makes this device the active one again (Spotify's behaviour).
+/// `claim` is true only while this device is producing audio without being
+/// the active one (a network blip lost the session); the server honours it
+/// only while the holder is idle. Transport presses never claim.
 pub fn heartbeat_body(
     identity: &DeviceIdentity,
     track: Option<&Track>,
@@ -315,11 +486,17 @@ pub fn heartbeat_body(
     let track = track
         .filter(|track| valid_video_id(&track.id))
         .map(|track| {
-            json!({
+            let mut summary = json!({
                 "id": track.id,
                 "title": track.name,
                 "artist": track.artist_line(),
-            })
+            });
+            // A mirror needs a real seek bar, so the summary carries the
+            // duration whenever this device knows it.
+            if track.duration_ms > 0 {
+                summary["durationMs"] = json!(track.duration_ms);
+            }
+            summary
         });
     json!({
         "device": {
@@ -405,15 +582,18 @@ pub struct HeartbeatUpdate {
 }
 
 /// Client-side bookkeeping: who is active, which seqs were already applied,
-/// whether a local action claims the session, and the poll cadence.
+/// the mirrored remote session, and the poll cadence.
 pub struct PlaybackSync {
     identity: DeviceIdentity,
     pub active: bool,
     pub reachable: bool,
-    claim: bool,
     pub inflight: bool,
     pub devices_inflight: bool,
     pub devices: Vec<DeviceRow>,
+    /// The active device's live state when this device is not the active one.
+    pub listening: Option<ListeningSnapshot>,
+    /// When the current `listening` snapshot arrived, for local ticking.
+    listening_at: Option<Instant>,
     last_seq: u64,
     last_heartbeat: Option<Instant>,
     last_devices: Option<Instant>,
@@ -431,21 +611,17 @@ impl PlaybackSync {
             identity,
             active: false,
             reachable: false,
-            claim: false,
             inflight: false,
             devices_inflight: false,
             devices: Vec::new(),
+            listening: None,
+            listening_at: None,
             last_seq: 0,
             last_heartbeat: None,
             last_devices: None,
             long_poll: true,
             plain_heartbeats: 0,
         }
-    }
-
-    /// False only while the plain 1.5 s fallback is active.
-    pub fn long_poll_enabled(&self) -> bool {
-        self.long_poll
     }
 
     /// Zero in the fallback cadence, otherwise the long-poll hold.
@@ -461,13 +637,29 @@ impl PlaybackSync {
         &self.identity
     }
 
-    /// Any local transport action takes the session on the next heartbeat.
-    pub fn mark_local_action(&mut self) {
-        self.claim = true;
+    /// The claim-recovery flag: this device is producing audio but a blip
+    /// lost it the active slot. The server takes it back only while the
+    /// holder is idle, so a controller can never steal a session.
+    pub fn claim_recovery(&self, playing: bool) -> bool {
+        playing && !self.active
     }
 
-    pub fn take_claim(&mut self) -> bool {
-        std::mem::take(&mut self.claim)
+    /// The remote session this device mirrors, if another device is active.
+    pub fn mirrored(&self) -> Option<&ListeningSnapshot> {
+        if self.active {
+            return None;
+        }
+        self.listening.as_ref()
+    }
+
+    /// The mirrored playhead right now, ticking between heartbeat replies.
+    pub fn mirror_position(&self, now: Instant) -> Option<u64> {
+        let snapshot = self.mirrored()?;
+        let elapsed = self
+            .listening_at
+            .map(|at| now.duration_since(at).as_millis() as u64)
+            .unwrap_or(0);
+        Some(snapshot.position(elapsed))
     }
 
     pub fn heartbeat_due(&self, now: Instant) -> bool {
@@ -529,10 +721,18 @@ impl PlaybackSync {
         }
     }
 
-    /// Applies a heartbeat reply's active flag and drops already-seen commands.
+    /// Applies a heartbeat reply's active flag, mirror snapshot and
+    /// already-seen commands.
     pub fn observe_heartbeat(&mut self, heartbeat: Heartbeat) -> HeartbeatUpdate {
         let was_active = self.active;
         self.active = heartbeat.active;
+        self.listening = if self.active {
+            // A device mirrors only while it is not the one playing.
+            None
+        } else {
+            heartbeat.listening
+        };
+        self.listening_at = self.listening.as_ref().map(|_| Instant::now());
         let change = match (was_active, self.active) {
             (false, true) => ActiveChange::Gained,
             (true, false) => ActiveChange::Lost,
@@ -552,6 +752,8 @@ impl PlaybackSync {
 
     pub fn mark_transferred(&mut self) {
         self.active = false;
+        self.listening = None;
+        self.listening_at = None;
     }
 
     pub fn other_devices(&self) -> impl Iterator<Item = &DeviceRow> {
@@ -585,6 +787,12 @@ pub trait Transport {
         track: Option<&TransferTrack>,
         position_ms: Option<u64>,
     );
+    fn play_track(
+        &mut self,
+        tracks: &[TransferTrack],
+        index: usize,
+        position_ms: Option<u64>,
+    );
 }
 
 /// Applies one command idempotently: replaying play/pause must not toggle.
@@ -611,6 +819,15 @@ pub fn apply(command: &Command, transport: &mut impl Transport) {
         } => transport.transfer(
             track_id.as_deref(),
             track.as_ref(),
+            position_ms.map(|position| position.min(MAX_POSITION_MS)),
+        ),
+        Command::PlayTrack {
+            tracks,
+            index,
+            position_ms,
+        } => transport.play_track(
+            tracks,
+            *index,
             position_ms.map(|position| position.min(MAX_POSITION_MS)),
         ),
     }
@@ -737,10 +954,23 @@ pub async fn transfer_to(device_id: &str, track_id: Option<&str>) -> Result<Valu
     .await
 }
 
+/// Sends one command (transport or play_track, as its body was built) to
+/// the target device.
+pub async fn send_command(body: &Value) -> Result<Value, String> {
+    request(
+        "POST",
+        "/v1/playback/command",
+        Some(body),
+        16 * 1024,
+        REQUEST_TIMEOUT_SECS,
+    )
+    .await
+}
+
 // -- device picker widget ----------------------------------------------
 
 /// The contents of one picker row; `app.rs` wraps it in a clickable button.
-pub fn device_row_content(device: &DeviceRow) -> gtk4::Box {
+pub fn device_row_content(device: &DeviceRow, is_self: bool) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     row.set_margin_top(6);
     row.set_margin_bottom(6);
@@ -759,7 +989,10 @@ pub fn device_row_content(device: &DeviceRow) -> gtk4::Box {
     name.set_xalign(0.0);
     name.add_css_class("device-name");
     let state = if device.playing { "Playing" } else { "Paused" };
-    let status = gtk4::Label::new(Some(&format!("{} · {state}", device.kind)));
+    // The local row is the "listen here" target: tapping it brings playback
+    // back to this device.
+    let owner = if is_self { "This device" } else { &device.kind };
+    let status = gtk4::Label::new(Some(&format!("{owner} · {state}")));
     status.set_xalign(0.0);
     status.add_css_class("device-status");
     text.append(&name);
@@ -806,6 +1039,7 @@ mod tests {
         queue: Vec<&'static str>,
         index: usize,
         transferred: Option<(Option<String>, Option<TransferTrack>, Option<u64>)>,
+        played: Option<(Vec<TransferTrack>, usize, Option<u64>)>,
         plays: u32,
         pauses: u32,
     }
@@ -852,6 +1086,18 @@ mod tests {
                 self.position = position.min(MAX_POSITION_MS);
             }
         }
+        fn play_track(
+            &mut self,
+            tracks: &[TransferTrack],
+            index: usize,
+            position_ms: Option<u64>,
+        ) {
+            self.played = Some((tracks.to_vec(), index, position_ms));
+            self.playing = true;
+            if let Some(position) = position_ms {
+                self.position = position.min(MAX_POSITION_MS);
+            }
+        }
     }
 
     #[test]
@@ -868,7 +1114,7 @@ mod tests {
             body,
             json!({
                 "device": {"id": "desktop-one", "name": "Studio", "kind": "desktop"},
-                "track": {"id": "dQw4w9WgXcQ", "title": "Test Song", "artist": "Test Artist"},
+                "track": {"id": "dQw4w9WgXcQ", "title": "Test Song", "artist": "Test Artist", "durationMs": 180000},
                 "positionMs": 1234,
                 "playing": true,
                 "volume": 0.7,
@@ -1032,6 +1278,7 @@ mod tests {
             id: "dQw4w9WgXcQ".to_owned(),
             title: "Source Song".to_owned(),
             artist: "One · Two".to_owned(),
+            duration_ms: Some(212_000),
         };
         let value = json!({
             "active": false,
@@ -1039,7 +1286,7 @@ mod tests {
                 {"seq": 1, "action": "transfer", "value": null,
                  "trackId": "dQw4w9WgXcQ", "positionMs": 12_500,
                  "track": {"id": "dQw4w9WgXcQ", "title": "Source Song",
-                           "artist": "One · Two"}},
+                           "artist": "One · Two", "durationMs": 212_000}},
                 // A malformed summary is ignored; the command still parses.
                 {"seq": 2, "action": "transfer", "value": null,
                  "trackId": "dQw4w9WgXcQ",
@@ -1078,13 +1325,14 @@ mod tests {
             ]
         );
 
-        // The summary becomes a playable track without inventing metadata.
+        // The summary becomes a playable track without inventing metadata
+        // beyond what the source reported (its duration, in particular).
         let track = summary.to_track();
         assert_eq!(track.id, "dQw4w9WgXcQ");
         assert_eq!(track.name, "Source Song");
         assert_eq!(track.artist_line(), "One · Two");
         assert_eq!(track.uri, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
-        assert_eq!(track.duration_ms, 0);
+        assert_eq!(track.duration_ms, 212_000);
         assert!(track.validate().is_ok());
 
         let mut player = FakeTransport::default();
@@ -1100,6 +1348,130 @@ mod tests {
             player.transferred,
             Some((Some("dQw4w9WgXcQ".to_owned()), Some(summary), Some(9_000)))
         );
+    }
+
+    #[test]
+    fn play_track_commands_carry_a_queue_and_its_index() {
+        let value = json!({
+            "active": false,
+            "commands": [
+                {"seq": 1, "action": "play_track", "value": null,
+                 "tracks": [{"id": "dQw4w9WgXcQ", "title": "One", "artist": "A"},
+                            {"id": "aqz-KE-bpKQ", "title": "Two", "artist": "B",
+                             "durationMs": 60_000}],
+                 "index": 1, "positionMs": 4_000},
+                // A track with a bad id drops the command, not the heartbeat.
+                {"seq": 2, "action": "play_track", "value": null,
+                 "tracks": [{"id": "nope", "title": "One", "artist": "A"}],
+                 "index": 0},
+                // The index must name a track.
+                {"seq": 3, "action": "play_track", "value": null,
+                 "tracks": [{"id": "dQw4w9WgXcQ", "title": "One", "artist": "A"}],
+                 "index": 3},
+            ],
+        });
+        let heartbeat = parse_heartbeat(&value).unwrap();
+        assert_eq!(heartbeat.commands.len(), 1);
+        let (seq, command) = &heartbeat.commands[0];
+        assert_eq!(*seq, 1);
+        let Command::PlayTrack {
+            tracks,
+            index,
+            position_ms,
+        } = command
+        else {
+            panic!("expected a play_track command");
+        };
+        assert_eq!(*index, 1);
+        assert_eq!(*position_ms, Some(4_000));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[1].duration_ms, Some(60_000));
+
+        let mut player = FakeTransport::default();
+        apply(command, &mut player);
+        assert_eq!(player.played.as_ref().map(|(_, index, _)| *index), Some(1));
+        assert_eq!(player.position, 4_000);
+    }
+
+    #[test]
+    fn play_track_bodies_carry_the_duration_for_mirrors() {
+        let body = play_track_body("desktop-one", &[track("dQw4w9WgXcQ", "One")], 0, None)
+            .expect("play_track body");
+        assert_eq!(
+            body,
+            json!({
+                "action": "play_track",
+                "target": "desktop-one",
+                "tracks": [{"id": "dQw4w9WgXcQ", "title": "One",
+                            "artist": "Test Artist", "durationMs": 180_000}],
+                "index": 0,
+                "positionMs": null,
+            })
+        );
+    }
+
+    #[test]
+    fn a_mirror_follows_the_active_devices_playhead() {
+        let mut sync = PlaybackSync::with_identity(identity());
+        let now = Instant::now();
+        // No active device: this one plays locally.
+        assert!(sync.mirrored().is_none());
+        assert!(sync.claim_recovery(true));
+
+        sync.observe_heartbeat(Heartbeat {
+            active: false,
+            commands: Vec::new(),
+            latest_seq: 0,
+            listening: Some(ListeningSnapshot {
+                device_id: "iphone".to_owned(),
+                name: "iPhone".to_owned(),
+                kind: "iphone".to_owned(),
+                track: Some(TransferTrack {
+                    id: "dQw4w9WgXcQ".to_owned(),
+                    title: "Source Song".to_owned(),
+                    artist: "One".to_owned(),
+                    duration_ms: Some(212_000),
+                }),
+                position_ms: 10_000,
+                playing: true,
+                volume: 0.5,
+                age_ms: 800,
+            }),
+        });
+        let snapshot = sync.mirrored().expect("mirroring the active device");
+        assert_eq!(snapshot.device_id, "iphone");
+        // A mirror is silent: its presses claim nothing.
+        assert!(!sync.claim_recovery(false));
+        // The mirror's playhead keeps ticking between heartbeats.
+        assert_eq!(sync.mirror_position(now), Some(10_800));
+
+        // Taking the session here ends the mirror.
+        sync.mark_transferred();
+        assert!(sync.mirrored().is_none());
+        assert_eq!(sync.mirror_position(now), None);
+    }
+
+    #[test]
+    fn a_mirrors_playhead_is_bounded_by_the_stream() {
+        let mut at = ListeningSnapshot {
+            device_id: "iphone".to_owned(),
+            name: "iPhone".to_owned(),
+            kind: "iphone".to_owned(),
+            track: None,
+            position_ms: 0,
+            playing: true,
+            volume: 0.5,
+            age_ms: 0,
+        };
+        // A jittered heartbeat can only move the playhead forward a little;
+        // clamped at zero when the source reports a fresh start.
+        assert_eq!(at.position(0), 0);
+        at.position_ms = 50;
+        at.age_ms = 1_000;
+        at.playing = true;
+        assert_eq!(at.position(500), 1_550);
+        at.playing = false;
+        assert_eq!(at.position(9_999), 50);
     }
 
     #[test]
@@ -1137,6 +1509,7 @@ mod tests {
             active: true,
             commands: vec![(1, Command::Play), (2, Command::Next)],
             latest_seq: 2,
+            listening: None,
         });
         assert_eq!(update.commands, vec![Command::Play, Command::Next]);
         assert_eq!(sync.last_seq, 2);
@@ -1145,6 +1518,7 @@ mod tests {
             active: true,
             commands: vec![(3, Command::Pause)],
             latest_seq: 3,
+            listening: None,
         });
         assert_eq!(later.commands, vec![Command::Pause]);
 
@@ -1154,20 +1528,27 @@ mod tests {
             active: true,
             commands: vec![(1, Command::Play)],
             latest_seq: 1,
+            listening: None,
         });
         assert_eq!(restarted.commands, vec![Command::Play]);
     }
 
     #[test]
-    fn local_actions_claim_the_session_once() {
+    fn a_device_only_recovers_a_session_that_is_idle() {
         let mut sync = PlaybackSync::with_identity(identity());
-        assert!(!sync.take_claim());
-        sync.mark_local_action();
-        assert!(sync.take_claim());
-        assert!(!sync.take_claim());
+        // Nothing claims on a mere transport press; playing in the dark does.
+        assert!(!sync.claim_recovery(false));
+        assert!(sync.claim_recovery(true));
+        // The active device never recovers: it already owns the session.
+        sync.observe_heartbeat(Heartbeat {
+            active: true,
+            commands: Vec::new(),
+            latest_seq: 0,
+            listening: None,
+        });
+        assert!(!sync.claim_recovery(true));
 
-        let claim = sync.take_claim();
-        let body = heartbeat_body(sync.identity(), None, 0, false, 0.5, claim);
+        let body = heartbeat_body(sync.identity(), None, 0, true, 0.5, sync.claim_recovery(true));
         assert_eq!(body["claim"], false);
     }
 
@@ -1175,7 +1556,6 @@ mod tests {
     fn long_poll_cadence_falls_back_to_plain_polling_and_recovers() {
         let mut sync = PlaybackSync::with_identity(identity());
         let start = Instant::now();
-        assert!(sync.long_poll_enabled());
         assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
 
         // A healthy long-poll reply means the queue was empty: poll again at
@@ -1189,7 +1569,6 @@ mod tests {
         // every control wait 20 s again: fall back to plain polling.
         sync.begin_heartbeat(start);
         sync.finish_heartbeat(false);
-        assert!(!sync.long_poll_enabled());
         assert_eq!(sync.wait_seconds(), 0);
         assert!(!sync.heartbeat_due(start));
         assert!(sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
@@ -1198,7 +1577,7 @@ mod tests {
             sync.begin_heartbeat(start);
             sync.finish_heartbeat(true);
         }
-        assert!(sync.long_poll_enabled());
+        assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
     }
 
     #[test]
@@ -1212,7 +1591,7 @@ mod tests {
         sync.finish_heartbeat(false);
         assert!(!sync.reachable);
         // The failure switched to the plain 1.5 s cadence.
-        assert!(!sync.long_poll_enabled());
+        assert_eq!(sync.wait_seconds(), 0);
         assert!(sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
 
         assert!(sync.devices_due(start));
