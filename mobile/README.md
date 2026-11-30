@@ -1,7 +1,7 @@
 # Ember Mobile — native client and private backend
 
 The backend includes [Ember-owned shared playlists](backend/LIBRARY_API.md) and reports
-0.6.0 from `GET /v1/health`.
+0.7.0 from `GET /v1/health`.
 SwiftUI shared-library integration is implemented in source; the macOS build and
 iPhone checks remain pending. Desktop integration is implemented and working against
 that server in `desktop-rust/`.
@@ -59,7 +59,7 @@ This branch is local-catalog-only: search and playback read the server's own mus
   - `GET /v1/tracks/{id}/lyrics?title=…&artist=…&album=…&durationMs=…`
 - The catalog scans `EMBER_MUSIC_ROOT`, reads embedded tags with Mutagen, and identifies recordings by a 16-character lowercase hex content ID. Nothing is fetched from a provider.
 - Playback, shared playlists, LRCLIB lyrics and Last.fm are the only services. Queues and playback position are not stored server-side.
-- Lyrics use [LRCLIB](https://lrclib.net/) only. No API key is required, and the backend identifies itself with `EmberMobile/0.6.0 (https://github.com/cupiddlmao/ember)`.
+- Lyrics use [LRCLIB](https://lrclib.net/) only. No API key is required, and the backend identifies itself with `EmberMobile/0.7.0 (https://github.com/cupiddlmao/ember)`.
 - LRC line timing is supported. Word timing is accepted only from an explicit LRCLIB Lyricsfile YAML `words` array with start timestamps and optional end timestamps. Missing word ends stay missing; they are never estimated from line timing.
 - PyYAML parses Lyricsfile with aliases disabled and a fixed, bounded schema.
 - Fixed, credential-free error messages; unexpected exception details are never returned to the client.
@@ -110,7 +110,7 @@ docker compose -p ember-mobile up -d --build
 docker compose -p ember-mobile ps
 ```
 
-The image tag in Compose is `ember-mobile-api:0.6.0`. The build installs `requests`, Mutagen and PyYAML, copies `core` and `mobile`, and includes the local-catalog, playlist, playback-sync, lyrics and Last.fm services. A `playlist-library` volume stores both SQLite databases. Keep Compose project `ember-mobile`, the existing `.env` token and Tailscale `/ember` mount. Compose defaults to `127.0.0.1:18080` (set `EMBER_HOST_PORT` to preserve a different existing mapping) and mounts the collection read-only from `EMBER_MUSIC_HOST_PATH` (default `/srv/ember/music`). Do not run `down -v`. See [library storage and backups](backend/LIBRARY_API.md).
+The image tag in Compose is `ember-mobile-api:0.7.0`. The build installs `requests`, Mutagen and PyYAML, copies `core` and `mobile`, and includes the local-catalog, playlist, playback-sync, lyrics and Last.fm services. A `playlist-library` volume stores both SQLite databases. Keep Compose project `ember-mobile`, the existing `.env` token and Tailscale `/ember` mount. Compose defaults to `127.0.0.1:18080` (set `EMBER_HOST_PORT` to preserve a different existing mapping) and mounts the collection read-only from `EMBER_MUSIC_HOST_PATH` (default `/srv/ember/music`). Do not run `down -v`. See [library storage and backups](backend/LIBRARY_API.md).
 
 Check health without putting the key in a URL:
 
@@ -118,7 +118,7 @@ Check health without putting the key in a URL:
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $EMBER_API_TOKEN" \
   http://127.0.0.1:18080/v1/health
-# {"status":"ok","version":"0.6.0","commit":"<full SHA the image was built from>"}
+# {"status":"ok","version":"0.7.0","commit":"<full SHA the image was built from>"}
 ```
 
 Search the local catalog:
@@ -193,7 +193,7 @@ All routes require `Authorization: Bearer <EMBER_API_TOKEN>`. Errors are JSON:
 
 | Route | Result |
 | --- | --- |
-| `GET /v1/health` | `{"status":"ok","version":"0.6.0","commit":"…","library_tracks":123}`; `commit` is the image's build commit, or `unknown` when built without `EMBER_GIT_COMMIT` |
+| `GET /v1/health` | `{"status":"ok","version":"0.7.0","commit":"…","library_tracks":123}`; `commit` is the image's build commit, or `unknown` when built without `EMBER_GIT_COMMIT` |
 | `GET /v1/local/tracks?q=…` | `{"tracks":[…]}` from the local catalog; query max 200 chars |
 | `GET /v1/search?q=…&limit=20` | Alias for the local catalog search |
 | `POST /v1/local/refresh` | Rescan the music collection |
@@ -257,7 +257,7 @@ xcodebuild -project EmberMobile.xcodeproj \
 
 It then packages `Payload/EmberMobile.app` into an IPA, verifies there is no `_CodeSignature`, checks that `UIBackgroundModes` contains `audio`, verifies that `EmberGitCommit` matches the checked-out short SHA, and uploads the artifact. It computes **no SHA-256 of the IPA itself**: the only digest in the log is GitHub's `SHA256 digest of uploaded artifact zip`, which describes the zip wrapper. Before uploading it reads `EmberGitCommit` back out of the packaged IPA and fails unless that value equals the commit of the ref the run was dispatched on, so dispatching `v0.4.0` cannot upload an artifact built from a different commit. If the build fails, the **xcodebuild-log** artifact is uploaded for diagnosis.
 
-The app bundle identifier is `com.ember.mobile`; version `0.6.0` (build `6`). SideStore re-signs the app, so CI never needs your Apple ID.
+The app bundle identifier is `com.ember.mobile`; version `0.7.0` (build `7`). SideStore re-signs the app, so CI never needs your Apple ID.
 
 The in-app **Settings** screen shows the bundle's version and build number, plus the short Git commit injected by the workflow. Local Xcode builds use the `local` fallback and show **Local build**.
 

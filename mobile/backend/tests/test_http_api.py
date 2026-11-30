@@ -225,7 +225,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         payload = json.loads(body)
         self.assertEqual(payload["status"], "ok")
-        self.assertEqual(payload["version"], "0.6.0")
+        self.assertEqual(payload["version"], "0.7.0")
         self.assertEqual(payload["library_tracks"], 1)
 
     def test_health_reports_the_build_commit(self):
@@ -303,7 +303,7 @@ class ApiTests(unittest.TestCase):
     def test_public_ember_prefix_is_accepted(self):
         status, _, body = self.request("/ember/v1/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["version"], "0.6.0")
+        self.assertEqual(json.loads(body)["version"], "0.7.0")
 
     def test_lyrics_route_is_authenticated_and_bounded(self):
         path = "/v1/tracks/0123456789abcdef/lyrics?title=Song&artist=Artist&album=Album&durationMs=213000"
