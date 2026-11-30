@@ -602,6 +602,53 @@ class StoreBridgeTests(unittest.TestCase):
                 io.StringIO(),
             )
 
+    def test_match_picks_the_artist_and_the_exact_title(self):
+        self.stub.search_rows = [
+            {"id": 1, "title": "Fall For You", "artist": {"name": "Wrong Artist"}, "duration": 200},
+            {"id": 2, "title": "Fall For You (Acoustic)", "artist": {"name": "Secondhand Serenade"}, "duration": 210},
+            {"id": 3, "title": "Fall For You", "artist": {"name": "Secondhand Serenade"}, "duration": 211},
+        ]
+        envelope = self.run_action(
+            {"op": "match", "items": [{"title": "Fall For You", "artist": "Secondhand Serenade"}]}
+        )
+        matches = envelope["data"]["matches"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["item"]["title"], "Fall For You")
+        # The wrong-artist row is never chosen; the exact title wins among
+        # the artist matches.
+        self.assertEqual(matches[0]["hit"]["id"], "3")
+
+    def test_match_refuses_wrong_artists(self):
+        # An ambiguous title with the wrong artist finds nothing rather than
+        # downloading a stranger's song.
+        self.stub.search_rows = [
+            {"id": 1, "title": "Drown Me", "artist": {"name": "Someone Else Entirely"}, "duration": 100},
+        ]
+        envelope = self.run_action(
+            {"op": "match", "items": [{"title": "Drown Me", "artist": "Misery"}]}
+        )
+        self.assertIsNone(envelope["data"]["matches"][0]["hit"])
+
+    def test_match_accepts_collaborative_rows(self):
+        self.stub.search_rows = [
+            {"id": 9, "title": "r u kitten me right meow?", "artist": {"name": "Catalyst"}, "duration": 90},
+        ]
+        envelope = self.run_action(
+            {"op": "match", "items": [{"title": "r u kitten me right meow?", "artist": "Catalyst..., Lucideadlimb"}]}
+        )
+        self.assertEqual(envelope["data"]["matches"][0]["hit"]["id"], "9")
+
+    def test_match_validates_the_item_list(self):
+        for items in (None, [], "text", [{"title": "Only"}], [{"title": 5, "artist": "x"}], "x" * 1):
+            with self.subTest(items=items):
+                with self.assertRaises(RequestError):
+                    store_action({"op": "match", "items": items}, io.StringIO())
+        with self.assertRaises(RequestError):
+            store_action(
+                {"op": "match", "items": [{"title": "A", "artist": "B"}] * 21},
+                io.StringIO(),
+            )
+
     def test_unknown_operations_are_refused(self):
         for command in (None, {}, {"op": "purchase"}):
             with self.subTest(command=command):

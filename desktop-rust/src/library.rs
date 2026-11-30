@@ -1501,7 +1501,7 @@ impl LibraryPane {
         let weak = Rc::downgrade(&pane);
         store_button.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
-                Self::open_store(&p);
+                Self::open_store(&p, None);
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -2036,6 +2036,18 @@ impl LibraryPane {
         options_popover.add_css_class("track-menu");
         options_popover.set_has_arrow(false);
         let choices = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        let missing: Vec<(String, String)> = entries
+            .iter()
+            .filter(|entry| entry.unavailable)
+            .map(|entry| (entry.track.title.clone(), entry.track.artist.clone()))
+            .filter(|(title, artist)| !title.is_empty() && !artist.is_empty())
+            .collect();
+        let fill = button("Fill gaps");
+        fill.add_css_class("menu-action");
+        fill.set_sensitive(!missing.is_empty());
+        fill.set_tooltip_text(Some(
+            "Find the songs missing from this playlist and add them to your library",
+        ));
         let rename = button("Rename playlist");
         rename.add_css_class("menu-action");
         rename.set_sensitive(editable);
@@ -2043,9 +2055,18 @@ impl LibraryPane {
         delete.add_css_class("menu-action");
         delete.add_css_class("destructive");
         delete.set_sensitive(editable);
+        choices.append(&fill);
         choices.append(&rename);
         choices.append(&delete);
         options_popover.set_child(Some(&choices));
+        let popover_weak = options_popover.downgrade();
+        let weak = Rc::downgrade(pane);
+        fill.connect_clicked(move |_| {
+            close_popover(&popover_weak);
+            if let Some(p) = weak.upgrade() {
+                Self::open_store(&p, Some(missing.clone()));
+            }
+        });
         let popover_weak = options_popover.downgrade();
         let weak = Rc::downgrade(pane);
         rename.connect_clicked(move |_| {
@@ -2744,22 +2765,34 @@ impl LibraryPane {
         }
     }
 
-    fn open_store(pane: &Rc<RefCell<Self>>) -> bool {
+    fn open_store(pane: &Rc<RefCell<Self>>, fill: Option<Vec<(String, String)>>) -> bool {
         let mut p = pane.borrow_mut();
         if let Some((window, _)) = &p.popup {
             window.present();
             return true;
         }
-        let window = dialog_window(&p.parent, "Get music", 560);
+        let filling = fill.is_some();
+        let window = dialog_window(
+            &p.parent,
+            if filling { "Fill gaps" } else { "Get music" },
+            560,
+        );
         close_on_escape(&window);
         let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         content.set_margin_top(22);
         content.set_margin_bottom(18);
         content.set_margin_start(22);
         content.set_margin_end(22);
-        content.append(&label("Get music", "dialog-title"));
+        content.append(&label(
+            if filling { "Fill gaps" } else { "Get music" },
+            "dialog-title",
+        ));
         let intro = label(
-            "Search for a song or album, then add it to your shared library.",
+            if filling {
+                "These songs are missing from your library. Check the matches, then add them."
+            } else {
+                "Search for a song or album, then add it to your shared library."
+            },
             "dialog-copy",
         );
         intro.set_wrap(true);
@@ -2772,13 +2805,12 @@ impl LibraryPane {
         let search = button("Search");
         search.add_css_class("accent");
         search.add_css_class("library-play");
-        {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            entry.set_hexpand(true);
-            row.append(&entry);
-            row.append(&search);
-            content.append(&row);
-        }
+        let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        entry.set_hexpand(true);
+        search_row.append(&entry);
+        search_row.append(&search);
+        search_row.set_visible(!filling);
+        content.append(&search_row);
 
         let rows = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         let scroll = gtk4::ScrolledWindow::new();
@@ -2788,7 +2820,14 @@ impl LibraryPane {
         scroll.set_child(Some(&rows));
         content.append(&scroll);
 
-        let status = label("", "dialog-copy");
+        let status = label(
+            if filling {
+                "Looking up the missing songs\u{2026}"
+            } else {
+                ""
+            },
+            "dialog-copy",
+        );
         status.set_wrap(true);
         content.append(&status);
 
@@ -2857,6 +2896,13 @@ impl LibraryPane {
         p.store_dialog = Some(state);
         drop(p);
         window.present();
+        if let Some(missing) = fill {
+            let items: Vec<Value> = missing
+                .iter()
+                .map(|(title, artist)| json!({"title": title, "artist": artist}))
+                .collect();
+            Self::store_command(pane, json!({"op": "fill", "items": items}));
+        }
         true
     }
 
@@ -2899,55 +2945,9 @@ impl LibraryPane {
         };
         *dialog.hits.borrow_mut() =
             hits.iter().cloned().map(|hit| (hit, false)).collect();
-        let rows = dialog.rows.upgrade();
-        let download = dialog.download.upgrade();
-        if let (Some(rows), Some(download)) = (rows, download) {
+        if let Some(rows) = dialog.rows.upgrade() {
             for (index, hit) in hits.iter().enumerate() {
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                let check = gtk4::CheckButton::new();
-                check.set_valign(gtk4::Align::Center);
-                row.append(&check);
-                let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                text.set_hexpand(true);
-                let title = label(&hit.title, "");
-                ellipsized(&title, 42);
-                text.append(&title);
-                let mut subtitle = hit.artist.clone();
-                if !hit.album.is_empty() {
-                    subtitle.push_str(" \u{2022} ");
-                    subtitle.push_str(&hit.album);
-                }
-                if hit.kind == crate::store::StoreKind::Album {
-                    subtitle.push_str(" \u{2022} Album");
-                }
-                let sub = label(&subtitle, "dialog-copy");
-                ellipsized(&sub, 52);
-                text.append(&sub);
-                row.append(&text);
-                if hit.duration_ms > 0 {
-                    let seconds = hit.duration_ms / 1000;
-                    let duration = label(
-                        &format!("{}:{:02}", seconds / 60, seconds % 60),
-                        "dialog-copy",
-                    );
-                    duration.set_valign(gtk4::Align::Center);
-                    row.append(&duration);
-                }
-                let dialog_ref = Rc::clone(&dialog);
-                let download_ref = download.downgrade();
-                check.connect_toggled(move |button| {
-                    let any = {
-                        let mut hits = dialog_ref.hits.borrow_mut();
-                        if let Some(entry) = hits.get_mut(index) {
-                            entry.1 = button.is_active();
-                        }
-                        hits.iter().any(|(_, chosen)| *chosen)
-                    };
-                    if let Some(download) = download_ref.upgrade() {
-                        download.set_sensitive(any);
-                    }
-                });
-                rows.append(&row);
+                rows.append(&Self::store_hit_row(&dialog, hit, index, false, ""));
             }
         }
         if let Some(status) = dialog.status.upgrade() {
@@ -2955,6 +2955,134 @@ impl LibraryPane {
                 "No matches. Try another search.".to_owned()
             } else {
                 format!("{} result(s). Choose what to add.", hits.len())
+            });
+        }
+        *dialog.message.borrow_mut() = String::new();
+    }
+
+    /// One checkable hit row; the check marks `hits[hit_index]`.
+    fn store_hit_row(
+        dialog: &Rc<StoreDialogState>,
+        hit: &crate::store::StoreHit,
+        hit_index: usize,
+        checked: bool,
+        note: &str,
+    ) -> gtk4::Box {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let check = gtk4::CheckButton::new();
+        check.set_valign(gtk4::Align::Center);
+        check.set_active(checked);
+        row.append(&check);
+        let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let title = label(&hit.title, "");
+        ellipsized(&title, 42);
+        text.append(&title);
+        let mut subtitle = hit.artist.clone();
+        if !hit.album.is_empty() {
+            subtitle.push_str(" \u{2022} ");
+            subtitle.push_str(&hit.album);
+        }
+        if hit.kind == crate::store::StoreKind::Album {
+            subtitle.push_str(" \u{2022} Album");
+        }
+        if !note.is_empty() {
+            subtitle.push_str(" \u{2022} ");
+            subtitle.push_str(note);
+        }
+        let sub = label(&subtitle, "dialog-copy");
+        ellipsized(&sub, 52);
+        text.append(&sub);
+        row.append(&text);
+        if hit.duration_ms > 0 {
+            let seconds = hit.duration_ms / 1000;
+            let duration = label(
+                &format!("{}:{:02}", seconds / 60, seconds % 60),
+                "dialog-copy",
+            );
+            duration.set_valign(gtk4::Align::Center);
+            row.append(&duration);
+        }
+        let dialog_ref = Rc::clone(dialog);
+        let download_ref = dialog.download.clone();
+        check.connect_toggled(move |button| {
+            let any = {
+                let mut hits = dialog_ref.hits.borrow_mut();
+                if let Some(entry) = hits.get_mut(hit_index) {
+                    entry.1 = button.is_active();
+                }
+                hits.iter().any(|(_, chosen)| *chosen)
+            };
+            if let Some(download) = download_ref.upgrade() {
+                download.set_sensitive(any);
+            }
+        });
+        row
+    }
+
+    /// Renders the chosen match for each missing song, pre-checked. Songs the
+    /// catalog cannot name stay as plain lines: nothing wrong is downloaded.
+    pub fn store_fill_result(
+        pane: &Rc<RefCell<Self>>,
+        result: Result<crate::store::StoreMatchData, String>,
+    ) {
+        let Some(dialog) = pane.borrow().store_dialog.clone() else {
+            return;
+        };
+        if let Some(rows) = dialog.rows.upgrade() {
+            clear(&rows);
+        }
+        let data = match result {
+            Ok(data) => data,
+            Err(message) => {
+                *dialog.hits.borrow_mut() = Vec::new();
+                if let Some(status) = dialog.status.upgrade() {
+                    status.set_text(&message);
+                }
+                if let Some(download) = dialog.download.upgrade() {
+                    download.set_sensitive(false);
+                }
+                return;
+            }
+        };
+        let mut hits = Vec::new();
+        if let Some(rows) = dialog.rows.upgrade() {
+            for row in &data.matches {
+                match &row.hit {
+                    Some(hit) => {
+                        let note = format!("for {} \u{2014} {}", row.artist, row.title);
+                        rows.append(&Self::store_hit_row(
+                            &dialog,
+                            hit,
+                            hits.len(),
+                            true,
+                            &note,
+                        ));
+                        hits.push((hit.clone(), true));
+                    }
+                    None => {
+                        rows.append(&label(
+                            &format!("Not in the catalog: {} \u{2014} {}", row.artist, row.title),
+                            "dialog-copy",
+                        ));
+                    }
+                }
+            }
+        }
+        let matched = hits.len();
+        let total = data.matches.len();
+        *dialog.hits.borrow_mut() = hits;
+        if let Some(download) = dialog.download.upgrade() {
+            download.set_sensitive(matched > 0);
+        }
+        if let Some(status) = dialog.status.upgrade() {
+            status.set_text(&if matched == 0 {
+                "None of these songs are in the music catalog.".to_owned()
+            } else {
+                format!(
+                    "Matched {} of {}. Check the list, then add them to your library.",
+                    matched, total
+                )
             });
         }
         *dialog.message.borrow_mut() = String::new();
