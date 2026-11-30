@@ -19,11 +19,9 @@ from mobile.backend.http_api import (
     create_server,
     playlist_recommendation_candidates,
     playlist_seeds,
-    recommendation_track,
 )
+from mobile.backend.library_catalog import TrackEntry
 from mobile.backend.library_store import LibraryError
-from mobile.backend.music_service import SignInBrokenError, UpstreamError
-from mobile.backend.playlist_service import PlaylistInputError
 
 TOKEN = "test-token-that-is-long-enough-1234"
 TRACK = {
@@ -36,76 +34,55 @@ TRACK = {
 }
 
 
-class FakeService:
+class FakeCatalog:
+    """The local catalog: one canned entry for search, echo rows for matches."""
+
     def __init__(self, directory: Path):
         self.directory = directory
-        self.search_calls = []
-        self.audio_calls = []
-        self.radio_calls = []
+        self.searches = []
+        self.matched = []
         self.error = None
-
-    def search(self, query, limit):
-        self.search_calls.append((query, limit))
-        if self.error:
-            raise self.error
-        return [dict(TRACK)][:limit]
-
-    def audio_file(self, video_id):
-        self.audio_calls.append(video_id)
-        if self.error:
-            raise self.error
-        path = self.directory / f"{video_id}.m4a"
-        path.write_bytes(b"fake-m4a-audio")
-        return path
-
-    def radio(self, recommendations):
-        self.radio_calls.append(list(recommendations))
-        if self.error:
-            raise self.error
-        return [
-            {
-                "id": f"{index:016x}",
-                "title": item["title"],
-                "artist": item["artist"],
-                "album": "",
-                "durationMs": 180000 + index,
-                "artworkUrl": None,
-            }
-            for index, item in enumerate(recommendations)
+        self.entries = [
+            TrackEntry(
+                id="0123456789abcdef",
+                title="Test Song",
+                artist="Test Artist",
+                album="Test Album",
+                track_no=1,
+                duration_ms=213000,
+                size=1234,
+                format="flac",
+                has_art=True,
+                path="Test Artist/Test Album/01 - Test Song.flac",
+            )
         ]
 
+    def all(self):
+        return list(self.entries)
 
-class FakePlaylists:
-    def __init__(self):
-        self.preview_calls = []
-        self.page_calls = []
-        self.error = None
-
-    def preview(self, url, limit):
-        self.preview_calls.append((url, limit))
+    def search(self, query, limit=50):
+        self.searches.append((query, limit))
         if self.error:
             raise self.error
-        return self.page("PL1234567890", 0, limit)
+        return list(self.entries)[:limit]
 
-    def page(self, playlist_id, offset, limit, query=""):
-        self.page_calls.append((playlist_id, offset, limit, query))
+    def match(self, row):
+        self.matched.append(dict(row))
         if self.error:
             raise self.error
-        return {
-            "playlist": {
-                "id": playlist_id,
-                "title": "Test Playlist",
-                "owner": "Tester",
-                "artworkUrl": "https://example.com/playlist.jpg",
-                "trackCount": 1,
-                "unavailableCount": 0,
-            },
-            "tracks": [dict(TRACK)],
-            "offset": offset,
-            "limit": limit,
-            "total": 1,
-            "hasMore": False,
-        }
+        index = len(self.matched) - 1
+        return TrackEntry(
+            id=f"{index:016x}",
+            title=str(row.get("title") or ""),
+            artist=str(row.get("artist") or ""),
+            album="",
+            track_no=None,
+            duration_ms=180000 + index,
+            size=1,
+            format="flac",
+            has_art=False,
+            path=f"{index:016x}.flac",
+        )
 
 
 class FakeLyrics:
@@ -130,23 +107,18 @@ class ApiTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         root = Path(self.temporary.name)
-        self.service = FakeService(root)
-        self.playlists = FakePlaylists()
+        self.catalog = FakeCatalog(root)
         self.lyrics = FakeLyrics()
         settings = Settings(
             token=TOKEN,
-            cache_dir=root / "cache",
             library_dir=root / "library",
-            cache_max_bytes=8 * 1024 * 1024,
-            max_audio_bytes=4 * 1024 * 1024,
             rate_limit_per_minute=1000,
         )
         self.server = create_server(
             settings,
-            service=self.service,
             address=("127.0.0.1", 0),
-            playlists=self.playlists,
             lyrics=self.lyrics,
+            local_library=self.catalog,
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -247,25 +219,13 @@ class ApiTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_health_reports_the_saved_youtube_signin_state(self):
-        with patch.dict(os.environ, {"EMBER_YOUTUBE_COOKIES": ""}):
-            status, _, body = self.request("/v1/health")
+    def test_health_reports_the_library_size(self):
+        status, _, body = self.request("/v1/health")
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual(payload["youtube_signin"], "not_configured")
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["version"], "0.6.0")
-
-        root = Path(self.temporary.name)
-        cookies = root / "cookies.txt"
-        cookies.write_text(".youtube.com\tTRUE\t/\tFALSE\t0\tSAPISID\tvalue\n")
-        with patch.dict(os.environ, {"EMBER_YOUTUBE_COOKIES": str(cookies)}):
-            status, _, body = self.request("/v1/health")
-        self.assertEqual(json.loads(body)["youtube_signin"], "configured")
-
-        with patch.dict(os.environ, {"EMBER_YOUTUBE_COOKIES": str(root / "absent.txt")}):
-            status, _, body = self.request("/v1/health")
-        self.assertEqual(json.loads(body)["youtube_signin"], "missing")
+        self.assertEqual(payload["library_tracks"], 1)
 
     def test_health_reports_the_build_commit(self):
         with patch.dict(os.environ, {"EMBER_GIT_COMMIT": "bc01946"}):
@@ -294,17 +254,25 @@ class ApiTests(unittest.TestCase):
         status, _, body = self.request("/v1/search?q=tycho+awake")
         self.assertEqual(status, 200)
         payload = json.loads(body)
-        self.assertEqual(payload["tracks"], [TRACK])
-        self.assertEqual(self.service.search_calls, [("tycho awake", 20)])
+        (row,) = payload["tracks"]
+        self.assertEqual(
+            set(row), {"id", "title", "artist", "album", "durationMs", "artworkUrl"}
+        )
+        self.assertEqual(row["id"], "0123456789abcdef")
+        self.assertEqual(row["title"], "Test Song")
+        self.assertTrue(
+            row["artworkUrl"].endswith("/v1/tracks/0123456789abcdef/artwork")
+        )
+        self.assertEqual(self.catalog.searches, [("tycho awake", 20)])
 
     def test_search_limit_is_clamped(self):
         status, _, _ = self.request("/v1/search?q=music&limit=999")
         self.assertEqual(status, 200)
         status, _, _ = self.request("/v1/search?q=music&limit=-4")
         self.assertEqual(status, 200)
-        self.assertEqual(self.service.search_calls, [("music", 25), ("music", 1)])
+        self.assertEqual(self.catalog.searches, [("music", 25), ("music", 1)])
 
-    def test_search_rejects_bad_parameters_without_calling_upstream(self):
+    def test_search_rejects_bad_parameters_without_touching_the_catalog(self):
         for path, code in (
             ("/v1/search", "invalid_query"),
             ("/v1/search?q=", "invalid_query"),
@@ -314,7 +282,7 @@ class ApiTests(unittest.TestCase):
             status, _, body = self.request(path)
             self.assertEqual(status, 400, path)
             self.assertEqual(self.error_body(body)[0], code)
-        self.assertEqual(self.service.search_calls, [])
+        self.assertEqual(self.catalog.searches, [])
 
     def test_oversized_raw_query_is_rejected(self):
         status, _, body = self.request("/v1/search?q=" + "a" * 600)
@@ -322,7 +290,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.error_body(body)[0], "invalid_query")
 
     def test_internal_errors_do_not_leak_details(self):
-        self.service.error = RuntimeError(f"secret {TOKEN} at /private/server/path")
+        self.catalog.error = RuntimeError(f"secret {TOKEN} at /private/server/path")
         status, _, body = self.request("/v1/search?q=music")
         self.assertEqual(status, 500)
         code, message = self.error_body(body)
@@ -335,37 +303,6 @@ class ApiTests(unittest.TestCase):
         status, _, body = self.request("/ember/v1/health")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["version"], "0.6.0")
-
-    def test_playlist_preview_and_pagination_are_authenticated(self):
-        url = "https://music.youtube.com/playlist?list=PL1234567890"
-        path = "/v1/playlists/preview?url=" + urllib.parse.quote(url, safe="")
-        status, _, body = self.request(path)
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["playlist"]["title"], "Test Playlist")
-        self.assertEqual(self.playlists.preview_calls, [(url, 50)])
-
-        status, _, _ = self.request("/v1/playlists/PL1234567890?offset=1&limit=2&q=test")
-        self.assertEqual(status, 200)
-        self.assertEqual(self.playlists.page_calls[-1], ("PL1234567890", 1, 2, "test"))
-
-        status, _, body = self.request(path, token=None)
-        self.assertEqual(status, 401)
-        self.assertEqual(self.playlists.preview_calls, [(url, 50)])
-
-    def test_playlist_validation_and_safe_upstream_errors(self):
-        self.playlists.error = PlaylistInputError("Paste a playlist link.")
-        status, _, body = self.request("/v1/playlists/preview?url=not-a-playlist")
-        self.assertEqual(status, 400)
-        self.assertEqual(self.error_body(body)[0], "invalid_playlist")
-
-        status, _, body = self.request("/v1/playlists/PL1234567890")
-        self.assertEqual(status, 400)
-        self.assertEqual(self.error_body(body)[0], "invalid_playlist")
-
-        self.playlists.error = UpstreamError("This playlist is unavailable.")
-        status, _, body = self.request("/v1/playlists/PL1234567890")
-        self.assertEqual(status, 502)
-        self.assertEqual(self.error_body(body)[0], "upstream_error")
 
     def test_lyrics_route_is_authenticated_and_bounded(self):
         path = "/v1/tracks/0123456789abcdef/lyrics?title=Song&artist=Artist&album=Album&durationMs=213000"
@@ -419,8 +356,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request(path, method="DELETE", body=delete)[0], 200)
         self.assertEqual(self.request(path)[0], 404)
         self.assertEqual(json.loads(self.request(base)[2]), {"playlists": []})
-        self.assertEqual(self.service.search_calls, [])
-        self.assertEqual(self.playlists.preview_calls, [])
+        self.assertEqual(self.catalog.searches, [])
 
     def test_all_library_routes_require_auth_before_reading_body(self):
         body = self.library_create_body()
@@ -503,10 +439,11 @@ class ApiTests(unittest.TestCase):
             [track["title"] for track in tracks],
             [f"Suggested Seed {index}" for index in (0, 2, 4, 6, 8)],
         )
-        self.assertEqual(set(tracks[0]), {"id", "title", "artist", "durationMs", "artworkUrl"})
-        self.assertEqual(len(self.service.radio_calls), 1)
         self.assertEqual(
-            [item["title"] for item in self.service.radio_calls[0]],
+            set(tracks[0]), {"id", "title", "artist", "album", "durationMs", "artworkUrl"}
+        )
+        self.assertEqual(
+            [row["title"] for row in self.catalog.matched],
             [f"Suggested Seed {index}" for index in (0, 2, 4, 6, 8)],
         )
 
@@ -530,7 +467,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw), {"tracks": []})
         self.assertEqual(calls, [])
-        self.assertEqual(self.service.radio_calls, [])
+        self.assertEqual(self.catalog.matched, [])
 
     def test_playlist_recommendations_report_lastfm_errors_and_release_the_job(self):
         playlist = self.create_library_playlist(2)
@@ -554,7 +491,7 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(all(slots), "a failed request must release its job slot")
         for _ in slots:
             self.server.jobs.release()
-        self.assertEqual(self.service.radio_calls, [])
+        self.assertEqual(self.catalog.matched, [])
 
     def test_library_responses_are_not_cacheable(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -603,39 +540,6 @@ class PlaylistRecommendationTests(unittest.TestCase):
         )
         many = [[{"title": f"Song {index}", "artist": "Artist"} for index in range(20)]]
         self.assertEqual(len(playlist_recommendation_candidates(many, [])), 15)
-
-    def test_projection_keeps_five_fields_and_drops_bad_artwork(self):
-        self.assertEqual(
-            recommendation_track(
-                {
-                    "id": "0123456789abcdef",
-                    "title": " Song ",
-                    "artist": "Artist",
-                    "album": "Album",
-                    "durationMs": 1000,
-                    "artworkUrl": "https://evil.test/a.jpg",
-                }
-            ),
-            {
-                "id": "0123456789abcdef",
-                "title": "Song",
-                "artist": "Artist",
-                "durationMs": 1000,
-                "artworkUrl": None,
-            },
-        )
-        self.assertIsNone(recommendation_track({"id": "short", "title": "Song", "artist": "A"}))
-        good = recommendation_track(
-            {
-                "id": "0123456789abcdef",
-                "title": "Song",
-                "artist": "Artist",
-                "durationMs": 1000,
-                "artworkUrl": "https://music.example/v1/tracks/0123456789abcdef/artwork",
-            }
-        )
-        self.assertEqual(good["artworkUrl"], "https://music.example/v1/tracks/0123456789abcdef/artwork")
-
 
 class RateLimiterTests(unittest.TestCase):
     def test_limits_each_client_independently(self):

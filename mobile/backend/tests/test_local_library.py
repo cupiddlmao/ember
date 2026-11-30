@@ -182,7 +182,6 @@ class LocalLibraryRoutes(unittest.TestCase):
             Settings(
                 token=TOKEN,
                 music_root=self.root,
-                cache_dir=self.root / "cache",
                 library_dir=self.root / "library",
             ),
             local_library=self.catalog,
@@ -347,7 +346,6 @@ class UnconfiguredLibraryRoutes(unittest.TestCase):
             server = create_server(
                 Settings(
                     token=TOKEN,
-                    cache_dir=base / "cache",
                     library_dir=base / "library",
                 )
             )

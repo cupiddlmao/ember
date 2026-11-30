@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import shutil
 import sys
 import threading
 
@@ -19,16 +18,6 @@ def main() -> int:
         settings = Settings.from_env()
     except ConfigurationError as error:
         print(f"Ember API: {error}", file=sys.stderr)
-        return 2
-
-    missing = [tool for tool in ("ffmpeg", "node") if not shutil.which(tool)]
-    if missing:
-        print(
-            "Ember API: missing required tool(s): "
-            + ", ".join(missing)
-            + ". Install FFmpeg and Node.js 20 or newer.",
-            file=sys.stderr,
-        )
         return 2
 
     server = create_server(settings)
