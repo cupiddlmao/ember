@@ -8,13 +8,12 @@ struct APIClient {
         try await withCheckedThrowingContinuation { Self.radioPending[track.id] = $0 }
     }
     static var pending: [String: CheckedContinuation<URL, Error>] = [:]
+    static let audioFileExtensions = ["m4a"]
+    static func existingAudioFile(for trackID: String, in directory: URL) -> URL? { nil }
+    static func removeAudioFiles(for trackID: String, in directory: URL) {}
     init(baseURL: URL, token: String) {}
     func health() async throws {}
     func search(_ query: String) async throws -> [Track] { [] }
-    func previewPlaylist(url: String) async throws -> PlaylistPage { throw URLError(.badURL) }
-    func playlistPage(playlistID: String, offset: Int, limit: Int) async throws -> PlaylistPage {
-        throw URLError(.badURL)
-    }
     func lyrics(for track: Track) async throws -> LyricsResponse { throw URLError(.badURL) }
     func downloadAudio(for track: Track, protectingTrackIDs: Set<String>) async throws -> URL {
         try await withCheckedThrowingContinuation { Self.pending[track.id] = $0 }
@@ -42,16 +41,6 @@ enum APIError: LocalizedError {
         case .fileTooLarge: return "The downloaded audio is larger than expected."
         }
     }
-}
-
-struct SavedPlaylist {
-    let id: String
-    init(summary: PlaylistSummary) { id = summary.id }
-}
-
-enum PlaylistStore {
-    static func load() -> [SavedPlaylist] { [] }
-    static func save(_ playlists: [SavedPlaylist]) throws {}
 }
 
 enum KeychainStore {
@@ -111,9 +100,9 @@ struct AppModelCheck {
         model.accessKey = "test-only"
         await model.connect()
         assert(model.isConnected)
-        let a = Track(id: "aaaaaaaaaaa", title: "A", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
-        let b = Track(id: "bbbbbbbbbbb", title: "B", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
-        let c = Track(id: "ccccccccccc", title: "C", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let a = Track(id: "aaaaaaaaaaaaaaaa", title: "A", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let b = Track(id: "bbbbbbbbbbbbbbbb", title: "B", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let c = Track(id: "cccccccccccccccc", title: "C", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
         let file = URL(fileURLWithPath: "/tmp/test.m4a")
 
         // A cancellation-ignoring download must never start after Pause.

@@ -81,7 +81,7 @@ struct SettingsView: View {
                                 .font(.system(size: 10, weight: .bold))
                                 .tracking(1.4)
                                 .foregroundStyle(EmberTheme.faintText)
-                            Text("The access key is stored in the iPhone Keychain and sent only to this server in an Authorization header. Audio is prepared on your server and downloaded directly over HTTPS. Playlist links and lyrics requests go only to this server. No Google account is connected.")
+                            Text("The access key is stored in the iPhone Keychain and sent only to this server in an Authorization header. Audio comes from your local library over HTTPS. Shared playlists and lyrics requests go only to this server. No music-provider account is connected.")
                                 .font(.system(size: 13))
                                 .foregroundStyle(EmberTheme.secondaryText)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -106,7 +106,7 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Text("Ember Mobile · Public search, saved public/unlisted playlists, queue playback, and LRCLIB lyrics. No Google account sync or Apple Music lyrics.")
+                        Text("Ember Mobile · Local catalog search, shared Ember playlists, queue playback, and LRCLIB lyrics. No music-provider account or Apple Music lyrics.")
                             .font(.system(size: 11))
                             .foregroundStyle(EmberTheme.faintText)
                             .fixedSize(horizontal: false, vertical: true)

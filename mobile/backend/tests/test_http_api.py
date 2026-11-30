@@ -5,6 +5,7 @@ import dataclasses
 import http.client
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -357,6 +358,45 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request(path)[0], 404)
         self.assertEqual(json.loads(self.request(base)[2]), {"playlists": []})
         self.assertEqual(self.catalog.searches, [])
+
+    def test_legacy_playlist_route_maps_old_ids_and_marks_unmatched_rows(self):
+        body = self.library_create_body()
+        playlist_id = body["id"]
+        self.assertEqual(
+            self.request("/v1/library/playlists", method="POST", body=body)[0], 201
+        )
+        entry_id, missing_id = str(uuid.uuid4()), str(uuid.uuid4())
+        legacy_track = {
+            "id": "dQw4w9WgXcQ", "source": "youtube", "title": "Old Song",
+            "artist": "Old Artist", "album": "Old Album", "durationMs": 200000,
+            "artworkUrl": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        }
+        missing_track = {**legacy_track, "id": "aaaaaaaaaaa", "title": "Missing Song",
+                         "artist": "Missing Artist"}
+        original_match = self.catalog.match
+        self.catalog.match = lambda row: (
+            None if row.get("title") == "Missing Song" else original_match(row)
+        )
+        with sqlite3.connect(self.server.library.path) as db:
+            db.executemany(
+                "INSERT INTO entries (playlist_id, id, position, track) VALUES (?, ?, ?, ?)",
+                [(playlist_id, entry_id, 0, json.dumps(legacy_track)),
+                 (playlist_id, missing_id, 1, json.dumps(missing_track))],
+            )
+        status, _, raw = self.request(f"/v1/library/playlists/{playlist_id}")
+        self.assertEqual(status, 200)
+        saved = json.loads(raw)
+        self.assertEqual(saved["revision"], 1)
+        self.assertEqual(saved["entries"][0]["id"], entry_id)
+        matched_id = saved["entries"][0]["track"]["id"]
+        self.assertRegex(matched_id, r"^[0-9a-f]{16}$")
+        # The fake catalog has no embedded art, so no provider artwork leaks through.
+        self.assertIsNone(saved["entries"][0]["track"]["artworkUrl"])
+        self.assertNotIn("unavailable", saved["entries"][0])
+        self.assertEqual(saved["entries"][1]["id"], missing_id)
+        self.assertTrue(saved["entries"][1]["unavailable"])
+        self.assertEqual(saved["entries"][1]["track"]["id"], "aaaaaaaaaaa")
+        self.assertIsNone(saved["entries"][1]["track"]["artworkUrl"])
 
     def test_all_library_routes_require_auth_before_reading_body(self):
         body = self.library_create_body()

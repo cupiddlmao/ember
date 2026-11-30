@@ -91,7 +91,7 @@ struct SearchView: View {
             VStack(spacing: 14) {
                 ProgressView()
                     .tint(EmberTheme.pink)
-                Text("Searching YouTube Music…")
+                Text("Searching your local catalog…")
                     .font(.system(size: 14))
                     .foregroundStyle(EmberTheme.secondaryText)
             }
@@ -144,7 +144,7 @@ struct SearchView: View {
                 .foregroundStyle(.white)
             Text(
                 model.searchText.isEmpty
-                ? "Search public YouTube Music tracks, or save public and unlisted playlists in your Library."
+                ? "Search your local music library, then add songs to an Ember playlist in your Library."
                 : "Try a different spelling, song, or artist."
             )
             .font(.system(size: 13))

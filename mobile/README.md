@@ -1,16 +1,16 @@
 # Ember Mobile — native client and private backend
 
-Backend 0.3.0 adds [Ember-owned shared playlists](backend/LIBRARY_API.md). The backend is
-deployed at the existing `/ember` address and reports 0.6.0 from `GET /v1/health`.
+The backend includes [Ember-owned shared playlists](backend/LIBRARY_API.md) and reports
+0.6.0 from `GET /v1/health`.
 SwiftUI shared-library integration is implemented in source; the macOS build and
 iPhone checks remain pending. Desktop integration is implemented and working against
 that server in `desktop-rust/`.
 No provider account is needed; the same Ember server and access key serve the
-local catalog and shared playlists.
+local catalog and shared Ember playlists.
 
 A native SwiftUI iPhone client plus a small private backend. The app targets an iPhone 13 on iOS 26.6.2 and is built as an **unsigned device IPA** by a manual GitHub Actions workflow, then signed locally by SideStore.
 
-This milestone adds a saved playlist library, ordered queue playback, and synced lyrics to the existing search and background-audio client. It keeps the dark/pink Ember interface and does **not** add a Google login, account sync, or a fake sign-in screen.
+This branch is local-catalog-only: search and playback read the server's own music collection, and playlists are Ember-owned and synced through the server. It keeps the dark/pink Ember interface and has no YouTube Music link import, provider bookmarks, or provider sign-in.
 
 > `AGENTS.md` is not present in this repository. The desktop client lives in `desktop-rust/`; this document covers `mobile/`, the iOS workflow and the mobile backend.
 
@@ -21,9 +21,9 @@ This milestone adds a saved playlist library, ordered queue playback, and synced
 - Dark/pink native SwiftUI interface with an Ember app icon.
 - Server connection screen: HTTPS URL plus access key, with clear connection errors. A public base path such as `/ember` is preserved.
 - Access key stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`); never in `UserDefaults`, source, URLs, or logs.
-- Debounced public song search with artwork, artist, album, and duration.
+- Debounced search of the local catalog with artwork, artist, album, and duration.
 - Shared Ember playlists: search titles, artists and albums locally, including cached playlists. Search ignores case and accents; tapping a result starts at its original full-playlist position. Swipe-delete targets the exact occurrence; clear search before reordering.
-- Song radio in search/shared/provider track menus and Now Playing song options: Last.fm chooses recommendations on the backend, and the local catalog supplies matched recordings. No personal Last.fm login required. Starts the selected seed and a finite related queue; failures preserve the queue. Requires updated backend and IPA.
+- Song radio in search/shared track menus and Now Playing song options: Last.fm chooses recommendations on the backend, and the local catalog supplies matched recordings. No personal Last.fm login required. Starts the selected seed and a finite related queue; failures preserve the queue. Requires updated backend and IPA.
 - Queue playback:
   - Tap a track to start it; the rest of the loaded playlist remains in queue order.
   - **Play Next** and **Add to Queue** are available from search results and playlist rows.
@@ -45,7 +45,7 @@ This milestone adds a saved playlist library, ordered queue playback, and synced
   - Honest states for line-synced lyrics, plain lyrics, instrumentals, no match, loading, and provider errors.
   - Word highlighting is used only when the provider explicitly supplies word-level timestamps. If a word has no end time, the next supplied word start is used as its visual boundary; no end time is invented. LRC word tags are not converted into guessed word timings.
 - Existing playback behavior retained: local download/playback, 512 MiB LRU cache, `.playback` audio session, interruption/headphone handling, background audio, lock-screen metadata/artwork, play/pause, seeking, skip, and ±15 seconds.
-- No provider sign-in, cookies, account tokens, or temporary stream URLs in the app.
+- No music-provider sign-in, cookies, account tokens, or temporary stream URLs in the app.
 
 ### Backend (`mobile/backend`)
 
@@ -267,7 +267,7 @@ The in-app **Settings** screen shows the bundle's version and build number, plus
 2. Open SideStore → **My Apps** → **+** (or the install button) and choose the IPA.
 3. SideStore signs it with the Apple ID already configured in SideStore. Follow its prompts.
 4. Launch **Ember**, enter the Tailscale HTTPS origin (including `/ember` if that is the public base path) and the same `EMBER_API_TOKEN` value from the server `.env`, and tap **Connect**.
-5. Open **Library**, paste a public/unlisted playlist URL, preview it, and save it. Load the playlist completely before using Play All, Shuffle, or start-at-track.
+5. Search the local catalog, open **Library**, create an Ember playlist, and add songs from Search. Playlists sync through the same server and can be downloaded for offline playback.
 
 A free Apple ID installation expires after 7 days; refresh it in SideStore. The workflow itself requires no Apple account. It also never reads or modifies your pairing files or existing desktop credentials.
 
@@ -282,97 +282,68 @@ A free Apple ID installation expires after 7 days; refresh it in SideStore. The 
 - iOS can purge cached audio files. A re-download is attempted when the app is active; a failure is shown rather than hidden.
 - Lyrics come from LRCLIB, not Apple Music. LRCLIB may have no match, plain text only, or line sync without word timing. Instrumental and missing states are intentional, not errors.
 - Word timing is rare and is shown only when LRCLIB's Lyricsfile contains explicit word timestamps. Spicy Lyrics is not integrated: the existing Spicy helper is keyed by a Spotify recording ID, while these mobile tracks use local catalog IDs. No Spicy key is needed or stored.
-- No Google sign-in, private playlist access, account sync, or server-side library persistence.
+- No music-provider sign-in or provider playlists. Ember playlists are stored in the backend's SQLite library, not in iCloud or a third-party account.
 
 ## Verification
 
-### Tested here
+Checks run for this local-catalog branch on 2026-11-30:
 
-- **Root test discovery (shared core, desktop bridge and mobile backend) passes.**
-- **Backend suite passes**, including new playlist parsing/pagination, duplicate preservation, unavailable-count handling, the 5,000-track limit, LRCLIB 404/plain/instrumental/synced responses, explicit word timings, alias rejection, HTTP auth, and `/ember` prefix routing. The existing audio cache, FFmpeg, auth, rate-limit, and error-safety tests remain in the suite.
-- **Live public playlist path**: the local Python service loaded a real public Tycho playlist with **48 tracks** through `PlaylistService.preview`, returned the first 2 tracks, and reported zero unavailable tracks.
-- **Live LRCLIB path**: an exact lookup for “I Want to Live” by Borislav Slavov returned **40 synced lines**; LRCLIB supplied no word timings for that record, and the backend did not invent any. No key was used.
-- **Live word-timed Lyricsfile**: an exact lookup for “Still Alive” returned **47 lines and 278 explicit word starts** through the real Lyricsfile YAML. The words had no `end_ms` values, so the backend preserved the missing ends rather than estimating them.
-- **Docker image rebuilt successfully** as `ember-mobile-api:0.2.0`. A running container returned `{"status":"ok","version":"0.2.0"}` with the bearer key, `401` without it, logged only the request path/status, and included **PyYAML 6.0.3**.
-- **Static iOS checks**: `Info.plist` parsed with the `audio` background mode; scheme/workspace XML parsed; workflow YAML parsed; all 21 app Swift sources are registered in the Xcode project; project object references are internally consistent. The latest timing/build files were checked structurally but not compiled or parsed by a Swift tool.
-- No credentials were written to source, logs, URLs, or this README.
+- `python3 -m unittest mobile.backend.tests.test_library_store mobile.backend.tests.test_http_api`:
+  **48 tests passed**. This covers the schema upgrade, the pre-upgrade and
+  pre-compatibility backups, legacy 11-character IDs, duplicate occurrences,
+  matched local rows, unmatched rows that stay visible and removable, stale-edit
+  rejection, and the HTTP playlist route.
+- `python3 -m unittest discover -s mobile/backend/tests -t .`: **124 passed,
+  8 did not run successfully**. All five failures and three errors are in
+  `test_local_library` and are caused by the local environment not having
+  `mutagen`; no other backend test failed. Installing dependencies was outside
+  this change's scope.
+- `python3 -m unittest discover -s tests -t .`: **17 tests passed**.
+- `python3 -m unittest test_bridge.py test_cache.py test_library.py` from
+  `desktop-rust`: **34 tests passed**.
+- `cargo test --locked --manifest-path desktop-rust/Cargo.toml`: **109 passed,
+  0 failed, 19 ignored**.
+- Static iOS repository checks: every one of the 25 app Swift files is
+  registered in the Xcode project, removed files have no stale references, and
+  the project file's braces and parentheses balance. The workflow YAML is
+  unchanged.
 
-### Not verified
+Not verified here:
 
-Closed since this pass, by the 0.4.0 release gates and device use:
-
-- **IPA build and install now ran end to end**: workflow build (`ios-unsigned`),
-  SideStore install, the Tailscale `/ember` phone connection, and the Settings
-  build card were verified during the 0.4.0 release (see the release checklist
-  and the `v0.4.0` GitHub release).
-- **Backend 0.5.0 deployed on 2026-11-27** with both volumes backed up before
-  and after; `GET /v1/health` returns `0.5.0` with the full commit SHA, live
-  playlist preview, lyrics and the library API were exercised against it.
-- **Cross-device acceptance was run by a human on 0.4.0**: queued playback,
-  playlist sync with conflicts, airplane-mode read-only state, Last.fm scrobble
-  counts, song radio, and lyrics tap-to-seek.
-- **Word-synced lyrics were confirmed good on the iPhone** (2026-11-25):
-  highlight/scroll behavior reads correctly on device.
-- **The container was exercised against live YouTube** (2026-11-25): the
-  deployed `ember-mobile-api:0.4.0` fetched a live YT Music playlist preview,
-  downloaded a valid 3.5 MB M4A from YouTube (repeat served from the audio
-  cache), and answered LRCLIB with synced word timings, logging method, path,
-  status and duration only.
-
-Still open:
-
-- **Offline downloads were device-verified on 2026-11-25** (build of 2026-11-25,
-  SHA-256 `8c1b9e34…`): download a playlist, airplane mode from a cold launch —
-  the app opens read-only and the downloaded playlist plays end to end. The
-  add-to-playlist sheet crash (nested sheets on iOS 26) was found and fixed in
-  the same device session.
-- The manual macOS workflow self-checks were reviewed from the real
-  2026-11-27 `v0.5.0` run: queue, audio cache, offline store, shared library,
-  Last.fm timing/outbox, AppModel cancellation and lyrics timing all reported
-  passed, and the packaged IPA's `EmberGitCommit` matched the dispatched ref.
-- On-device 0.5.0 offline session: the Now Playing elapsed slider stayed at
-  0:00 during playback and froze at the scrub-release point; seek, audio and
-  end-of-track kept working. `PlayerController` now reads the live playhead
-  (`AVPlayer.currentTime()`) for every tick and adds a 1 Hz wall-clock
-  fallback when `addPeriodicTimeObserver` stops delivering, so the timestamp,
-  duration correction, lyrics timing and Last.fm clock survive observer
-  failure. Verified fixed on device with the offline pass.
-- Background playback, lock-screen next/previous, and prefetch-while-locked
-  were not re-verified on 0.4.0 specifically.
-
-Do not treat static Xcode checks or backend tests as proof that the app compiles
-or that iPhone playback, queue continuation, or lyrics rendering work. The first
-real test must be a workflow build followed by a SideStore install.
+- There is no Swift compiler, Xcode, or macOS on this Linux host, so the iOS
+  targets and `tests/*.swift` self-checks were **not compiled or run**. The
+  unsigned IPA workflow must run before device testing.
+- No deployment, IPA install, live server call, or profile/user-data change was
+  made.
 
 ## Deliberately deferred
 
-Google account login, private playlist access, account/library sync, persistent
-queue state, Spicy Lyrics, Apple Music lyrics, public hosting, and any fake
-login screen. Search remains public-catalog only, and playlists remain
-public/unlisted only. Song radio, Last.fm reporting and offline playlist
-downloads shipped: radio and Last.fm in 0.4.0, offline downloads in 0.5.0
-(device-verified 2026-11-25). Requested next (2026-11-28): a playlist
-detail "Recommended" row — suggestions based on what is already in the
-playlist, with per-suggestion Add buttons and a Refresh action, desktop
-first; the backend's Last.fm recommendations query is the likely source.
+Provider sign-in, provider playlist import/bookmarks, private provider
+libraries, persistent local queue state, Spicy Lyrics, Apple Music lyrics,
+public hosting, and any fake login screen. Search covers only the server's
+local catalog, and playlists are Ember-owned records stored by the backend.
+Song radio, Last.fm reporting and offline playlist downloads remain available
+for local tracks.
 
 ## Offline playlist downloads (source, device-verified 2026-11-25)
 
 An Ember playlist can be downloaded for offline play from its detail screen's
-actions menu. Audio files go to `Application Support/Ember/Offline/{videoId}.m4a`
+actions menu. Audio files go to `Application Support/Ember/Offline/{trackId}.{ext}`
 (file-protected `completeUntilFirstUserAuthentication`, excluded from backups),
-with an `index.json` manifest of playlist → video IDs and the revision it was
-built from. Audio is keyed by video ID, so duplicate occurrences share one file
-and a revision bump never invalidates audio.
+where the extension comes from the served audio type (`m4a`, `mp3`, `flac`,
+`aac`, `wav`, `aiff`, or `ogg`). Audio is keyed by the 16-character local track
+ID, so duplicate occurrences share one file and a revision bump never
+invalidates audio.
 
 - The store is capped at **2 GiB**; a download that would exceed it stops and
   leaves a partial manifest, saying so. Pinned audio is never evicted; removing
   a download deletes only audio no other playlist still pins.
 - Downloads run sequentially, paced ~2 s apart, staying well under the server's
   60 requests/minute client limit; HTTP 429 backs off 30 s.
-- `updateManifest` runs when a downloaded playlist loads online: new video IDs
-  extend the manifest (marked incomplete until fetched), removed ones are
-  deleted, and the recorded revision advances.
+- `updateManifest` runs when a downloaded playlist loads online: new local track
+  IDs extend the manifest (marked incomplete until fetched), removed ones are
+  deleted, and the recorded revision advances. Unavailable legacy entries are
+  never downloaded and do not block the rest of the playlist.
 - Playback prefers an offline file and skips the server entirely; prefetch
   skips already-downloaded tracks; the streaming cache (`Caches/EmberAudio`,
   512 MiB LRU) protects pinned tracks from eviction.
@@ -418,7 +389,6 @@ mobile/
       Models/PlaybackQueue.swift
       Services/KeychainStore.swift
       Services/APIClient.swift
-      Services/PlaylistStore.swift
       Services/PlayerController.swift
       Services/AppModel.swift
       Services/LyricsTiming.swift
@@ -460,16 +430,16 @@ Local verification for these fixes: workflow YAML parses and the four AppModel-c
 Device regression check after rebuilding: interrupt a multi-page playlist load and confirm Play All/Shuffle remain disabled; fail a song download and use retry/queue/Next; pause or disconnect headphones during preparation and confirm it stays silent until Play.
 
 
-## iPhone shared playlists (0.3.0 source integration)
+## iPhone shared playlists
 
 The Library tab has an **Ember playlists** section. The same HTTPS server address
 and Keychain access key are reused; no provider login is added.
-Requires the laptop backend 0.3.0 routes. Older servers show an upgrade message.
+Requires the shared-library routes. Older servers show an upgrade message.
 
 - Create multiple Ember playlists; open one and Play All or tap an occurrence.
-- Long-press a search result or provider-playlist song and choose **Add to playlist**,
-  or use the plus button in Now Playing. Pick an existing playlist or create one
-  with the song. Adding the same song again creates a separate occurrence.
+- Long-press a local search result and choose **Add to playlist**, or use the
+  plus button in Now Playing. Pick an existing playlist or create one with the
+  song. Adding the same song again creates a separate occurrence.
 - In an Ember playlist, use **Edit** for removal/reordering and the actions menu for
   rename/delete. Deletion asks for confirmation because it affects every device.
 - Server acknowledgment is required before an edit counts as synced. A conflicting
@@ -501,6 +471,23 @@ The new macOS `SharedLibraryCheck.swift` uses URLProtocol fixtures to check auth
 routes, identical persisted retry payloads, duplicate IDs, conflicts and offline/server
 cache isolation. It has not been executed on Linux; SwiftUI rendering and compilation
 require Xcode/macOS.
+
+## Legacy shared playlists
+
+A playlist written by an older build may contain 11-character YouTube IDs.
+When the backend first reads such a playlist it matches each old entry against
+the local catalog using the stored title/artist/album metadata. Matches are
+rewritten in place transactionally after the schema-v2 upgrade and keep their
+occurrence UUID, order, name and playlist revision. Before that rewrite the
+backend creates `playlists.compat.<timestamp>.backup` beside the SQLite file.
+
+An unmatched entry is never deleted. It is marked `unavailable`, keeps its
+original raw track JSON in SQLite, and is returned with sanitized display
+metadata and no artwork URL. Clients show it as unavailable and exclude it
+from playback and offline downloads while still allowing it to be removed or
+reordered. One unmatched entry cannot make the playlist unreadable. If the
+backup cannot be written, the read fails with an actionable error and the
+original database is left unchanged.
 
 ### Last.fm
 

@@ -483,7 +483,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             return 405
         try:
             if self.command == "GET":
-                data = self.server.library.get(playlist_id) if playlist_id else self.server.library.list()
+                data = (
+                    self.server.library.get(playlist_id, self.server.local, self._request_base())
+                    if playlist_id else self.server.library.list()
+                )
                 status = 200
             else:
                 status, data = self.server.library.mutate(self.command, playlist_id, self._library_body())

@@ -199,6 +199,8 @@ struct SharedPlaylistDetailView: View {
 
     private var playlist: SharedPlaylist? { library.details[playlistID] }
     private var entries: [SharedPlaylistEntry] { playlist?.entries ?? [] }
+    private var playableEntries: [SharedPlaylistEntry] { entries.filter { !$0.unavailable } }
+    private var unavailableCount: Int { entries.count - playableEntries.count }
     private var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var visibleEntries: [(offset: Int, element: SharedPlaylistEntry)] {
         entries.enumerated().filter { $0.element.track.matchesPlaylistSearch(searchText) }
@@ -243,30 +245,57 @@ struct SharedPlaylistDetailView: View {
                 if let notice = offline.notice, offline.noticePlaylistID == playlistID {
                     Text(notice).font(.caption).foregroundStyle(EmberTheme.pinkSoft)
                 }
-                Button("Play all") { model.playAll(entries.map(\.track)) }.disabled(entries.isEmpty)
+                Button("Play all") { model.playAll(playableEntries.map(\.track)) }
+                    .disabled(playableEntries.isEmpty)
+                if unavailableCount > 0 {
+                    Label(
+                        "\(unavailableCount) song\(unavailableCount == 1 ? " is" : "s are") unavailable in the local catalog. It stays here until you remove it.",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(EmberTheme.pinkSoft)
+                }
                 if entries.isEmpty { Text("No songs yet. Add music from Search.").foregroundStyle(.secondary) }
             }
             Section("Songs") {
                 if isSearching && visibleEntries.isEmpty {
                     Text("No songs match “\(searchText)”.").foregroundStyle(.secondary)
                 }
-                ForEach(visibleEntries, id: \.element.id) { index, entry in
+                ForEach(visibleEntries, id: \.element.id) { _, entry in
                     Button {
-                        model.play(tracks: entries.map(\.track), startingAt: index)
+                        guard !entry.unavailable,
+                              let index = playableEntries.firstIndex(where: { $0.id == entry.id })
+                        else { return }
+                        model.play(tracks: playableEntries.map(\.track), startingAt: index)
                     } label: {
                         HStack(spacing: 12) {
                             ArtworkView(url: entry.track.artworkUrl, size: 44, corner: 8)
                             VStack(alignment: .leading) {
                                 Text(entry.track.title).lineLimit(1)
-                                Text(entry.track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(entry.unavailable
+                                    ? "\(entry.track.artist) · Unavailable"
+                                    : entry.track.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(entry.unavailable
+                                        ? EmberTheme.pinkSoft : EmberTheme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            if entry.unavailable {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .font(.caption)
+                                    .foregroundStyle(EmberTheme.pinkSoft)
                             }
                         }
                     }
+                    .opacity(entry.unavailable ? 0.72 : 1)
                     .contextMenu {
-                        SongRadioButton(track: entry.track)
-                        Button("Play next") { model.playNext(entry.track) }
-                        Button("Add to queue") { model.addToQueue(entry.track) }
-                        Button("Add to playlist") { addingTrack = entry.track }
+                        if !entry.unavailable {
+                            SongRadioButton(track: entry.track)
+                            Button("Play next") { model.playNext(entry.track) }
+                            Button("Add to queue") { model.addToQueue(entry.track) }
+                            Button("Add to playlist") { addingTrack = entry.track }
+                        }
                     }
                     .deleteDisabled(!editable)
                     .moveDisabled(!editable || isSearching)
