@@ -298,7 +298,7 @@ final class OfflineStore: ObservableObject {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil
         )) ?? []
-        for file where APIClient.audioFileExtensions.contains(file.pathExtension) {
+        for file in files where APIClient.audioFileExtensions.contains(file.pathExtension) {
             let id = file.deletingPathExtension().lastPathComponent
             if !pinned.contains(id) {
                 try? FileManager.default.removeItem(at: file)
