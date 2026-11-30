@@ -28,6 +28,7 @@ from bridge import (
     lyrics_for,
     normalize_lyrics_payload,
     request_track,
+    store_action,
     track_from_row,
 )
 
@@ -338,6 +339,274 @@ class CheckoutValidationTests(unittest.TestCase):
             result = self.run_bridge(d)
             # Past the checkout probe: the empty request fails as input, not setup.
             self.assertNotIn("does not contain", result.stderr)
+
+
+class StoreStubServer:
+    """Answers both the catalog search API and Ember's import route.
+
+    One loopback stand-in for the two services the store action talks to:
+    the public music catalog and the Ember server receiving uploads.
+    """
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _json(self, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                from urllib.parse import parse_qs, urlsplit
+
+                path = urlsplit(self.path).path
+                if path == "/search":
+                    self._json({"data": stub.search_rows})
+                elif path == "/search/album":
+                    self._json({"data": stub.album_rows})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                from urllib.parse import parse_qs, urlsplit
+
+                split = urlsplit(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                if split.path == "/v1/local/import":
+                    name = (parse_qs(split.query).get("name") or [""])[0]
+                    stub.imports.append((name, body))
+                    self._json(
+                        {
+                            "track": {
+                                "id": "abc1234567890abc",
+                                "title": name.rsplit(".", 1)[0],
+                                "artist": "Imported Artist",
+                                "album": "",
+                                "durationMs": 210000,
+                                "artworkUrl": "",
+                            },
+                            "existing": stub.existing,
+                        }
+                    )
+                else:
+                    self.send_error(404)
+
+        self.search_rows = []
+        self.album_rows = []
+        self.imports = []
+        self.existing = False
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class StoreBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.out = io.StringIO()
+        self.stub = StoreStubServer()
+        self.addCleanup(self.stub.close)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        config = self.home / "ember-player/rust-library"
+        config.mkdir(parents=True)
+        (config / "connection.json").write_text(
+            json.dumps(
+                {
+                    "server": f"http://127.0.0.1:{self.stub.port}",
+                    "key": "test-key-for-the-store-1234",
+                }
+            )
+        )
+        patcher = patch.dict(
+            os.environ,
+            {
+                "XDG_DATA_HOME": str(self.home),
+                "EMBER_DEEZER_API": f"http://127.0.0.1:{self.stub.port}",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_rip(self, exit_code=0, files=None):
+        """A stand-in for streamrip: writes the named files into --folder."""
+        script = self.home / "fake-rip"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "folder = pathlib.Path(args[args.index('--folder') + 1])\n"
+            "folder.mkdir(parents=True, exist_ok=True)\n"
+            "for name, body in json.loads(os.environ.get('FAKE_RIP_FILES', '{}')).items():\n"
+            "    (folder / name).write_text(body)\n"
+            f"sys.exit({exit_code})\n"
+        )
+        script.chmod(0o755)
+        self.stub.imports.clear()
+        with patch.dict(
+            os.environ,
+            {
+                "EMBER_RIP_BIN": str(script),
+                "FAKE_RIP_FILES": json.dumps(files or {"01. Artist - Title.flac": "fake audio"}),
+            },
+        ):
+            yield
+
+    def envelope(self):
+        return json.loads(self.out.getvalue())
+
+    def run_action(self, command):
+        self.out = io.StringIO()
+        store_action(command, self.out)
+        return self.envelope()
+
+    def test_search_returns_shaped_hits(self):
+        self.stub.search_rows = [
+            {
+                "id": 3135556,
+                "title": "Awake",
+                "artist": {"name": "Tycho"},
+                "album": {"name": "Awake", "cover_medium": "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg"},
+                "duration": 284,
+            },
+            # Hostile rows are dropped, never crash the search.
+            {"id": "not-a-number", "title": "Bad"},
+            {"id": 5, "title": "Also Bad", "artist": "a string, not an object"},
+            {"id": 7, "title": 42, "artist": {"name": "Bad"}},
+        ]
+        self.stub.album_rows = [
+            {
+                "id": 99,
+                "title": "Dive",
+                "artist": {"name": "Tycho"},
+                "cover_medium": "https://example.com/cover.jpg",
+            }
+        ]
+        envelope = self.run_action({"op": "search", "query": "tycho"})
+        self.assertTrue(envelope["ok"])
+        hits = envelope["data"]["hits"]
+        self.assertEqual(len(hits), 2)
+        track = hits[0]
+        self.assertEqual(track["id"], "3135556")
+        self.assertEqual(track["kind"], "track")
+        self.assertEqual(track["title"], "Awake")
+        self.assertEqual(track["artist"], "Tycho")
+        self.assertEqual(track["album"], "Awake")
+        self.assertEqual(track["durationMs"], 284000)
+        self.assertIn("e-cdns-images.dzcdn.net", track["artworkUrl"])
+        album = hits[1]
+        self.assertEqual(album["kind"], "album")
+        # A cover on the wrong host is not a safe artwork URL.
+        self.assertIsNone(album["artworkUrl"])
+
+    def test_search_requires_a_query(self):
+        for query in (None, 5, "", "   ", "x" * 201, "bad\x01query"):
+            with self.subTest(query=query):
+                with self.assertRaises(RequestError):
+                    store_action({"op": "search", "query": query}, io.StringIO())
+
+    def test_search_refuses_invalid_catalog_data(self):
+        self.stub.search_rows = {"data": "a hostile string"}
+        with self.assertRaises(RuntimeError):
+            store_action({"op": "search", "query": "anything"}, io.StringIO())
+
+    def test_download_adds_files_to_the_library(self):
+        self.stub.existing = False
+        files = {
+            "01. Tycho - Awake.flac": "first bytes",
+            "02. Tycho - Dive.flac": "second bytes",
+        }
+        for _ in self.fake_rip(files=files):
+            envelope = self.run_action(
+                {
+                    "op": "download",
+                    "items": [{"kind": "album", "id": "99", "title": "Dive", "artist": "Tycho"}],
+                }
+            )
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(len(envelope["data"]["added"]), 2)
+        self.assertEqual(envelope["data"]["existing"], [])
+        self.assertEqual(envelope["data"]["failed"], [])
+        sent = dict(self.stub.imports)
+        self.assertEqual(set(sent), set(files))
+        self.assertEqual(sent["01. Tycho - Awake.flac"], b"first bytes")
+        self.assertEqual(sent["02. Tycho - Dive.flac"], b"second bytes")
+
+    def test_download_reuploading_content_is_reported_as_existing(self):
+        self.stub.existing = True
+        for _ in self.fake_rip(files={"01. Tycho - Awake.flac": "same bytes"}):
+            envelope = self.run_action(
+                {"op": "download", "items": [{"kind": "track", "id": "3135556"}]}
+            )
+        self.assertEqual(envelope["data"]["added"], [])
+        self.assertEqual(len(envelope["data"]["existing"]), 1)
+
+    def test_download_reports_rip_failures_per_item(self):
+        for _ in self.fake_rip(exit_code=1):
+            envelope = self.run_action(
+                {
+                    "op": "download",
+                    "items": [
+                        {"kind": "track", "id": "1"},
+                        {"kind": "track", "id": "2"},
+                    ],
+                }
+            )
+        self.assertEqual(envelope["data"]["added"], [])
+        self.assertEqual(len(envelope["data"]["failed"]), 2)
+        for failure in envelope["data"]["failed"]:
+            self.assertIn("streamrip", failure["message"])
+
+    def test_download_without_streamrip_fails_each_item(self):
+        with patch.dict(os.environ, {"EMBER_RIP_BIN": "/no/such/rip"}):
+            envelope = self.run_action(
+                {"op": "download", "items": [{"kind": "track", "id": "1"}]}
+            )
+        self.assertEqual(envelope["data"]["failed"][0]["message"],
+                         "streamrip is not available on this machine.")
+
+    def test_download_validates_the_item_list(self):
+        cases = [
+            None,
+            [],
+            [{}],
+            [{"kind": "podcast", "id": "1"}],
+            [{"kind": "track", "id": "../etc"}],
+            [{"kind": "track", "id": "12345678901234567890"}],
+            [{"kind": "track"}],
+        ]
+        for items in cases:
+            with self.subTest(items=items):
+                with self.assertRaises(RequestError):
+                    store_action({"op": "download", "items": items}, io.StringIO())
+        with self.assertRaises(RequestError):
+            store_action(
+                {"op": "download", "items": [{"kind": "track", "id": "1"}] * 21},
+                io.StringIO(),
+            )
+
+    def test_unknown_operations_are_refused(self):
+        for command in (None, {}, {"op": "purchase"}):
+            with self.subTest(command=command):
+                with self.assertRaises(RequestError):
+                    store_action(command, io.StringIO())
 
 
 if __name__ == "__main__":

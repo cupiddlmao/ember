@@ -261,6 +261,55 @@ class LibraryCatalog:
             self._scanned_at = time.time()
         return len(found)
 
+    def _entry(self, path: Path, relative: Path) -> TrackEntry:
+        size = path.stat().st_size
+        entry_id = track_id(path, size)
+        tags, duration_ms, art = read_tags(path)
+        artist, fallback_title, fallback_no = parse_filename(path.stem)
+        title = _first(tags, "title") or fallback_title or path.stem
+        artist = _first(tags, "artist") or artist or "Unknown Artist"
+        album = _first(tags, "album")
+        number = _track_number(_first(tags, "tracknumber")) or fallback_no
+        return TrackEntry(
+            id=entry_id,
+            title=title[:300],
+            artist=artist[:300],
+            album=album[:300],
+            track_no=number,
+            duration_ms=duration_ms,
+            size=size,
+            format=AUDIO_EXTENSIONS[path.suffix.lower()],
+            has_art=art,
+            path=str(relative),
+        )
+
+    def add_file(self, path: Path) -> tuple[TrackEntry, bool]:
+        """Register one file that just appeared under the root.
+
+        The file is parsed exactly like a scan would; anything mutagen
+        cannot read as playable audio is refused, so the catalog never
+        holds a broken entry. Identical content already cataloged wins:
+        the existing entry is returned with created=False and the caller
+        can drop its copy, which makes a repeated download a no-op.
+        """
+        path = Path(path)
+        relative = path.relative_to(self.root)
+        if any(
+            part.startswith(".") or part in SKIPPED_DIRS for part in relative.parts
+        ):
+            raise ValueError("The file is not inside the library.")
+        if path.suffix.lower() not in AUDIO_EXTENSIONS:
+            raise ValueError("Not an audio file.")
+        entry = self._entry(path, relative)
+        if entry.duration_ms <= 0:
+            raise ValueError("The file is not playable audio.")
+        with self._lock:
+            existing = self._tracks.get(entry.id)
+            if existing is not None:
+                return existing, False
+            self._tracks[entry.id] = entry
+        return entry, True
+
     def _scan(self) -> dict[str, TrackEntry]:
         found: dict[str, TrackEntry] = {}
         if not self.root.is_dir():
@@ -278,28 +327,10 @@ class LibraryCatalog:
                     continue
                 if path.suffix.lower() not in AUDIO_EXTENSIONS:
                     continue
-                size = path.stat().st_size
-                entry_id = track_id(path, size)
-                if entry_id in found:
+                entry = self._entry(path, relative)
+                if entry.id in found:
                     continue
-                tags, duration_ms, art = read_tags(path)
-                artist, fallback_title, fallback_no = parse_filename(path.stem)
-                title = _first(tags, "title") or fallback_title or path.stem
-                artist = _first(tags, "artist") or artist or "Unknown Artist"
-                album = _first(tags, "album")
-                number = _track_number(_first(tags, "tracknumber")) or fallback_no
-                found[entry_id] = TrackEntry(
-                    id=entry_id,
-                    title=title[:300],
-                    artist=artist[:300],
-                    album=album[:300],
-                    track_no=number,
-                    duration_ms=duration_ms,
-                    size=size,
-                    format=AUDIO_EXTENSIONS[path.suffix.lower()],
-                    has_art=art,
-                    path=str(relative),
-                )
+                found[entry.id] = entry
             except OSError as error:
                 logger.warning("Skipping unreadable %s (%s)", path, type(error).__name__)
         return found

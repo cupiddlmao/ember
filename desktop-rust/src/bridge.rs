@@ -83,6 +83,8 @@ pub enum JobKind {
     Recommendations,
     LastFm,
     CsvImport,
+    StoreSearch,
+    StoreDownload,
 }
 
 #[derive(Debug)]
@@ -98,6 +100,8 @@ pub enum BridgePayload {
         messages: Vec<String>,
         playlist: Option<Value>,
     },
+    StoreSearch(crate::store::StoreSearchData),
+    StoreDownload(crate::store::StoreReceipt),
 }
 
 #[derive(Debug)]
@@ -241,6 +245,9 @@ enum Request<'a> {
         command: &'a Value,
     },
     CsvImport {
+        command: &'a Value,
+    },
+    Store {
         command: &'a Value,
     },
 }
@@ -585,6 +592,7 @@ enum QueuedRequest {
     Library(Value),
     LastFm(Value),
     CsvImport(Value),
+    Store(Value),
 }
 
 impl QueuedRequest {
@@ -598,6 +606,7 @@ impl QueuedRequest {
             Self::Library(command) => encode_request(&Request::Library { command }),
             Self::LastFm(command) => encode_request(&Request::LastFm { command }),
             Self::CsvImport(command) => encode_request(&Request::CsvImport { command }),
+            Self::Store(command) => encode_request(&Request::Store { command }),
         }
     }
 }
@@ -668,6 +677,8 @@ impl Worker {
             JobKind::Recommendations => "ember-bridge-recommendations",
             JobKind::LastFm => "ember-bridge-lastfm",
             JobKind::CsvImport => "ember-bridge-csv-import",
+            JobKind::StoreSearch => "ember-bridge-store-search",
+            JobKind::StoreDownload => "ember-bridge-store-download",
         };
         thread::Builder::new()
             .name(name.to_owned())
@@ -739,6 +750,10 @@ fn worker_loop(
                     } else if kind == JobKind::CsvImport {
                         // A large import uploads and verifies against the tailnet.
                         Duration::from_secs(300)
+                    } else if kind == JobKind::StoreDownload {
+                        // One downloaded recording: streamrip runs, then the
+                        // file uploads to the shared library.
+                        Duration::from_secs(600)
                     } else {
                         BRIDGE_TIMEOUT
                     },
@@ -817,6 +832,26 @@ fn worker_loop(
                         playlist: data.get("playlist").cloned(),
                     })
                 }),
+                JobKind::StoreSearch => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    crate::store::StoreSearchData::parse(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())
+                    .map(BridgePayload::StoreSearch)
+                }),
+                JobKind::StoreDownload => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    crate::store::StoreReceipt::parse(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())
+                    .map(BridgePayload::StoreDownload)
+                }),
             });
 
         let _ = tx.send(JobResult {
@@ -836,6 +871,8 @@ pub struct BridgeService {
     recommendations: WorkerControl,
     lastfm: WorkerControl,
     csv_import: WorkerControl,
+    store_search: WorkerControl,
+    store_download: WorkerControl,
     shutdown: Arc<AtomicBool>,
     next_sequence: AtomicU64,
 }
@@ -944,7 +981,12 @@ impl BridgeService {
                 return Err(error);
             }
         };
-        let csv_import = match Worker::spawn(config, JobKind::CsvImport, tx, Arc::clone(&shutdown)) {
+        let csv_import = match Worker::spawn(
+            config.clone(),
+            JobKind::CsvImport,
+            tx.clone(),
+            Arc::clone(&shutdown),
+        ) {
             Ok(worker) => worker,
             Err(error) => {
                 shutdown.store(true, Ordering::SeqCst);
@@ -958,6 +1000,49 @@ impl BridgeService {
                 return Err(error);
             }
         };
+        // Store search and download run apart from everything else: a long
+        // download must never cancel the search the user just typed.
+        let store_search = match Worker::spawn(
+            config.clone(),
+            JobKind::StoreSearch,
+            tx.clone(),
+            Arc::clone(&shutdown),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                lastfm.cancel();
+                csv_import.cancel();
+                return Err(error);
+            }
+        };
+        let store_download = match Worker::spawn(
+            config,
+            JobKind::StoreDownload,
+            tx,
+            Arc::clone(&shutdown),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                lastfm.cancel();
+                csv_import.cancel();
+                store_search.cancel();
+                return Err(error);
+            }
+        };
         Ok(Self {
             search,
             resolve,
@@ -967,6 +1052,8 @@ impl BridgeService {
             recommendations,
             lastfm,
             csv_import,
+            store_search,
+            store_download,
             shutdown,
             next_sequence: AtomicU64::new(0),
         })
@@ -1074,6 +1161,37 @@ impl BridgeService {
         Ok(seq)
     }
 
+    /// Search the public music catalog for songs and albums.
+    pub fn submit_store_search(&self, query: &str) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.store_search.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Store(
+                serde_json::json!({"op": "search", "query": query}),
+            ),
+        });
+        Ok(seq)
+    }
+
+    /// Download one store item and add its files to the shared library.
+    ///
+    /// Callers submit items one at a time: each submission replaces whatever
+    /// the download worker is running, so a queue is driven from the UI.
+    pub fn submit_store_download(&self, items: Value) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.store_download.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Store(serde_json::json!({"op": "download", "items": items})),
+        });
+        Ok(seq)
+    }
+
     pub fn cache_track(&self, track: &Track) {
         if !self.shutdown.load(Ordering::SeqCst) && crate::cache::enabled() {
             self.cache.submit(QueuedJob {
@@ -1115,6 +1233,8 @@ impl BridgeService {
         self.library.cancel();
         self.recommendations.cancel();
         self.lastfm.cancel();
+        self.store_search.cancel();
+        self.store_download.cancel();
     }
 
     fn next(&self) -> u64 {

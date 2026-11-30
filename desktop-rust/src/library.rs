@@ -366,6 +366,8 @@ fn spoken_length(total_ms: u64) -> String {
 
 pub enum Action {
     Request(Value),
+    /// Search the music store or download chosen hits to the shared library.
+    Store(Value),
     /// Fetch suggestions for one playlist on the separate bridge worker.
     Recommendations(String),
     OpenPlaylist(String),
@@ -404,6 +406,7 @@ pub struct LibraryPane {
     playlist_tracks: Rc<Vec<Track>>,
     popup: Option<(gtk4::Window, gtk4::Label)>,
     import_dialog: Option<Rc<ImportDialogState>>,
+    store_dialog: Option<Rc<StoreDialogState>>,
     cover_art: HashMap<String, Vec<String>>,
     tint_token: u64,
     tint_provider: gtk4::CssProvider,
@@ -413,6 +416,16 @@ struct ImportDialogState {
     status: glib::WeakRef<gtk4::Label>,
     save: glib::WeakRef<gtk4::Button>,
     paths: Rc<RefCell<Option<String>>>,
+}
+
+struct StoreDialogState {
+    status: glib::WeakRef<gtk4::Label>,
+    rows: glib::WeakRef<gtk4::Box>,
+    download: glib::WeakRef<gtk4::Button>,
+    /// The catalog hits behind the check marks in the rows list.
+    hits: Rc<RefCell<Vec<(crate::store::StoreHit, bool)>>>,
+    /// The last download summary, kept through a library refresh.
+    message: RefCell<String>,
 }
 
 /// One file dialog per import input. Picking a file records its full path
@@ -1341,11 +1354,15 @@ impl LibraryPane {
         let import_button = action_button("document-open-symbolic", "Import from CSV");
         import_button.add_css_class("sidebar-add");
         import_button.set_valign(gtk4::Align::Center);
+        let store_button = action_button("download-symbolic", "Get music");
+        store_button.add_css_class("sidebar-add");
+        store_button.set_valign(gtk4::Align::Center);
         let add = action_button("list-add-symbolic", "New playlist");
         add.add_css_class("sidebar-add");
         add.set_valign(gtk4::Align::Center);
         sidebar_header.append(&playlist_title);
         sidebar_header.append(&import_button);
+        sidebar_header.append(&store_button);
         sidebar_header.append(&add);
         sidebar.append(&sidebar_header);
         let sidebar_scroll = gtk4::ScrolledWindow::new();
@@ -1414,6 +1431,7 @@ impl LibraryPane {
             playlist_tracks: Rc::new(Vec::new()),
             popup: None,
             import_dialog: None,
+            store_dialog: None,
             cover_art: HashMap::new(),
             tint_token: 0,
             tint_provider,
@@ -1478,6 +1496,12 @@ impl LibraryPane {
         import_button.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
                 Self::open_import(&p);
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        store_button.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                Self::open_store(&p);
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -1614,6 +1638,15 @@ impl LibraryPane {
                 } else {
                     "Saved.".into()
                 };
+                status.set_text(&message);
+            }
+            // The store dialog keeps its download summary through the
+            // refresh that follows it.
+            if let Some(dialog) = &p.store_dialog
+                && let Some(status) = dialog.status.upgrade()
+                && let Ok(message) = dialog.message.try_borrow()
+                && !message.is_empty()
+            {
                 status.set_text(&message);
             }
             (p.pending.take(), rebuild)
@@ -2702,6 +2735,314 @@ impl LibraryPane {
         p.popup = Some((window.clone(), status));
         drop(p);
         window.present();
+    }
+
+    /// Sends one store command to the app's bridge routing.
+    fn store_command(pane: &Rc<RefCell<Self>>, command: Value) {
+        if let Ok(p) = pane.try_borrow() {
+            let _ = p.tx.send(Action::Store(command));
+        }
+    }
+
+    fn open_store(pane: &Rc<RefCell<Self>>) -> bool {
+        let mut p = pane.borrow_mut();
+        if let Some((window, _)) = &p.popup {
+            window.present();
+            return true;
+        }
+        let window = dialog_window(&p.parent, "Get music", 560);
+        close_on_escape(&window);
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        content.set_margin_top(22);
+        content.set_margin_bottom(18);
+        content.set_margin_start(22);
+        content.set_margin_end(22);
+        content.append(&label("Get music", "dialog-title"));
+        let intro = label(
+            "Search for a song or album, then add it to your shared library.",
+            "dialog-copy",
+        );
+        intro.set_wrap(true);
+        content.append(&intro);
+
+        let entry = gtk4::Entry::new();
+        entry.set_placeholder_text(Some("Song or artist"));
+        entry.set_max_length(200);
+        entry.add_css_class("library-entry");
+        let search = button("Search");
+        search.add_css_class("accent");
+        search.add_css_class("library-play");
+        {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            entry.set_hexpand(true);
+            row.append(&entry);
+            row.append(&search);
+            content.append(&row);
+        }
+
+        let rows = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let scroll = gtk4::ScrolledWindow::new();
+        scroll.set_min_content_height(220);
+        scroll.set_max_content_height(320);
+        scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        scroll.set_child(Some(&rows));
+        content.append(&scroll);
+
+        let status = label("", "dialog-copy");
+        status.set_wrap(true);
+        content.append(&status);
+
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        footer.set_halign(gtk4::Align::End);
+        let weak = Rc::downgrade(pane);
+        let cancel = close_button("Cancel", &window, move || {
+            if let Some(p) = weak.upgrade()
+                && let Ok(mut p) = p.try_borrow_mut()
+            {
+                p.popup = None;
+                p.store_dialog = None;
+            }
+        });
+        cancel.add_css_class("library-secondary");
+        let download = button("Add to Library");
+        download.add_css_class("accent");
+        download.add_css_class("library-play");
+        download.set_sensitive(false);
+        footer.append(&cancel);
+        footer.append(&download);
+        content.append(&footer);
+        window.set_child(Some(&content));
+
+        let state = Rc::new(StoreDialogState {
+            status: status.downgrade(),
+            rows: rows.downgrade(),
+            download: download.downgrade(),
+            hits: Rc::new(RefCell::new(Vec::new())),
+            message: RefCell::new(String::new()),
+        });
+
+        let weak = Rc::downgrade(pane);
+        let entry_search = entry.clone();
+        search.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                Self::store_search(&p, &entry_search);
+            }
+        });
+        let weak = Rc::downgrade(pane);
+        let entry_enter = entry.clone();
+        entry.connect_activate(move |_| {
+            if let Some(p) = weak.upgrade() {
+                Self::store_search(&p, &entry_enter);
+            }
+        });
+        let weak = Rc::downgrade(pane);
+        let dialog_ref = Rc::clone(&state);
+        download.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                Self::store_submit_download(&p, &dialog_ref);
+            }
+        });
+
+        let weak = Rc::downgrade(pane);
+        window.connect_close_request(move |_| {
+            if let Some(p) = weak.upgrade()
+                && let Ok(mut p) = p.try_borrow_mut()
+            {
+                p.popup = None;
+                p.store_dialog = None;
+            }
+            glib::Propagation::Proceed
+        });
+        p.popup = Some((window.clone(), status));
+        p.store_dialog = Some(state);
+        drop(p);
+        window.present();
+        true
+    }
+
+    fn store_search(pane: &Rc<RefCell<Self>>, entry: &gtk4::Entry) {
+        let query = entry.text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(dialog) = pane.borrow().store_dialog.clone()
+            && let Some(status) = dialog.status.upgrade()
+        {
+            status.set_text("Searching the music catalog…");
+        }
+        Self::store_command(pane, json!({"op": "search", "query": query}));
+    }
+
+    /// Renders catalog hits as checkable rows; an error becomes the status.
+    pub fn store_search_result(
+        pane: &Rc<RefCell<Self>>,
+        result: Result<crate::store::StoreSearchData, String>,
+    ) {
+        let Some(dialog) = pane.borrow().store_dialog.clone() else {
+            return;
+        };
+        if let Some(rows) = dialog.rows.upgrade() {
+            clear(&rows);
+        }
+        let hits = match result {
+            Ok(data) => data.hits,
+            Err(message) => {
+                *dialog.hits.borrow_mut() = Vec::new();
+                if let Some(status) = dialog.status.upgrade() {
+                    status.set_text(&message);
+                }
+                if let Some(download) = dialog.download.upgrade() {
+                    download.set_sensitive(false);
+                }
+                return;
+            }
+        };
+        *dialog.hits.borrow_mut() =
+            hits.iter().cloned().map(|hit| (hit, false)).collect();
+        let rows = dialog.rows.upgrade();
+        let download = dialog.download.upgrade();
+        if let (Some(rows), Some(download)) = (rows, download) {
+            for (index, hit) in hits.iter().enumerate() {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                let check = gtk4::CheckButton::new();
+                check.set_valign(gtk4::Align::Center);
+                row.append(&check);
+                let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                text.set_hexpand(true);
+                let title = label(&hit.title, "");
+                ellipsized(&title, 42);
+                text.append(&title);
+                let mut subtitle = hit.artist.clone();
+                if !hit.album.is_empty() {
+                    subtitle.push_str(" \u{2022} ");
+                    subtitle.push_str(&hit.album);
+                }
+                if hit.kind == crate::store::StoreKind::Album {
+                    subtitle.push_str(" \u{2022} Album");
+                }
+                let sub = label(&subtitle, "dialog-copy");
+                ellipsized(&sub, 52);
+                text.append(&sub);
+                row.append(&text);
+                if hit.duration_ms > 0 {
+                    let seconds = hit.duration_ms / 1000;
+                    let duration = label(
+                        &format!("{}:{:02}", seconds / 60, seconds % 60),
+                        "dialog-copy",
+                    );
+                    duration.set_valign(gtk4::Align::Center);
+                    row.append(&duration);
+                }
+                let dialog_ref = Rc::clone(&dialog);
+                let download_ref = download.downgrade();
+                check.connect_toggled(move |button| {
+                    let any = {
+                        let mut hits = dialog_ref.hits.borrow_mut();
+                        if let Some(entry) = hits.get_mut(index) {
+                            entry.1 = button.is_active();
+                        }
+                        hits.iter().any(|(_, chosen)| *chosen)
+                    };
+                    if let Some(download) = download_ref.upgrade() {
+                        download.set_sensitive(any);
+                    }
+                });
+                rows.append(&row);
+            }
+        }
+        if let Some(status) = dialog.status.upgrade() {
+            status.set_text(&if hits.is_empty() {
+                "No matches. Try another search.".to_owned()
+            } else {
+                format!("{} result(s). Choose what to add.", hits.len())
+            });
+        }
+        *dialog.message.borrow_mut() = String::new();
+    }
+
+    fn store_submit_download(pane: &Rc<RefCell<Self>>, dialog: &Rc<StoreDialogState>) {
+        let items: Vec<Value> = dialog
+            .hits
+            .borrow()
+            .iter()
+            .filter_map(|(hit, chosen)| {
+                chosen.then(|| {
+                    json!({
+                        "kind": match hit.kind {
+                            crate::store::StoreKind::Track => "track",
+                            crate::store::StoreKind::Album => "album",
+                        },
+                        "id": hit.id.clone(),
+                        "title": hit.title.clone(),
+                        "artist": hit.artist.clone(),
+                    })
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        *dialog.message.borrow_mut() = String::new();
+        if let Some(status) = dialog.status.upgrade() {
+            status.set_text(&format!("Adding {} item(s) to your library\u{2026}", items.len()));
+        }
+        if let Some(download) = dialog.download.upgrade() {
+            download.set_sensitive(false);
+        }
+        Self::store_command(pane, json!({"op": "download", "items": items}));
+    }
+
+    /// One progress line while a download queue runs.
+    pub fn store_progress(pane: &Rc<RefCell<Self>>, message: &str) {
+        if let Some(dialog) = pane.borrow().store_dialog.clone()
+            && let Some(status) = dialog.status.upgrade()
+        {
+            status.set_text(message);
+        }
+    }
+
+    /// Shows the download summary and refreshes the library so the new
+    /// recordings appear in playlists and suggestions.
+    pub fn store_download_result(
+        pane: &Rc<RefCell<Self>>,
+        receipt: crate::store::StoreReceipt,
+    ) {
+        let mut parts = Vec::new();
+        if !receipt.added.is_empty() {
+            parts.push(format!("Added {} to your library.", receipt.added.len()));
+        }
+        if !receipt.existing.is_empty() {
+            parts.push(format!(
+                "{} already in your library.",
+                receipt.existing.len()
+            ));
+        }
+        if let Some(failure) = receipt.failed.first() {
+            let who = if failure.item.is_empty() {
+                "One item"
+            } else {
+                failure.item.as_str()
+            };
+            let mut message = format!("{}: {}", who, failure.message);
+            if receipt.failed.len() > 1 {
+                message.push_str(&format!(" (and {} more)", receipt.failed.len() - 1));
+            }
+            parts.push(message);
+        }
+        let message = if parts.is_empty() {
+            "Nothing was added.".to_owned()
+        } else {
+            parts.join("  ")
+        };
+        Self::request(pane, json!({"operation": "refresh"}));
+        if let Some(dialog) = pane.borrow().store_dialog.clone() {
+            *dialog.message.borrow_mut() = message.clone();
+            let any = dialog.hits.borrow().iter().any(|(_, chosen)| *chosen);
+            if let Some(download) = dialog.download.upgrade() {
+                download.set_sensitive(any);
+            }
+        }
+        Self::store_progress(pane, &message);
     }
 
     fn open_import(pane: &Rc<RefCell<Self>>) -> bool {
