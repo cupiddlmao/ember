@@ -104,6 +104,22 @@ struct SharedLibraryCheck {
         assert(accented.matchesPlaylistSearch("translating"))
         assert(accented.matchesPlaylistSearch("  "))
         assert(!accented.matchesPlaylistSearch("missing"))
+        // ReplayGain measurements ride on the rows and normalize playback:
+        // the gain is applied, and a positive gain can never clip the peak.
+        let plain = Track(id: "d0d0d0d0d0d0d0d0", title: "Plain", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        assert(plain.gainMultiplier == 1)
+        let measured = Track(id: "d0d0d0d0d0d0d0d0", title: "Quiet", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil, gainDb: -6.5, peak: 0.82)
+        assert(abs(measured.gainMultiplier - pow(10, -6.5 / 20)) < 1e-9)
+        let clipped = Track(id: "d0d0d0d0d0d0d0d0", title: "Loud", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil, gainDb: 6.0, peak: 0.9)
+        assert(abs(clipped.gainMultiplier - 1 / 0.9) < 1e-9)
+        let decoded = try JSONDecoder().decode(
+            Track.self,
+            from: Data(#"{"id":"d0d0d0d0d0d0d0d0","title":"T","artist":"A","album":"","durationMs":1000,"artworkUrl":null,"gainDb":-6.5,"peak":0.82}"#.utf8))
+        assert(decoded.gainDb == -6.5 && decoded.peak == 0.82)
+        let unmeasured = try JSONDecoder().decode(
+            Track.self,
+            from: Data(#"{"id":"d0d0d0d0d0d0d0d0","title":"T","artist":"A","album":"","durationMs":1000,"artworkUrl":null}"#.utf8))
+        assert(unmeasured.gainDb == nil && unmeasured.gainMultiplier == 1)
         let searchEntries = [SharedPlaylistEntry(track: track), SharedPlaylistEntry(track: accented), SharedPlaylistEntry(track: accented)]
         let matches = searchEntries.enumerated().filter { $0.element.track.matchesPlaylistSearch("elan") }
         assert(matches.map(\.offset) == [1, 2])

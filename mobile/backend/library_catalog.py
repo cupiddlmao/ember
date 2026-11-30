@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
+import math
 import re
 import threading
 import time
@@ -42,6 +44,8 @@ AUDIO_EXTENSIONS = {
 
 # Directory names that are never music, whatever their contents.
 SKIPPED_DIRS = {"lost+found", "__pycache__"}
+
+REPLAYGAIN_SIDECAR = ".replaygain.json"
 
 _HASH_WINDOW = 64 * 1024
 
@@ -117,6 +121,10 @@ class TrackEntry:
     format: str
     has_art: bool
     path: str  # relative to the library root
+    gain_db: float | None = None
+    peak: float | None = None
+    album_gain_db: float | None = None
+    album_peak: float | None = None
 
     def as_dict(self, artwork_route: str | None = None) -> dict:
         row = {
@@ -128,6 +136,10 @@ class TrackEntry:
             "size": self.size,
             "format": self.format,
             "path": self.path,
+            "gainDb": self.gain_db,
+            "peak": self.peak,
+            "albumGainDb": self.album_gain_db,
+            "albumPeak": self.album_peak,
         }
         if artwork_route:
             row["artworkUrl"] = (
@@ -248,6 +260,7 @@ class LibraryCatalog:
         self.root = Path(root)
         self._lock = threading.Lock()
         self._tracks: dict[str, TrackEntry] = {}
+        self._gains: dict[str, dict] = {}
         self._scanned_at: float | None = None
 
     @property
@@ -255,6 +268,7 @@ class LibraryCatalog:
         return self._scanned_at
 
     def refresh(self) -> int:
+        self._gains = self._load_gains()
         found = self._scan()
         with self._lock:
             self._tracks = found
@@ -270,6 +284,7 @@ class LibraryCatalog:
         artist = _first(tags, "artist") or artist or "Unknown Artist"
         album = _first(tags, "album")
         number = _track_number(_first(tags, "tracknumber")) or fallback_no
+        gain = self._gains.get(entry_id, {})
         return TrackEntry(
             id=entry_id,
             title=title[:300],
@@ -281,7 +296,48 @@ class LibraryCatalog:
             format=AUDIO_EXTENSIONS[path.suffix.lower()],
             has_art=art,
             path=str(relative),
+            gain_db=gain.get("gain_db"),
+            peak=gain.get("peak"),
+            album_gain_db=gain.get("album_gain_db"),
+            album_peak=gain.get("album_peak"),
         )
+
+    def _load_gains(self) -> dict[str, dict]:
+        """ReplayGain measurements from the scan sidecar.
+
+        The values live outside the audio files on purpose: tagging the
+        files would change the content-hash ids the playlists are built
+        on. tools/replaygain_scan.py writes the sidecar; rows that fail
+        the sanity bounds are dropped rather than trusted.
+        """
+        try:
+            data = json.loads((self.root / REPLAYGAIN_SIDECAR).read_text())
+        except (OSError, ValueError):
+            return {}
+        tracks = data.get("tracks") if isinstance(data, dict) else None
+        if not isinstance(tracks, dict):
+            return {}
+        clean: dict[str, dict] = {}
+        for track_id_, values in tracks.items():
+            if not isinstance(values, dict):
+                continue
+            row = {}
+            for key, low, high in (
+                ("gain_db", -60.0, 60.0),
+                ("peak", 0.0, 4.0),
+                ("album_gain_db", -60.0, 60.0),
+                ("album_peak", 0.0, 4.0),
+            ):
+                value = values.get(key)
+                if (
+                    isinstance(value, (int, float))
+                    and math.isfinite(value)
+                    and low <= value <= high
+                ):
+                    row[key] = float(value)
+            if row:
+                clean[str(track_id_)] = row
+        return clean
 
     def add_file(self, path: Path) -> tuple[TrackEntry, bool]:
         """Register one file that just appeared under the root.

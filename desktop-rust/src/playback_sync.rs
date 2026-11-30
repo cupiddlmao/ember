@@ -204,6 +204,8 @@ impl TransferTrack {
             album: String::new(),
             duration_ms: self.duration_ms.unwrap_or(0),
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         }
     }
 }
@@ -1019,6 +1021,8 @@ mod tests {
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         }
     }
 

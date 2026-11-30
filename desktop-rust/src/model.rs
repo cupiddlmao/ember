@@ -5,7 +5,7 @@ pub const MAX_SEARCH_TRACKS: usize = 20;
 pub const TRACK_ID_CHARS: usize = 16;
 pub const MAX_URL_CHARS: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
     pub id: String,
@@ -15,6 +15,10 @@ pub struct Track {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<f64>,
 }
 
 impl Track {
@@ -45,7 +49,33 @@ impl Track {
             }
             self.artwork_url = Some(url.to_owned());
         }
+        if let Some(gain_db) = self.gain_db {
+            if !gain_db.is_finite() || !(-60.0..=60.0).contains(&gain_db) {
+                return Err(MetadataError("invalid recording gain"));
+            }
+        }
+        if let Some(peak) = self.peak {
+            if !peak.is_finite() || !(0.0..=4.0).contains(&peak) {
+                return Err(MetadataError("invalid recording peak"));
+            }
+        }
         Ok(self)
+    }
+
+    /// The linear amplitude that brings this recording to the reference
+    /// loudness. A positive gain is capped by the recording's own peak, so
+    /// normalizing a quiet master can never clip it into a loud one.
+    pub fn gain_multiplier(&self) -> f64 {
+        let Some(gain_db) = self.gain_db else {
+            return 1.0;
+        };
+        let mut multiplier = 10_f64.powf(gain_db / 20.0).clamp(0.0, 4.0);
+        if let Some(peak) = self.peak {
+            if peak > 0.0 {
+                multiplier = multiplier.min(1.0 / peak);
+            }
+        }
+        multiplier
     }
 
     pub fn artist_line(&self) -> String {
@@ -58,7 +88,7 @@ impl Track {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct ResolveData {
     pub track: Track,
     pub stream_url: String,
@@ -214,6 +244,8 @@ mod tests {
             album: "Awake".to_owned(),
             duration_ms: 284_000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         }
     }
 
@@ -222,6 +254,56 @@ mod tests {
         let track = track().validate().expect("valid track");
         assert_eq!(track.artist_line(), "Tycho");
         assert_eq!(track.duration_text(), "4:44");
+    }
+
+    #[test]
+    fn normalizes_with_the_gain_and_never_clips_the_peak() {
+        let plain = track().validate().expect("valid track");
+        assert_eq!(plain.gain_multiplier(), 1.0);
+        let quiet = Track {
+            gain_db: Some(6.0),
+            ..track()
+        }
+        .validate()
+        .expect("valid track");
+        assert!((quiet.gain_multiplier() - 10_f64.powf(6.0 / 20.0)).abs() < 1e-9);
+        // +6 dB would clip a recording peaking at 0.9; its own peak caps it.
+        let loud = Track {
+            gain_db: Some(6.0),
+            peak: Some(0.9),
+            ..track()
+        }
+        .validate()
+        .expect("valid track");
+        assert!((loud.gain_multiplier() - 1.0 / 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_impossible_gain_measurements() {
+        for (gain_db, peak) in [
+            (Some(90.0), None),
+            (Some(f64::NAN), None),
+            (None, Some(-1.0)),
+            (None, Some(12.0)),
+        ] {
+            assert!(Track {
+                gain_db,
+                peak,
+                ..track()
+            }
+            .validate()
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn reads_the_bridge_gain_fields_by_name() {
+        let track: Track = serde_json::from_str(
+            r#"{"id":"0123456789abcdef","name":"Awake","artists":["Tycho"],"album":"Awake","duration_ms":284000,"gain_db":-6.5,"peak":0.82}"#,
+        )
+        .expect("bridge shape");
+        assert_eq!(track.gain_db, Some(-6.5));
+        assert_eq!(track.peak, Some(0.82));
     }
 
     #[test]

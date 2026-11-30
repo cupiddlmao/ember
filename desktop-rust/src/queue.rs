@@ -2,7 +2,7 @@ use crate::model::Track;
 
 pub type EntryId = u64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueueEntry {
     pub id: EntryId,
     pub track: Track,
@@ -194,6 +194,8 @@ mod tests {
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         }
     }
 

@@ -233,6 +233,8 @@ mod tests {
             album: String::new(),
             duration_ms: 180_000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         }
     }
 
