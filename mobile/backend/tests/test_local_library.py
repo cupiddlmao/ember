@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mobile.backend.config import Settings
 from mobile.backend.http_api import create_server
-from mobile.backend.library_catalog import LibraryCatalog, parse_filename
+from mobile.backend.library_catalog import LibraryCatalog, parse_filename, track_id
 
 TOKEN = "test-token-that-is-long-enough-1234"
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None
@@ -367,6 +367,184 @@ class UnconfiguredLibraryRoutes(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg generates the test audio")
+# The upload route: a desktop or phone adds one recording to the library.
+class ImportRoutes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.catalog = LibraryCatalog(self.root)
+        self.server = create_server(
+            Settings(
+                token=TOKEN,
+                music_root=self.root,
+                library_dir=self.root / "library",
+            ),
+            local_library=self.catalog,
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.tmp.cleanup()
+
+    def upload(self, name, data, token=TOKEN, declared=None):
+        import urllib.parse
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if declared is not None:
+            headers["Content-Length"] = str(declared)
+        query = urllib.parse.quote(name) if name is not None else ""
+        try:
+            connection.request(
+                "POST", f"/v1/local/import?name={query}", body=data, headers=headers
+            )
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def audio_bytes(self, name="track.flac", title="Song", artist="Artist"):
+        source = self.root / name
+        make_audio(source, title=title, artist=artist, album="Album", seconds=1)
+        data = source.read_bytes()
+        source.unlink()
+        return data
+
+    def test_import_needs_the_bearer_key(self):
+        status, body = self.upload("Song.flac", b"anything", token=None)
+        self.assertEqual(status, 401)
+        self.assertIn(b"unauthorized", body)
+
+    def test_names_must_be_plain_audio_file_names(self):
+        for name in (
+            "",
+            "../Escape.flac",
+            "/etc/passwd",
+            "..\\Escape.flac",
+            ".hidden.flac",
+            "Song.txt",
+            "No Extension",
+            "Bad\x01Name.flac",
+        ):
+            status, body = self.upload(name, b"whatever")
+            self.assertEqual(status, 400, name)
+            self.assertIn(b"invalid_name", body)
+
+    def test_rejects_bytes_that_are_not_audio(self):
+        status, body = self.upload("Song.flac", b"not a recording" * 64)
+        self.assertEqual(status, 400)
+        self.assertIn(b"invalid_audio", body)
+        # The refused file leaves nothing behind, not even a partial.
+        self.assertEqual(list((self.root / "downloads").glob("*")), [])
+
+    def test_rejects_an_oversized_declaration_before_reading(self):
+        status, body = self.upload(
+            "Song.flac", b"", declared=256 * 1024 * 1024 + 1
+        )
+        self.assertEqual(status, 413)
+        self.assertIn(b"too_large", body)
+
+    def test_imports_a_track_and_makes_it_playable(self):
+        data = self.audio_bytes(title="Imported Song")
+        status, body = self.upload("Imported Song.flac", data)
+        self.assertEqual(status, 200, body)
+        row = json.loads(body)
+        self.assertFalse(row["existing"])
+        self.assertEqual(row["track"]["title"], "Imported Song")
+        self.assertEqual(
+            row["track"]["id"], track_id(self.root / "downloads" / "Imported Song.flac", len(data))
+        )
+        # Searchable and streamable the moment the reply arrives.
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "GET", "/v1/local/tracks?q=Imported",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        listed = json.loads(connection.getresponse().read())
+        self.assertEqual([t["title"] for t in listed["tracks"]], ["Imported Song"])
+        connection.request(
+            "GET", f"/v1/tracks/{row['track']['id']}/audio",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        served = connection.getresponse()
+        self.assertEqual(served.status, 200)
+        self.assertEqual(served.read(), data)
+        connection.close()
+
+    def test_reimporting_identical_content_is_idempotent(self):
+        data = self.audio_bytes(title="Twice")
+        status, body = self.upload("Twice.flac", data)
+        self.assertEqual(status, 200)
+        first = json.loads(body)["track"]
+        status, body = self.upload("Twice Again.flac", data)
+        self.assertEqual(status, 200, body)
+        again = json.loads(body)
+        self.assertTrue(again["existing"])
+        self.assertEqual(again["track"]["id"], first["id"])
+        # One recording in the library, one file on disk.
+        self.assertEqual(len(self.catalog.all()), 1)
+        self.assertEqual(
+            [p.name for p in (self.root / "downloads").iterdir()], ["Twice.flac"]
+        )
+
+    def test_a_different_recording_cannot_take_an_existing_name(self):
+        status, _ = self.upload("Taken.flac", self.audio_bytes(title="First"))
+        self.assertEqual(status, 200)
+        status, body = self.upload("Taken.flac", self.audio_bytes(title="Second"))
+        self.assertEqual(status, 409)
+        self.assertIn(b"name_in_use", body)
+        self.assertEqual(self.catalog.all()[0].title, "First")
+
+    def test_add_file_refuses_junk_and_paths_outside_the_root(self):
+        downloads = self.root / "downloads"
+        downloads.mkdir()
+        junk = downloads / "junk.flac"
+        junk.write_bytes(b"noise" * 32)
+        with self.assertRaises(ValueError):
+            self.catalog.add_file(junk)
+        with self.assertRaises(ValueError):
+            self.catalog.add_file(self.root.parent / "elsewhere.flac")
+        good = downloads / "good.flac"
+        make_audio(good, title="Good", artist="A", album="B", seconds=1)
+        entry, created = self.catalog.add_file(good)
+        self.assertTrue(created)
+        self.assertEqual(entry.path, "downloads/good.flac")
+        self.assertEqual(self.catalog.add_file(good), (entry, False))
+
+
+class UnconfiguredImportRoutes(unittest.TestCase):
+    def test_import_without_a_library_is_refused(self):
+        server = create_server(
+            Settings(token=TOKEN, library_dir=Path(tempfile.mkdtemp()))
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5
+            )
+            connection.request(
+                "POST", "/v1/local/import?name=Song.flac", body=b"x",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+            response = connection.getresponse()
+            self.assertEqual(response.status, 503)
+            self.assertEqual(json.loads(response.read())["error"]["code"], "library_unavailable")
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

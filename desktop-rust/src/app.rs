@@ -258,6 +258,10 @@ fn activate(application: &gtk4::Application) {
         library: library.clone(),
         library_seq: 0,
         csv_import_seq: 0,
+        store_queue: Vec::new(),
+        store_receipt: crate::store::StoreReceipt::default(),
+        store_total: 0,
+        store_current_label: String::new(),
         recommendations_seq: 0,
         recommendations_id: String::new(),
         nav_library: sidebar.library_button,
@@ -1616,6 +1620,12 @@ struct AppUi {
     library: Rc<RefCell<crate::library::LibraryPane>>,
     library_seq: u64,
     csv_import_seq: u64,
+    /// Store downloads run one item at a time; each entry is its command
+    /// item and the label used to report failures.
+    store_queue: Vec<(serde_json::Value, String)>,
+    store_receipt: crate::store::StoreReceipt,
+    store_total: usize,
+    store_current_label: String,
     recommendations_seq: u64,
     recommendations_id: String,
     nav_library: gtk4::Button,
@@ -1828,6 +1838,29 @@ impl AppUi {
                 };
                 crate::library::LibraryPane::import_result(&self.library, result);
             }
+            JobKind::StoreSearch => {
+                let result = match job.result {
+                    Ok(BridgePayload::StoreSearch(data)) => Ok(data),
+                    Err(error) => Err(error.message().to_owned()),
+                    Ok(_) => Err("Search did not return a result.".to_owned()),
+                };
+                crate::library::LibraryPane::store_search_result(&self.library, result);
+            }
+            JobKind::StoreDownload => {
+                match job.result {
+                    Ok(BridgePayload::StoreDownload(receipt)) => {
+                        self.store_receipt.absorb(receipt);
+                    }
+                    Err(error) if error.code() != "cancelled" => {
+                        self.store_receipt.failed.push(crate::store::StoreFailure {
+                            item: std::mem::take(&mut self.store_current_label),
+                            message: error.message().to_owned(),
+                        });
+                    }
+                    _ => {}
+                }
+                self.store_run_next();
+            }
             JobKind::Search if job.seq == self.search_seq => match job.result {
                 Ok(BridgePayload::Search(tracks)) => self.show_search_results(tracks),
                 Ok(_) => self.set_status("Search failed. Try again.", true),
@@ -1861,6 +1894,40 @@ impl AppUi {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Drives the store download queue one item at a time.
+    ///
+    /// The download worker replaces whatever it is running, so the next item
+    /// is only submitted once the previous one lands. The summary reaches the
+    /// dialog when the queue empties.
+    fn store_run_next(&mut self) {
+        if self.store_queue.is_empty() {
+            let receipt = std::mem::take(&mut self.store_receipt);
+            crate::library::LibraryPane::store_download_result(&self.library, receipt);
+            return;
+        }
+        let done = self.store_total.saturating_sub(self.store_queue.len());
+        crate::library::LibraryPane::store_progress(
+            &self.library,
+            &format!("Adding {} of {}\u{2026}", done + 1, self.store_total),
+        );
+        let (item, label) = self.store_queue.remove(0);
+        self.store_current_label = label.clone();
+        match self
+            .bridge
+            .as_ref()
+            .map(|bridge| bridge.submit_store_download(serde_json::Value::Array(vec![item])))
+        {
+            Some(Ok(_)) => {}
+            _ => {
+                self.store_receipt.failed.push(crate::store::StoreFailure {
+                    item: label,
+                    message: "Music bridge unavailable.".to_owned(),
+                });
+                self.store_run_next();
+            }
         }
     }
 
@@ -4696,6 +4763,58 @@ fn install_callbacks(
                                 Err("Music bridge unavailable.".into()),
                             ),
                         }
+                    }
+                }
+                crate::library::Action::Store(command) => {
+                    match command.get("op").and_then(serde_json::Value::as_str) {
+                        Some("search") => {
+                            let query = command
+                                .get("query")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            match ui
+                                .bridge
+                                .as_ref()
+                                .map(|bridge| bridge.submit_store_search(&query))
+                            {
+                                Some(Ok(_)) => {}
+                                _ => crate::library::LibraryPane::store_search_result(
+                                    &ui.library,
+                                    Err("Music bridge unavailable.".into()),
+                                ),
+                            }
+                        }
+                        Some("download") => {
+                            let items = command
+                                .get("items")
+                                .and_then(serde_json::Value::as_array)
+                                .map(|values| {
+                                    values
+                                        .iter()
+                                        .map(|value| {
+                                            let label = format!(
+                                                "{} - {}",
+                                                value
+                                                    .get("artist")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .unwrap_or_default(),
+                                                value
+                                                    .get("title")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .unwrap_or_default(),
+                                            );
+                                            (value.clone(), label)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            ui.store_queue = items;
+                            ui.store_total = ui.store_queue.len();
+                            ui.store_receipt = crate::store::StoreReceipt::default();
+                            ui.store_run_next();
+                        }
+                        _ => {}
                     }
                 }
                 crate::library::Action::Recommendations(id) => {

@@ -14,6 +14,8 @@ bash run.sh
 
 The desktop client searches the Ember server's local catalog, shows artwork, keeps a persistent queue with independent duplicate occurrences, follows synchronized LRCLIB lyrics, caches audio locally and syncs Ember-owned playlists through the backend. The bridge talks to the same authenticated local-library API as the phone. No provider account, cookies or sign-in are involved; the only credential is the existing Ember access key.
 
+**Get music** (in the Library sidebar) searches Deezer's public catalog and downloads songs or albums into the shared collection with [streamrip](https://github.com/nathom/streamrip), so they appear on every device. It needs streamrip on this machine (`uv tool install streamrip`, then `rip config` once to sign in); the server keeps the collection read-only except for the `downloads/` folder where new recordings land.
+
 ## Layout
 
 - `desktop-rust/` — GTK4/Rust desktop client, embedded stylesheet, music bridge and shared-library client.
