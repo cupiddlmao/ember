@@ -167,20 +167,22 @@ def merge(known: dict, fresh: dict, album_of: dict) -> None:
             )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--music-root", required=True, type=Path)
     parser.add_argument("--sidecar", type=Path, default=None)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--force", action="store_true")
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(argv)
 
     if shutil.which("ffmpeg") is None:
         print("ffmpeg is required to measure loudness.", file=sys.stderr)
         return 1
     root = arguments.music_root
     sidecar = arguments.sidecar or root / SIDECAR_NAME
-    entries = LibraryCatalog(root).all()
+    catalog = LibraryCatalog(root)
+    catalog.refresh()
+    entries = catalog.all()
     known = load_sidecar(sidecar)
     album_of = {
         entry.id: entry.album.strip().casefold() if entry.album else "" for entry in entries

@@ -160,3 +160,21 @@ class SidecarToRow(unittest.TestCase):
         catalog = LibraryCatalog(self.root)
         catalog.refresh()  # must not raise
         self.assertEqual(len(catalog.all()), 1)
+
+    def test_the_scan_measures_the_collection_end_to_end(self):
+        make_audio(self.root / "01. X - One.flac", title="One", artist="X", album="Smoke")
+        make_audio(self.root / "02. X - Two.flac", title="Two", artist="X", album="Smoke")
+        self.assertEqual(scan.main(["--music-root", str(self.root), "--jobs", "2"]), 0)
+        rows = json.loads((self.root / ".replaygain.json").read_text())["tracks"]
+        self.assertEqual(len(rows), 2)
+        for row in rows.values():
+            self.assertIn("gain_db", row)
+            self.assertIn("peak", row)
+            self.assertIn("album_gain_db", row)
+        catalog = LibraryCatalog(self.root)
+        catalog.refresh()
+        self.assertEqual(
+            sum(1 for entry in catalog.all() if entry.gain_db is not None), 2
+        )
+        # A second run measures nothing new.
+        self.assertEqual(scan.main(["--music-root", str(self.root)]), 0)
