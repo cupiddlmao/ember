@@ -1,1 +1,1 @@
-"""Ember's shared music and storage core."""
+"""Ember's shared storage core."""

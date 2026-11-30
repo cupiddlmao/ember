@@ -5,8 +5,8 @@ deployed at the existing `/ember` address and reports 0.6.0 from `GET /v1/health
 SwiftUI shared-library integration is implemented in source; the macOS build and
 iPhone checks remain pending. Desktop integration is implemented and working against
 that server in `desktop-rust/`.
-Existing provider playlist bookmarks stay unchanged. No provider account is needed
-for the new API.
+No provider account is needed; the same Ember server and access key serve the
+local catalog and shared playlists.
 
 A native SwiftUI iPhone client plus a small private backend. The app targets an iPhone 13 on iOS 26.6.2 and is built as an **unsigned device IPA** by a manual GitHub Actions workflow, then signed locally by SideStore.
 
@@ -22,20 +22,13 @@ This milestone adds a saved playlist library, ordered queue playback, and synced
 - Server connection screen: HTTPS URL plus access key, with clear connection errors. A public base path such as `/ember` is preserved.
 - Access key stored in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`); never in `UserDefaults`, source, URLs, or logs.
 - Debounced public song search with artwork, artist, album, and duration.
-- Saved public/unlisted YouTube Music playlists:
-  - Paste a playlist URL and preview its title, owner, artwork, track count, unavailable count, and first tracks.
-  - Save the playlist metadata on the phone and reopen it from the Library tab.
-  - Load every page before Play All, Shuffle, or a start-at-track action becomes available, so a large queue is never silently truncated.
-  - Search the loaded tracks locally; the backend also supports a search query for API consumers.
-  - Start playback at any track, play all in order, or shuffle the full playlist.
-  - A playlist over the 5,000-track safety limit fails visibly instead of returning a partial list.
 - Shared Ember playlists: search titles, artists and albums locally, including cached playlists. Search ignores case and accents; tapping a result starts at its original full-playlist position. Swipe-delete targets the exact occurrence; clear search before reordering.
-- Song radio in search/shared/provider track menus and Now Playing song options: Last.fm chooses recommendations on the backend, YouTube Music supplies matched recordings. No personal Last.fm login required. Starts the selected seed and a finite related queue; failures preserve the queue. Requires updated backend and IPA.
+- Song radio in search/shared/provider track menus and Now Playing song options: Last.fm chooses recommendations on the backend, and the local catalog supplies matched recordings. No personal Last.fm login required. Starts the selected seed and a finite related queue; failures preserve the queue. Requires updated backend and IPA.
 - Queue playback:
   - Tap a track to start it; the rest of the loaded playlist remains in queue order.
   - **Play Next** and **Add to Queue** are available from search results and playlist rows.
   - Automatic advance at track end, plus app and lock-screen next/previous commands.
-  - Duplicate songs are distinct queue occurrences, identified by a UUID rather than by the YouTube video ID.
+  - Duplicate songs are distinct queue occurrences, identified by a UUID rather than by the local catalog track ID.
   - A queue sheet shows the current item and upcoming items. Upcoming items can be removed, moved up/down, or cleared; the current item cannot be removed or reordered.
   - Playback failures show a visible error and do not enter a retry loop. The user can skip or choose another item.
   - The next two queue items are prefetched; the active track and both prefetched items are protected from cache eviction. Stale downloads are cancelled/ignored by a queue generation and queue-entry guard.
@@ -51,28 +44,28 @@ This milestone adds a saved playlist library, ordered queue playback, and synced
   - Dynamic Type sizes the lyrics and header metadata; safe areas are respected in portrait and landscape. A queue track change replaces the lyric session in place, so the expanded view cannot show the previous recording's lyrics.
   - Honest states for line-synced lyrics, plain lyrics, instrumentals, no match, loading, and provider errors.
   - Word highlighting is used only when the provider explicitly supplies word-level timestamps. If a word has no end time, the next supplied word start is used as its visual boundary; no end time is invented. LRC word tags are not converted into guessed word timings.
-- Existing playback behavior retained: local M4A download/playback, 512 MiB LRU cache, `.playback` audio session, interruption/headphone handling, background audio, lock-screen metadata/artwork, play/pause, seeking, skip, and ±15 seconds.
-- No Google sign-in, cookies, account tokens, private playlists, or YouTube stream URLs in the app.
+- Existing playback behavior retained: local download/playback, 512 MiB LRU cache, `.playback` audio session, interruption/headphone handling, background audio, lock-screen metadata/artwork, play/pause, seeking, skip, and ±15 seconds.
+- No provider sign-in, cookies, account tokens, or temporary stream URLs in the app.
 
 ### Backend (`mobile/backend`)
 
 - Small standard-library HTTP server; no web framework.
 - Bearer-token authentication compared with `hmac.compare_digest`.
-- Existing `GET /v1/health`, `GET /v1/search`, and `GET /v1/tracks/{id}/audio` routes.
-- New authenticated routes:
-  - `GET /v1/playlists/preview?url=…&limit=…`
-  - `GET /v1/playlists/{id}?offset=…&limit=…&q=…`
+- Authenticated local-library routes:
+  - `GET /v1/local/tracks?q=…` (also `GET /v1/search?q=…`)
+  - `POST /v1/local/refresh`
+  - `GET /v1/tracks/{id}/audio` (ranged local file, Bearer required)
+  - `GET /v1/tracks/{id}/artwork` (public metadata image)
   - `GET /v1/tracks/{id}/lyrics?title=…&artist=…&album=…&durationMs=…`
-- Public and unlisted YouTube Music playlists only. Playlist links are parsed with the existing `music.music_link` helper and loaded through the existing anonymous `music.search` path. No Google account is involved.
-- Playlist results preserve duplicate song occurrences and track order, skip malformed/unavailable entries, report an unavailable count, and cap a loaded playlist at 5,000 tracks. A larger playlist returns an explicit error.
-- Playlist pages are bounded to 100 tracks and cached for 15 minutes; repeated page requests reuse the same parsed playlist.
+- The catalog scans `EMBER_MUSIC_ROOT`, reads embedded tags with Mutagen, and identifies recordings by a 16-character lowercase hex content ID. Nothing is fetched from a provider.
+- Playback, shared playlists, LRCLIB lyrics and Last.fm are the only services. Queues and playback position are not stored server-side.
 - Lyrics use [LRCLIB](https://lrclib.net/) only. No API key is required, and the backend identifies itself with `EmberMobile/0.6.0 (https://github.com/cupiddlmao/ember)`.
 - LRC line timing is supported. Word timing is accepted only from an explicit LRCLIB Lyricsfile YAML `words` array with start timestamps and optional end timestamps. Missing word ends stay missing; they are never estimated from line timing.
 - PyYAML parses Lyricsfile with aliases disabled and a fixed, bounded schema.
 - Fixed, credential-free error messages; unexpected exception details are never returned to the client.
 - Request logs contain method, path, status, and duration only — no query strings, headers, or access keys.
 - `GET /v1/...` and `GET /ember/v1/...` are both accepted, so the app works whether Tailscale Serve preserves or strips the `/ember` prefix.
-- Docker image with Python 3.12, PyYAML, FFmpeg, and Node.js 22; Compose binds only to `127.0.0.1`.
+- Docker image with Python 3.12, `requests`, Mutagen and PyYAML; Compose binds only to `127.0.0.1` and mounts the music collection read-only.
 
 ## How playback and lyrics work
 
@@ -80,21 +73,19 @@ This milestone adds a saved playlist library, ordered queue playback, and synced
 iPhone app
   └─ HTTPS + Authorization: Bearer <key>
        └─ Ember backend on the Ubuntu VM
-            ├─ ytmusicapi public search / public playlist load
-            ├─ yt-dlp public audio download
-            ├─ FFmpeg → AAC / M4A (44.1 kHz stereo, 128 kbps)
-            ├─ bounded audio cache
+            ├─ local catalog scan (EMBER_MUSIC_ROOT)
+            ├─ ranged audio from the source file
             └─ LRCLIB public lyrics lookup (no key)
-  ├─ authenticated GET …/audio → local .m4a → AVPlayer
-  ├─ authenticated GET …/playlists/… → playlist pages → local library
-  └─ authenticated GET …/lyrics → line/word timing → LyricsView
+  ├─ authenticated GET …/tracks/<id>/audio → AVPlayer
+  ├─ authenticated GET …/library/… → shared playlists
+  └─ authenticated GET …/tracks/<id>/lyrics → line/word timing → LyricsView
 ```
 
-The prepared M4A path avoids relying on temporary YouTube WebM/Opus URLs, which are not a safe assumption for `AVPlayer`. The app receives stable track IDs, metadata, artwork URLs, and server-prepared audio. Lyrics metadata (title, artist, album, duration) is sent from the backend to LRCLIB; no access key or audio is sent there.
+The app receives stable local track IDs, metadata, artwork URLs and server-hosted audio. Lyrics metadata (title, artist, album, duration) is sent from the backend to LRCLIB; no access key or audio is sent there.
 
 ## Requirements
 
-- Ubuntu VM with Docker and Docker Compose, **or** Python 3.10+ with FFmpeg and Node.js 20+ for local development.
+- Ubuntu VM with Docker and Docker Compose, **or** Python 3.10+ for local development.
 - Tailscale on the VM and iPhone, with MagicDNS and HTTPS certificates enabled for the tailnet.
 - Xcode is **not** required on your machine. The IPA is built by GitHub Actions.
 - SideStore installed on the iPhone.
@@ -119,41 +110,7 @@ docker compose -p ember-mobile up -d --build
 docker compose -p ember-mobile ps
 ```
 
-The image tag in Compose is `ember-mobile-api:0.6.0`. The build installs `PyYAML`, copies the `core` package, and includes the new playlist/lyrics services. The named audio-cache volume is preserved, and a separate playlist-library volume stores SQLite data outside the audio cache. Keep Compose project `ember-mobile`, the existing `.env` token and Tailscale `/ember` mount. Compose defaults to `127.0.0.1:18080` (set `EMBER_HOST_PORT` to preserve a different existing mapping). Do not run `down -v`. See [library storage and backups](backend/LIBRARY_API.md).
-
-### Optional: sign-in cookies for blocked recordings
-
-Some recordings are unavailable anonymously — age-restricted or explicit
-versions that YouTube only serves to a signed-in, age-verified account. The
-server fetches anonymously by default and reports those tracks as
-unavailable. To unlock them, give the server a cookies file:
-
-1. In a desktop browser signed in to the YouTube account, export the cookies
-   as a Netscape `cookies.txt` (any reputable "get cookies.txt" extension).
-2. Copy it to the VM next to `docker-compose.yml` as `cookies.txt`, mode 0600,
-   owned by the Compose user.
-3. Copy `docker-compose.override.example.yml` to `docker-compose.override.yml`
-   (Compose merges it automatically, so `docker-compose.yml` stays untouched
-   and the deploy can still fast-forward), set
-   `EMBER_YOUTUBE_COOKIES=/var/lib/ember/cookies.txt` in
-   `mobile/backend/.env`, then `docker compose -p ember-mobile up -d`. The
-   mount must be writable: yt-dlp refreshes the jar in place.
-
-The cookies carry the account's YouTube access, so keep the file private to
-the VM and re-export it when it expires (YouTube rotates sessions; a stale
-file simply stops unblocking anything). The desktop app reads the same
-`EMBER_YOUTUBE_COOKIES` variable from its own environment.
-
-Cookies are only half of it. YouTube withholds the age-restricted formats
-until yt-dlp answers its JavaScript challenge, so an ordinary track resolves
-while a gated one is refused — and `docker logs` shows no error, because the
-request succeeded and returned a page that says "Sign in to confirm your
-age". Two things make that fetch work, and neither is obvious from the
-symptom: a Node runtime in the image (22 or newer), and the pinned
-`yt-dlp-ejs` challenge-solver package. A container built without the latter
-reproduces the refusal exactly, so when a gated recording stops playing,
-check `docker exec ember-mobile-api-1 python3 -c "import yt_dlp_ejs"` before
-suspecting the cookies.
+The image tag in Compose is `ember-mobile-api:0.6.0`. The build installs `requests`, Mutagen and PyYAML, copies `core` and `mobile`, and includes the local-catalog, playlist, playback-sync, lyrics and Last.fm services. A `playlist-library` volume stores both SQLite databases. Keep Compose project `ember-mobile`, the existing `.env` token and Tailscale `/ember` mount. Compose defaults to `127.0.0.1:18080` (set `EMBER_HOST_PORT` to preserve a different existing mapping) and mounts the collection read-only from `EMBER_MUSIC_HOST_PATH` (default `/srv/ember/music`). Do not run `down -v`. See [library storage and backups](backend/LIBRARY_API.md).
 
 Check health without putting the key in a URL:
 
@@ -164,25 +121,15 @@ curl -fsS -H "Authorization: Bearer $EMBER_API_TOKEN" \
 # {"status":"ok","version":"0.6.0","commit":"<full SHA the image was built from>"}
 ```
 
-Preview a public playlist:
+Search the local catalog:
 
 ```bash
 curl -fsS -G -H "Authorization: Bearer $EMBER_API_TOKEN" \
-  --data-urlencode "url=https://music.youtube.com/playlist?list=PLAYLIST_ID" \
-  --data-urlencode "limit=50" \
-  http://127.0.0.1:18080/v1/playlists/preview
+  --data-urlencode "q=tycho" \
+  http://127.0.0.1:18080/v1/local/tracks
 ```
 
-Load another page:
-
-```bash
-curl -fsS -G -H "Authorization: Bearer $EMBER_API_TOKEN" \
-  --data-urlencode "offset=50" \
-  --data-urlencode "limit=100" \
-  http://127.0.0.1:18080/v1/playlists/PLAYLIST_ID
-```
-
-Look up lyrics for a public track:
+Look up lyrics for a local track:
 
 ```bash
 curl -fsS -G -H "Authorization: Bearer $EMBER_API_TOKEN" \
@@ -190,7 +137,7 @@ curl -fsS -G -H "Authorization: Bearer $EMBER_API_TOKEN" \
   --data-urlencode "artist=Artist name" \
   --data-urlencode "album=Album name" \
   --data-urlencode "durationMs=233000" \
-  http://127.0.0.1:18080/v1/tracks/VIDEO_ID/lyrics
+  http://127.0.0.1:18080/v1/tracks/0123456789abcdef/lyrics
 ```
 
 Never add the access key to a query string: the server only reads the `Authorization` header.
@@ -210,7 +157,7 @@ set -a; . mobile/backend/.env; set +a
 .venv/bin/python -m mobile.backend
 ```
 
-The process requires `ffmpeg` and `node` on `PATH` and exits with a clear message if either is missing. The default bind address is `127.0.0.1`; keep it that way and let Tailscale Serve terminate HTTPS.
+Set `EMBER_MUSIC_ROOT` to the music collection. The default bind address is `127.0.0.1`; keep it that way and let Tailscale Serve terminate HTTPS.
 
 ### Configuration
 
@@ -219,14 +166,14 @@ The process requires `ffmpeg` and `node` on `PATH` and exits with a clear messag
 | `EMBER_API_TOKEN` | required | Bearer key; at least 24 characters. Use `openssl rand -hex 32`. |
 | `EMBER_BIND` | `127.0.0.1` | Bind address. The Docker image sets `0.0.0.0` inside the container, while Compose publishes only to loopback. |
 | `EMBER_PORT` | `8080` | HTTP port. |
-| `EMBER_CACHE_DIR` | `/var/lib/ember/cache` | Converted M4A cache. |
-| `EMBER_CACHE_MAX_MB` | `2048` | Backend audio cache budget. |
-| `EMBER_MAX_AUDIO_MB` | `48` | Maximum size of one prepared file. |
+| `EMBER_MUSIC_ROOT` | `/music` in Compose | Local music collection; unset disables the local routes. |
+| `EMBER_MUSIC_HOST_PATH` | `/srv/ember/music` | Host directory Compose mounts read-only at `/music`. |
+| `EMBER_LIBRARY_DIR` | `/var/lib/ember/library` | Shared playlists and Last.fm SQLite storage. |
 | `EMBER_MAX_JOBS` | `3` | Concurrent search/audio/playlist/lyrics jobs. |
 | `EMBER_RATE_LIMIT` | `60` | Authenticated requests per client per minute. Failed sign-ins have their own separate limit (10 per minute) and never reduce this budget. Behind a proxy every client shares the proxy address unless `EMBER_TRUSTED_PROXIES` is set. |
 | `EMBER_TRUSTED_PROXIES` | empty | Comma-separated peer addresses of reverse proxies (under Docker this is the bridge gateway, often `172.17.0.1`, not `127.0.0.1`). From these peers the last `X-Forwarded-For` entry is used as the client address, so the proxy must append to that header — see below. Leave empty if clients connect directly. |
 
-`mobile/backend/.env` is ignored by Git. `.env.example` contains only a placeholder. The iOS app has a separate 512 MiB audio cache; the backend cache is not the phone's cache.
+`mobile/backend/.env` is ignored by Git. `.env.example` contains only a placeholder. The iOS app has a separate 512 MiB audio cache.
 
 `EMBER_TRUSTED_PROXIES` only works when the proxy **appends** the address it saw to
 `X-Forwarded-For` (`$proxy_add_x_forwarded_for` in nginx; Caddy and Traefik do this by
@@ -246,21 +193,15 @@ All routes require `Authorization: Bearer <EMBER_API_TOKEN>`. Errors are JSON:
 
 | Route | Result |
 | --- | --- |
-| `GET /v1/health` | `{"status":"ok","version":"0.4.0","commit":"4f78dd0e4de568bc42cb0986fc3d8e353b541cd3"}`; `commit` is the image's build commit, or `unknown` when the image was built without `EMBER_GIT_COMMIT` — which Compose does by default, so export it |
-| `GET /v1/search?q=…&limit=20` | `{"tracks":[…]}`; query max 200 chars, limit clamped to 1–25 |
-| `GET /v1/tracks/{11-char-id}/audio` | `audio/mp4` M4A bytes |
-| `GET /v1/playlists/preview?url=…&limit=50` | Playlist summary plus the first bounded page |
-| `GET /v1/playlists/{id}?offset=0&limit=50&q=` | One page, duplicate-preserving track order, `total`, and `hasMore` |
-| `GET /v1/tracks/{11-char-id}/lyrics?title=…&artist=…&album=…&durationMs=…` | `kind` (`synced`, `plain`, `instrumental`, or `none`) and lyric lines |
+| `GET /v1/health` | `{"status":"ok","version":"0.6.0","commit":"…","library_tracks":123}`; `commit` is the image's build commit, or `unknown` when built without `EMBER_GIT_COMMIT` |
+| `GET /v1/local/tracks?q=…` | `{"tracks":[…]}` from the local catalog; query max 200 chars |
+| `GET /v1/search?q=…&limit=20` | Alias for the local catalog search |
+| `POST /v1/local/refresh` | Rescan the music collection |
+| `GET /v1/tracks/{16-hex-id}/audio` | Ranged source audio bytes; Bearer required |
+| `GET /v1/tracks/{16-hex-id}/artwork` | Embedded cover art, or 404 |
+| `GET /v1/tracks/{16-hex-id}/lyrics?title=…&artist=…&album=…&durationMs=…` | `kind` (`synced`, `plain`, `instrumental`, or `none`) and lyric lines |
 
-Track objects contain `id`, `title`, `artist`, `album`, `durationMs`, and `artworkUrl`. Playlist summaries contain `id`, `title`, `owner`, `artworkUrl`, `trackCount`, and `unavailableCount`. Upstream URLs are never returned.
-
-Playlist limits:
-
-- Public and unlisted playlists only. Private playlists are rejected with a safe, visible error.
-- Maximum 5,000 available tracks per playlist; larger playlists fail rather than silently truncating.
-- Page size is clamped to 1–100. The app uses 100 and loads all pages before enabling playback of the full list.
-- Unavailable or malformed entries are skipped and counted in `unavailableCount`.
+Track objects contain `id`, `title`, `artist`, `album`, `durationMs`, and `artworkUrl`. Local IDs are 16 lowercase hex characters derived from the file content. Playlist summaries are documented in [LIBRARY_API.md](backend/LIBRARY_API.md). Temporary stream URLs are never returned.
 
 ## Private HTTPS with Tailscale
 
@@ -340,7 +281,7 @@ A free Apple ID installation expires after 7 days; refresh it in SideStore. The 
 - Only the next two items are prefetched. iOS can suspend network work after a period in the background, so a long queue may eventually stop at a missing file when the phone is locked. Keeping Ember open lets prefetch continue. The queue does not claim gapless or guaranteed lock-screen continuation for an unlimited queue.
 - iOS can purge cached audio files. A re-download is attempted when the app is active; a failure is shown rather than hidden.
 - Lyrics come from LRCLIB, not Apple Music. LRCLIB may have no match, plain text only, or line sync without word timing. Instrumental and missing states are intentional, not errors.
-- Word timing is rare and is shown only when LRCLIB's Lyricsfile contains explicit word timestamps. Spicy Lyrics is not integrated: the existing Spicy helper is keyed by a Spotify recording ID, while these mobile tracks use YouTube IDs. No Spicy key is needed or stored.
+- Word timing is rare and is shown only when LRCLIB's Lyricsfile contains explicit word timestamps. Spicy Lyrics is not integrated: the existing Spicy helper is keyed by a Spotify recording ID, while these mobile tracks use local catalog IDs. No Spicy key is needed or stored.
 - No Google sign-in, private playlist access, account sync, or server-side library persistence.
 
 ## Verification
@@ -458,11 +399,12 @@ mobile/
     __main__.py              python -m mobile.backend entry point
     config.py                environment settings and validation
     http_api.py              authenticated HTTP routes and limits
-    music_service.py         core.music reuse + AAC conversion
-    audio_cache.py           bounded LRU M4A cache (backend-owned)
-    playlist_service.py      public playlist preview/pages, cache, limits
+    library_catalog.py       local music scan, metadata, artwork and search
+    library_store.py         shared playlists and Last.fm SQLite storage
+    playback_service.py      playback-sync heartbeat/commands
+    lastfm_service.py        Last.fm authorization and scrobbling
     lyrics_service.py        LRCLIB lookup, LRC/Lyricsfile parsing
-    requirements.txt         includes PyYAML
+    requirements.txt         requests, Mutagen and PyYAML
     tests/                   backend tests
     Dockerfile
     docker-compose.yml
@@ -496,7 +438,7 @@ mobile/
 .venv/bin/python -m unittest discover -s mobile/backend/tests -t . -v
 ```
 
-The tests do not contact YouTube Music or LRCLIB and do not need a token. The real transcoding test is skipped if `ffmpeg`/`ffprobe` are unavailable.
+The tests do not contact LRCLIB and do not need a token.
 
 ## 2026-11-05 milestone notes
 
@@ -520,9 +462,8 @@ Device regression check after rebuilding: interrupt a multi-page playlist load a
 
 ## iPhone shared playlists (0.3.0 source integration)
 
-The Library tab now has an **Ember playlists** section and a separate **Saved YouTube
-links** section. Existing local YouTube bookmarks are preserved. The same HTTPS
-server address and Keychain access key are reused; no provider login is added.
+The Library tab has an **Ember playlists** section. The same HTTPS server address
+and Keychain access key are reused; no provider login is added.
 Requires the laptop backend 0.3.0 routes. Older servers show an upgrade message.
 
 - Create multiple Ember playlists; open one and Play All or tap an occurrence.
