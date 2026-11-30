@@ -216,11 +216,18 @@ class LocalLibraryRoutes(unittest.TestCase):
         for path, method, body in (
             ("/v1/local/tracks", "GET", None),
             ("/v1/local/refresh", "POST", None),
-            ("/v1/local/tracks/0123456789abcdef/audio", "GET", None),
-            ("/v1/local/tracks/0123456789abcdef/artwork", "GET", None),
+            ("/v1/tracks/0123456789abcdef/audio", "GET", None),
         ):
             status, _, _ = self.request(path, token=None, method=method, body=body)
             self.assertEqual(status, 401, path)
+
+    def test_cover_art_needs_no_key(self):
+        # The artwork route answers without the bearer key so lock-screen
+        # artwork loads keep working; an unknown track is still a 404, never 401.
+        status, _, _ = self.request(
+            "/v1/tracks/0123456789abcdef/artwork", token=None
+        )
+        self.assertEqual(status, 404)
 
     def test_lists_and_searches_the_catalog(self):
         if not HAVE_FFMPEG:
@@ -246,14 +253,14 @@ class LocalLibraryRoutes(unittest.TestCase):
         track = self.catalog.all()[0]
         data = (self.root / "song.flac").read_bytes()
 
-        status, body, headers = self.request(f"/v1/local/tracks/{track.id}/audio")
+        status, body, headers = self.request(f"/v1/tracks/{track.id}/audio")
         self.assertEqual(status, 200)
         self.assertEqual(body, data)
         self.assertEqual(headers.get("Content-Type"), "audio/flac")
         self.assertEqual(headers.get("Accept-Ranges"), "bytes")
 
         status, body, headers = self.request(
-            f"/v1/local/tracks/{track.id}/audio",
+            f"/v1/tracks/{track.id}/audio",
             headers={"Range": "bytes=0-9"},
         )
         self.assertEqual(status, 206)
@@ -263,14 +270,14 @@ class LocalLibraryRoutes(unittest.TestCase):
         )
 
         status, body, _ = self.request(
-            f"/v1/local/tracks/{track.id}/audio",
+            f"/v1/tracks/{track.id}/audio",
             headers={"Range": "bytes=-16"},
         )
         self.assertEqual(status, 206)
         self.assertEqual(body, data[-16:])
 
         status, body, headers = self.request(
-            f"/v1/local/tracks/{track.id}/audio",
+            f"/v1/tracks/{track.id}/audio",
             headers={"Range": f"bytes={len(data) + 5}-"},
         )
         self.assertEqual(status, 416)
@@ -283,7 +290,7 @@ class LocalLibraryRoutes(unittest.TestCase):
         self.catalog.refresh()
         track = self.catalog.all()[0]
         status, body, _ = self.request(
-            f"/v1/local/tracks/{track.id}/audio", method="HEAD"
+            f"/v1/tracks/{track.id}/audio", method="HEAD"
         )
         self.assertEqual(status, 200)
         self.assertEqual(body, b"")
@@ -305,14 +312,14 @@ class LocalLibraryRoutes(unittest.TestCase):
         by_title = {entry.title: entry for entry in self.catalog.all()}
 
         status, body, headers = self.request(
-            f"/v1/local/tracks/{by_title['Art'].id}/artwork"
+            f"/v1/tracks/{by_title['Art'].id}/artwork", token=None
         )
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type"), "image/png")
         self.assertEqual(body, PNG_1PX)
 
         status, _, _ = self.request(
-            f"/v1/local/tracks/{by_title['Plain'].id}/artwork"
+            f"/v1/tracks/{by_title['Plain'].id}/artwork", token=None
         )
         self.assertEqual(status, 404)
 
@@ -329,7 +336,7 @@ class LocalLibraryRoutes(unittest.TestCase):
         self.assertEqual(json.loads(body)["count"], 2)
 
     def test_unknown_tracks_are_404(self):
-        status, _, _ = self.request("/v1/local/tracks/0123456789abcdef/audio")
+        status, _, _ = self.request("/v1/tracks/0123456789abcdef/audio")
         self.assertEqual(status, 404)
 
 
