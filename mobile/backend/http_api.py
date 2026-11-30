@@ -82,6 +82,10 @@ def track_row(entry, base: str) -> dict:
         "album": entry.album,
         "durationMs": entry.duration_ms,
         "artworkUrl": f"{base}/v1/tracks/{entry.id}/artwork" if entry.has_art else None,
+        "gainDb": entry.gain_db,
+        "peak": entry.peak,
+        "albumGainDb": entry.album_gain_db,
+        "albumPeak": entry.album_peak,
     }
 
 

@@ -108,6 +108,10 @@ pub struct LibraryTrack {
     pub artwork_url: Option<String>,
     #[serde(default = "local")]
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<f64>,
 }
 fn local() -> String {
     "local".into()
@@ -137,6 +141,8 @@ impl LibraryTrack {
             album: self.album.clone(),
             duration_ms: self.duration_ms,
             artwork_url: self.artwork_url.clone(),
+            gain_db: self.gain_db,
+            peak: self.peak,
         }
         .validate()
         .map_err(|_| "Invalid library track".into())
@@ -150,6 +156,8 @@ impl LibraryTrack {
             duration_ms: track.duration_ms,
             artwork_url: track.artwork_url.clone(),
             source: local(),
+            gain_db: track.gain_db,
+            peak: track.peak,
         }
     }
 }
@@ -3474,6 +3482,29 @@ mod tests {
           "online":true,"pending":false})).unwrap()
     }
     #[test]
+    fn library_rows_carry_the_gain_fields() {
+        let row: LibraryTrack = serde_json::from_value(json!({
+            "id": "0123456789abcdef",
+            "title": "Awake",
+            "artist": "Tycho",
+            "album": "Awake",
+            "durationMs": 284000,
+            "artworkUrl": null,
+            "source": "local",
+            "gainDb": -6.5,
+            "peak": 0.82
+        }))
+        .expect("row shape");
+        assert_eq!(row.gain_db, Some(-6.5));
+        assert_eq!(row.peak, Some(0.82));
+        let playable = row.playable().expect("playable");
+        assert_eq!(playable.gain_db, Some(-6.5));
+        assert_eq!(playable.peak, Some(0.82));
+        assert!(
+            (playable.gain_multiplier() - 10_f64.powf(-6.5 / 20.0)).abs() < 1e-9
+        );
+    }
+    #[test]
     fn cover_palette_is_stable_case_insensitive_and_in_range() {
         assert_eq!(cover_palette("Late night drive"), cover_palette("late NIGHT drive"));
         assert_eq!(cover_palette("Late night drive"), cover_palette("Late night drive"));
@@ -3599,6 +3630,8 @@ mod tests {
             duration_ms: 180_000,
             artwork_url: None,
             source: local(),
+            gain_db: None,
+            peak: None,
         }];
         assert!(needs_rebuild(&shown, &recommended));
         let mut pending = shown.clone();
@@ -3656,6 +3689,8 @@ mod tests {
             duration_ms: 180000,
             artwork_url: None,
             source: local(),
+            gain_db: None,
+            peak: None,
         };
         recommended.recommendations = vec![template.clone()];
         assert!(recommended.clone().validate().is_ok());
@@ -3718,6 +3753,8 @@ mod tests {
             duration_ms: 180_000,
             artwork_url: None,
             source: local(),
+            gain_db: None,
+            peak: None,
         }];
         LibraryPane::apply(&pane, Ok(populated));
         fn find(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
@@ -3775,6 +3812,8 @@ mod tests {
             duration_ms: 180_000,
             artwork_url: None,
             source: local(),
+            gain_db: None,
+            peak: None,
         }];
         {
             // Four distinct covers, so the hero is a real 2x2 collage.
@@ -3924,6 +3963,8 @@ mod tests {
             duration_ms: 180_000,
             artwork_url: None,
             source: local(),
+            gain_db: None,
+            peak: None,
         }];
         LibraryPane::apply_recommendations(&pane, &id, Ok(reply));
         assert_eq!(pane.borrow().state.recommendations.len(), 1);

@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -191,7 +192,23 @@ def track_from_row(row: object) -> dict:
     artwork = bounded_artwork_url(row.get("artworkUrl"), track_id)
     if artwork:
         result["artwork_url"] = artwork
+    gain_db = bounded_number(row.get("gainDb"), -60.0, 60.0)
+    if gain_db is not None:
+        result["gain_db"] = gain_db
+    peak = bounded_number(row.get("peak"), 0.0, 4.0)
+    if peak is not None:
+        result["peak"] = peak
     return result
+
+
+def bounded_number(value: object, minimum: float, maximum: float) -> float | None:
+    """A finite ReplayGain measurement within range, or nothing."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        return None
+    return number
 
 
 def request_track(value: object) -> dict:

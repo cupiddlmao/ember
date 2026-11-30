@@ -29,6 +29,8 @@ pub struct Player {
     id: u64,
     buffering: Rc<Cell<bool>>,
     playbin: gst::Element,
+    volume: Cell<f64>,
+    gain: Cell<f64>,
     _bus_watch: gst::bus::BusWatchGuard,
 }
 
@@ -117,6 +119,8 @@ impl Player {
             id,
             buffering,
             playbin,
+            volume: Cell::new(1.0),
+            gain: Cell::new(1.0),
             _bus_watch,
         })
     }
@@ -134,8 +138,28 @@ impl Player {
     /// default) keeps sending a plain position; this is the only place the
     /// perceptual curve is applied.
     pub fn set_volume(&self, position: f64) {
-        self.playbin
-            .set_property("volume", volume_amplitude(position));
+        self.volume.set(position);
+        self.apply_volume();
+    }
+
+    /// Sets the ReplayGain normalization for the recording being played.
+    ///
+    /// A multiplier of 1.0 (no measurement) leaves the user's volume
+    /// untouched; anything else scales it and is capped by the recording's
+    /// own peak inside `Track::gain_multiplier`. The multiplier is clamped
+    /// again here because the property is a plain amplitude.
+    pub fn set_gain_multiplier(&self, multiplier: f64) {
+        self.gain.set(multiplier.clamp(0.0, 4.0));
+        self.apply_volume();
+    }
+
+    /// The effective level: the user's slider position through the
+    /// perceptual curve, times the current recording's normalization.
+    fn apply_volume(&self) {
+        self.playbin.set_property(
+            "volume",
+            effective_volume(self.volume.get(), self.gain.get()),
+        );
     }
 
     /// Sets the temporary stream URI and starts playback. The URI is never
@@ -203,6 +227,12 @@ impl Player {
 fn volume_amplitude(position: f64) -> f64 {
     let position = position.clamp(0.0, 1.0);
     position * position * position
+}
+
+/// The effective linear level: the slider position through the perceptual
+/// curve, times the current recording's ReplayGain multiplier.
+fn effective_volume(position: f64, gain: f64) -> f64 {
+    volume_amplitude(position) * gain
 }
 
 impl Drop for Player {
@@ -301,6 +331,14 @@ mod tests {
         // Positions outside the scale are clamped rather than inverted.
         assert_eq!(volume_amplitude(-0.4), 0.0);
         assert_eq!(volume_amplitude(1.4), 1.0);
+    }
+
+    #[test]
+    fn gain_scales_the_volume_curve() {
+        assert_eq!(effective_volume(1.0, 1.0), 1.0);
+        // Half slider travel is 0.125 amplitude; a ×2 normalization lifts
+        // it to 0.25 without touching the user's position.
+        assert!((effective_volume(0.5, 2.0) - 0.25).abs() < 1e-9);
     }
 
     #[test]

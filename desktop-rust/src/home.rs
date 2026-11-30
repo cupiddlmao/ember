@@ -63,6 +63,8 @@ mod tests {
             album: album.into(),
             duration_ms: 180_000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         }
     }
 

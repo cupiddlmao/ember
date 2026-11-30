@@ -41,6 +41,7 @@ final class PlayerController: NSObject, ObservableObject {
     private var playbackRequested = false
     private var artworkTask: Task<Void, Never>?
     private var artwork: MPMediaItemArtwork?
+    private var baseVolume: Float = 1
 
     override init() {
         super.init()
@@ -75,6 +76,7 @@ final class PlayerController: NSObject, ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
+        applyGainVolume()
         player.play()
         updateNowPlayingMetadata()
         loadArtwork(for: track)
@@ -152,7 +154,16 @@ final class PlayerController: NSObject, ObservableObject {
     /// iOS has no in-app volume slider; AVPlayer's item gain is the only level
     /// this app controls, so a remote volume command maps onto it here.
     func setVolume(_ position: Double) {
-        player.volume = Float(max(0, min(1, position)))
+        baseVolume = Float(max(0, min(1, position)))
+        applyGainVolume()
+    }
+
+    /// The user's level, times the current recording's ReplayGain
+    /// normalization. AVPlayer clamps its volume at 1, so the multiplier
+    /// only ever pulls loud recordings down or lifts quiet ones to unity.
+    private func applyGainVolume() {
+        let gain = Float(track?.gainMultiplier ?? 1)
+        player.volume = min(1, baseVolume * gain)
     }
 
     func stop() {
