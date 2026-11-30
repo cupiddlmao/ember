@@ -181,7 +181,7 @@ struct PlaybackSyncCheck {
         let playTrackBody = PlaybackSyncCore.playTrackBody(
             target: "desktop-one",
             tracks: [durationed, PlaybackSyncCore.TrackSummary(
-                id: "abc12345678", title: "Other", artist: "Artist")],
+                id: "abc1234567890abc", title: "Other", artist: "Artist")],
             index: 1)
         assert(playTrackBody?["action"] as? String == "play_track")
         assert(playTrackBody?["target"] as? String == "desktop-one")
@@ -201,14 +201,14 @@ struct PlaybackSyncCheck {
             "positionMs": 4_000,
             "tracks": [
                 ["id": "d0d0d0d0d0d0d0d0", "title": "One", "artist": "A", "durationMs": 100],
-                ["id": "abc12345678", "title": "Two", "artist": "B"]
+                ["id": "abc1234567890abc", "title": "Two", "artist": "B"]
             ]
         ])
         assert(playTrackCommand == .playTrack(
             tracks: [
                 PlaybackSyncCore.TrackSummary(
                     id: "d0d0d0d0d0d0d0d0", title: "One", artist: "A", durationMs: 100),
-                PlaybackSyncCore.TrackSummary(id: "abc12345678", title: "Two", artist: "B")
+                PlaybackSyncCore.TrackSummary(id: "abc1234567890abc", title: "Two", artist: "B")
             ],
             index: 1,
             positionMs: 4_000))
