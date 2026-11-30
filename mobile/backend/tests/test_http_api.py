@@ -321,47 +321,6 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(self.error_body(body)[0], "invalid_query")
 
-    def test_audio_response_is_authenticated_audio_mp4(self):
-        status, content_type, body = self.request("/v1/tracks/dQw4w9WgXcQ/audio")
-        self.assertEqual(status, 200)
-        self.assertEqual(content_type, "audio/mp4")
-        self.assertEqual(body, b"fake-m4a-audio")
-        self.assertEqual(self.service.audio_calls, ["dQw4w9WgXcQ"])
-
-        status, _, body = self.request("/v1/tracks/dQw4w9WgXcQ/audio", token=None)
-        self.assertEqual(status, 401)
-        self.assertEqual(self.service.audio_calls, ["dQw4w9WgXcQ"])
-
-    def test_invalid_track_id_is_not_found(self):
-        status, _, body = self.request("/v1/tracks/too-short/audio")
-        self.assertEqual(status, 404)
-        self.assertEqual(self.error_body(body)[0], "not_found")
-        self.assertEqual(self.service.audio_calls, [])
-
-    def test_audio_distinguishes_broken_signin_from_a_refused_recording(self):
-        self.service.error = SignInBrokenError(
-            "Ember's saved YouTube cookies are missing, so YouTube refused this recording."
-        )
-        status, _, body = self.request("/v1/tracks/dQw4w9WgXcQ/audio")
-        self.assertEqual(status, 502)
-        self.assertEqual(self.error_body(body)[0], "signin_broken")
-
-        # A recording YouTube simply will not serve keeps the per-track code
-        # the iPhone client already skips.
-        self.service.error = UpstreamError("YouTube could not provide this audio.")
-        status, _, body = self.request("/v1/tracks/dQw4w9WgXcQ/audio")
-        self.assertEqual(status, 502)
-        self.assertEqual(self.error_body(body)[0], "upstream_error")
-
-    def test_upstream_errors_are_safe_and_specific(self):
-        self.service.error = UpstreamError("YouTube could not provide this audio.")
-        status, _, body = self.request("/v1/tracks/dQw4w9WgXcQ/audio")
-        self.assertEqual(status, 502)
-        code, message = self.error_body(body)
-        self.assertEqual(code, "upstream_error")
-        self.assertEqual(message, "YouTube could not provide this audio.")
-        self.assertNotIn(TOKEN, body.decode())
-
     def test_internal_errors_do_not_leak_details(self):
         self.service.error = RuntimeError(f"secret {TOKEN} at /private/server/path")
         status, _, body = self.request("/v1/search?q=music")

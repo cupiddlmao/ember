@@ -58,10 +58,9 @@ DEFAULT_SEARCH_LIMIT = 20
 MAX_QUERY_CHARS = 200
 MAX_RAW_QUERY_CHARS = 512
 MAX_PLAYLIST_RAW_QUERY_CHARS = 8192
-AUDIO_ROUTE = re.compile(r"^/v1/tracks/([\w-]{11})/audio$", re.ASCII)
+AUDIO_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/audio$", re.ASCII)
+ARTWORK_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
 LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
-LOCAL_AUDIO_ROUTE = re.compile(r"^/v1/local/tracks/([0-9a-f]{16})/audio$", re.ASCII)
-LOCAL_ARTWORK_ROUTE = re.compile(r"^/v1/local/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
 LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
 PLAYLIST_ROUTE = re.compile(r"^/v1/playlists/([\w-]{10,200})$", re.ASCII)
 LYRICS_ROUTE = re.compile(r"^/v1/tracks/([\w-]{11})/lyrics$", re.ASCII)
@@ -404,6 +403,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _route(self, parsed) -> int:
         client = self._client_key()
+        # Cover art is public: lock-screen artwork loads cannot carry the
+        # bearer key, and the bytes are album art, not private data.
+        artwork = ARTWORK_ROUTE.fullmatch(self._route_path(parsed.path))
+        if artwork:
+            return self._artwork(artwork.group(1))
         authorized = self._authorized()
         if authorized and not self.server.limiter.allow(client):
             return self._too_many_requests()
@@ -460,12 +464,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         local_refresh = LOCAL_REFRESH_ROUTE.fullmatch(route_path)
         if local_refresh:
             return self._local_refresh()
-        local_audio = LOCAL_AUDIO_ROUTE.fullmatch(route_path)
-        if local_audio:
-            return self._local_audio(local_audio.group(1))
-        local_artwork = LOCAL_ARTWORK_ROUTE.fullmatch(route_path)
-        if local_artwork:
-            return self._local_artwork(local_artwork.group(1))
         if self.command not in ("GET", "HEAD"):
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
@@ -759,57 +757,6 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"tracks": tracks})
         return HTTPStatus.OK
 
-    def _audio(self, video_id: str) -> int:
-        if not self._begin_job():
-            return HTTPStatus.SERVICE_UNAVAILABLE
-        try:
-            path = self.server.service.audio_file(video_id)
-        except ValueError:
-            self._send_error(HTTPStatus.BAD_REQUEST, "invalid_track", "Invalid track ID.")
-            return HTTPStatus.BAD_REQUEST
-        except SignInBrokenError as error:
-            # A distinct code lets the phone stop and name the broken sign-in
-            # instead of silently counting every gated track as unavailable.
-            self._send_error(HTTPStatus.BAD_GATEWAY, "signin_broken", str(error))
-            return HTTPStatus.BAD_GATEWAY
-        except UpstreamError as error:
-            self._send_error(HTTPStatus.BAD_GATEWAY, "upstream_error", str(error))
-            return HTTPStatus.BAD_GATEWAY
-        except Exception as error:
-            logger.error("Audio preparation failed (%s)", type(error).__name__)
-            self._send_error(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "The server could not prepare this audio.",
-            )
-            return HTTPStatus.INTERNAL_SERVER_ERROR
-        finally:
-            self.server.jobs.release()
-
-        try:
-            handle = Path(path).open("rb")
-        except OSError:
-            self._send_error(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "The prepared audio is unavailable.",
-            )
-            return HTTPStatus.INTERNAL_SERVER_ERROR
-
-        with handle:
-            size = handle.seek(0, 2)
-            handle.seek(0)
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "audio/mp4")
-            self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", f'attachment; filename="{video_id}.m4a"')
-            self.send_header("Cache-Control", "private, max-age=86400")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            if self.command != "HEAD":
-                shutil.copyfileobj(handle, self.wfile, length=64 * 1024)
-        return HTTPStatus.OK
-
     def _playlist_preview(self, parsed) -> int:
         if len(parsed.query) > MAX_PLAYLIST_RAW_QUERY_CHARS:
             self._send_error(
@@ -1036,7 +983,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
         return 200
 
-    def _local_audio(self, track_id: str) -> int:
+    def _audio(self, track_id: str) -> int:
         if self.command not in ("GET", "HEAD"):
             self._send_error(
                 405,
@@ -1107,7 +1054,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     remaining -= len(chunk)
         return status
 
-    def _local_artwork(self, track_id: str) -> int:
+    def _artwork(self, track_id: str) -> int:
         if self.command not in ("GET", "HEAD"):
             self._send_error(
                 405,
