@@ -533,15 +533,33 @@ def store_norm(value: str) -> str:
 def artist_matches(row_artist: str, hit_artist: str) -> bool:
     """True when one of the row's artists plausibly is the hit's artist.
 
-    Collaborative rows carry comma-separated names; any part counts.
+    Collaborative rows carry comma-separated names; any part counts. A
+    containment must be substantial: "Misery" is not "Misery and
+    Company", but a featured credit or a short label variant is.
     """
     hit = store_norm(hit_artist)
     if not hit:
         return False
-    return any(
-        len(part) >= 3 and (part in hit or hit in part)
-        for part in (store_norm(name) for name in row_artist.split(","))
-    )
+    for part in (store_norm(name) for name in row_artist.split(",")):
+        if len(part) < 3:
+            continue
+        if part == hit or part in hit or hit in part:
+            shorter, longer = sorted((part, hit), key=len)
+            if len(shorter) * 2 >= len(longer) or shorter == hit:
+                return True
+    return False
+
+
+def title_keys(title: str) -> tuple[str, str]:
+    """The normalized title and one without recording variants.
+
+    Editions hide the song: "Creep - 2017 Remaster" is "Creep" here, as
+    is "Fall For You (Acoustic)". Matching the stripped form prefers the
+    plain recording without refusing the exact edition.
+    """
+    stripped = re.sub(r"[\(\[].*?[\)\]]", " ", title)
+    stripped = re.sub(r"\s[-–—]\s.*$", " ", stripped)
+    return store_norm(title), store_norm(stripped) or store_norm(title)
 
 
 def deezer_rows(path: str, query: str, limit: int, timeout: int = 5) -> list:
@@ -571,20 +589,31 @@ def store_best_hit(item: dict) -> dict | None:
     """The one catalog hit that plausibly is this recording, or None.
 
     Only hits whose artist matches the row's artist are candidates, so an
-    ambiguous song title can never download the wrong recording.
+    ambiguous song title can never download the wrong recording. Among
+    the artist matches the exact title wins; failing that, the plainest
+    (shortest) title that matches without its edition markers.
     """
     query = f"{item['artist']} {item['title']}"
     candidates = [
         hit
-        for row in deezer_rows("/search", query, 5)
+        for row in deezer_rows("/search", query, 8)
         if (hit := store_hit(row, "track")) is not None
     ]
     matching = [hit for hit in candidates if artist_matches(item["artist"], hit["artist"])]
     if not matching:
         return None
-    title = store_norm(item["title"])
-    exact = [hit for hit in matching if store_norm(hit["title"]) == title]
-    return (exact or matching)[0]
+    exact_title, stripped_title = title_keys(item["title"])
+    exact = [hit for hit in matching if store_norm(hit["title"]) == exact_title]
+    if exact:
+        return min(exact, key=lambda hit: len(store_norm(hit["title"])))
+    plain = [
+        hit
+        for hit in matching
+        if title_keys(hit["title"])[1] == stripped_title
+    ]
+    if plain:
+        return min(plain, key=lambda hit: len(store_norm(hit["title"])))
+    return matching[0]
 
 
 def store_match(command: dict) -> dict:

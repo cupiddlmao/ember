@@ -638,6 +638,29 @@ class StoreBridgeTests(unittest.TestCase):
         )
         self.assertEqual(envelope["data"]["matches"][0]["hit"]["id"], "9")
 
+    def test_match_rejects_lookalike_artists(self):
+        # "Misery" is not "Misery and Company": a substring that doubles the
+        # length is a different band, however well the title matches.
+        self.stub.search_rows = [
+            {"id": 4, "title": "Let Me Drown", "artist": {"name": "Misery and Company"}, "duration": 200},
+        ]
+        envelope = self.run_action(
+            {"op": "match", "items": [{"title": "Drown Me", "artist": "Misery"}]}
+        )
+        self.assertIsNone(envelope["data"]["matches"][0]["hit"])
+
+    def test_match_prefers_the_plain_recording_over_editions(self):
+        self.stub.search_rows = [
+            {"id": 8, "title": "Song (Live)", "artist": {"name": "Band"}, "duration": 200},
+            {"id": 9, "title": "Song", "artist": {"name": "Band"}, "duration": 200},
+        ]
+        envelope = self.run_action(
+            {"op": "match", "items": [{"title": "Song (Deluxe)", "artist": "Band"}]}
+        )
+        # The exact title fires first when it exists; edition markers are
+        # stripped only to rescue rows like "Creep - 2017 Remaster".
+        self.assertEqual(envelope["data"]["matches"][0]["hit"]["id"], "9")
+
     def test_match_validates_the_item_list(self):
         for items in (None, [], "text", [{"title": "Only"}], [{"title": 5, "artist": "x"}], "x" * 1):
             with self.subTest(items=items):
