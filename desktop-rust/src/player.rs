@@ -70,10 +70,12 @@ impl Player {
                     .factory()
                     .is_some_and(|factory| factory.name() == "souphttpsrc")
                 {
-                    let headers =
-                        soup::MessageHeaders::new(soup::MessageHeadersType::Request);
-                    headers.append("Authorization", &authorization);
-                    source.set_property("extra-headers", headers);
+                    // gstsouphttpsrc reads each field of the extra-headers
+                    // structure as one header name and value.
+                    let extra = gst::Structure::builder("extra-headers")
+                        .field("Authorization", authorization.as_str())
+                        .build();
+                    source.set_property("extra-headers", extra);
                 }
                 None
             });
@@ -213,6 +215,21 @@ impl Drop for Player {
 mod tests {
     use super::*;
     use gtk4::gio::prelude::FileExt;
+
+    /// The bearer header reaches souphttpsrc as a structure, the only type
+    /// the property accepts. Setting a SoupMessageHeaders here is exactly
+    /// the crash that aborted playback at launch.
+    #[test]
+    fn soup_source_takes_the_bearer_header_as_a_structure() {
+        gst::init().expect("gstreamer");
+        let Some(source) = gst::ElementFactory::make("souphttpsrc").build().ok() else {
+            return; // plugin not installed in this environment
+        };
+        let extra = gst::Structure::builder("extra-headers")
+            .field("Authorization", "Bearer test-key-for-the-structure")
+            .build();
+        source.set_property("extra-headers", extra);
+    }
 
     #[test]
     fn webm_audio_seeks_to_requested_time_without_resuming_paused_playback() {
