@@ -7,9 +7,24 @@ struct Track: Identifiable, Codable, Equatable {
     let album: String
     let durationMs: Int
     let artworkUrl: URL?
+    var gainDb: Double? = nil
+    var peak: Double? = nil
 
     var duration: Double {
         max(0, Double(durationMs) / 1000)
+    }
+
+    /// The linear normalization this recording carries (ReplayGain 2.0),
+    /// capped by its own peak so a positive gain can never clip it.
+    /// AVPlayer's volume tops out at 1, so a quiet recording is lifted at
+    /// most to unity; loud recordings are pulled all the way down.
+    var gainMultiplier: Double {
+        guard let gainDb else { return 1 }
+        var multiplier = min(4, pow(10, gainDb / 20))
+        if let peak, peak > 0 {
+            multiplier = min(multiplier, 1 / peak)
+        }
+        return multiplier
     }
 
     var durationText: String {

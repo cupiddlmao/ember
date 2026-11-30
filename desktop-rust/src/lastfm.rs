@@ -718,6 +718,8 @@ mod tests {
             album: "Album".into(),
             duration_ms: 180000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         };
         let row =
             json!({"id":"bbbbbbbbbbbbbbbb","title":"Related","artist":"Artist","durationMs":180000});

@@ -257,7 +257,8 @@ class ApiTests(unittest.TestCase):
         payload = json.loads(body)
         (row,) = payload["tracks"]
         self.assertEqual(
-            set(row), {"id", "title", "artist", "album", "durationMs", "artworkUrl"}
+            set(row), {"id", "title", "artist", "album", "durationMs", "artworkUrl",
+                 "gainDb", "peak", "albumGainDb", "albumPeak"}
         )
         self.assertEqual(row["id"], "0123456789abcdef")
         self.assertEqual(row["title"], "Test Song")
@@ -480,7 +481,8 @@ class ApiTests(unittest.TestCase):
             [f"Suggested Seed {index}" for index in (0, 2, 4, 6, 8)],
         )
         self.assertEqual(
-            set(tracks[0]), {"id", "title", "artist", "album", "durationMs", "artworkUrl"}
+            set(tracks[0]), {"id", "title", "artist", "album", "durationMs", "artworkUrl",
+                 "gainDb", "peak", "albumGainDb", "albumPeak"}
         )
         self.assertEqual(
             [row["title"] for row in self.catalog.matched],
