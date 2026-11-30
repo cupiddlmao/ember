@@ -14,8 +14,13 @@ import fcntl
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unicodedata
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -27,6 +32,15 @@ MAX_LYRIC_LINES = 800
 MAX_LYRIC_TEXT_CHARS = 500
 MAX_LYRIC_TIMESTAMP_MS = 24 * 60 * 60 * 1000
 MAX_ARTWORK_URL_CHARS = 2048
+DEEZER_COVER_HOST = "e-cdns-images.dzcdn.net"
+# Deezer's public catalog API answers search without any account.
+DEEZER_API = "https://api.deezer.com"
+MAX_STORE_HITS = 25
+MAX_STORE_ITEMS = 20
+RIP_TIMEOUT = 480
+STORE_AUDIO_SUFFIXES = {
+    ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".aiff", ".wma", ".ape", ".wv",
+}
 MAX_DURATION_MS = 86_400_000
 TRACK_ID = re.compile(r"[0-9a-f]{16}", re.ASCII)
 URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
@@ -439,13 +453,234 @@ def configure_error() -> RequestError:
     )
 
 
+def store_api() -> str:
+    return os.environ.get("EMBER_DEEZER_API", DEEZER_API).rstrip("/")
+
+
+def store_artwork(value: object) -> str | None:
+    """One Deezer cover URL, or nothing. The catalog API is trusted to name
+    its own image host; anything else never reaches the UI."""
+    if not isinstance(value, str) or not value or len(value) > MAX_ARTWORK_URL_CHARS:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return None
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != DEEZER_COVER_HOST
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+    ):
+        return None
+    return value
+
+
+def store_hit(row: object, kind: str) -> dict | None:
+    """One bounded search hit; rows that do not parse are simply dropped."""
+    if not isinstance(row, dict):
+        return None
+    item_id = row.get("id")
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or not 0 < item_id < 10**19:
+        return None
+    try:
+        title = text_value(row.get("title"), "recording title", 300)
+        artist_row = row.get("artist")
+        album_row = row.get("album")
+        artist = text_value(
+            artist_row.get("name") if isinstance(artist_row, dict) else None,
+            "recording artist", 300,
+        )
+    except ValueError:
+        return None
+    album = ""
+    if kind == "track":
+        try:
+            album = optional_text(
+                album_row.get("name", "") if isinstance(album_row, dict) else "",
+                "recording album", 300,
+            )
+        except ValueError:
+            return None
+    duration = row.get("duration", 0) if kind == "track" else 0
+    try:
+        duration_ms = int(duration) * 1000
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= duration_ms <= 86_400_000:
+        return None
+    cover = (
+        (album_row.get("cover_medium") if isinstance(album_row, dict) else None)
+        if kind == "track"
+        else row.get("cover_medium")
+    )
+    return {
+        "id": str(item_id),
+        "kind": kind,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "durationMs": duration_ms,
+        "artworkUrl": store_artwork(cover),
+    }
+
+
+def store_search(query: str) -> dict:
+    """Deezer catalog hits for one query: songs first, then albums."""
+    hits = []
+    for path, kind, limit in (("/search", "track", MAX_STORE_HITS), ("/search/album", "album", 8)):
+        url = f"{store_api()}{path}?" + urllib.parse.urlencode({"q": query, "limit": limit})
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                raw = response.read(1024 * 1024 + 1)
+        except (urllib.error.URLError, OSError):
+            raise RuntimeError(
+                "The music catalog is unreachable. Check the connection and retry."
+            ) from None
+        if len(raw) > 1024 * 1024:
+            raise RuntimeError("The music catalog returned too much data.")
+        try:
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, ValueError):
+            raise RuntimeError("The music catalog returned invalid data.") from None
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeError("The music catalog returned invalid data.")
+        for row in rows:
+            hit = store_hit(row, kind)
+            if hit is not None:
+                hits.append(hit)
+    return {"hits": hits[:MAX_STORE_HITS]}
+
+
+def rip_binary() -> str:
+    configured = os.environ.get("EMBER_RIP_BIN", "").strip()
+    if configured:
+        return configured
+    found = shutil.which("rip")
+    if found:
+        return found
+    home = Path.home() / ".local/bin/rip"
+    if home.is_file():
+        return str(home)
+    raise RuntimeError(
+        "streamrip is not installed. Install it (uv tool install streamrip) "
+        "and sign in to Deezer once with `rip config`."
+    )
+
+
+def store_item(value: object, index: int) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"Item {index} is not a recording.")
+    kind = value.get("kind")
+    if kind not in ("track", "album"):
+        raise ValueError(f"Item {index} must name a song or an album.")
+    item_id = value.get("id")
+    if not isinstance(item_id, str) or not re.fullmatch(r"[0-9]{1,19}", item_id):
+        raise ValueError(f"Item {index} has an invalid recording id.")
+    row = {"kind": kind, "id": item_id}
+    for key, label in (("title", "title"), ("artist", "artist")):
+        value_text = value.get(key)
+        if not isinstance(value_text, str):
+            value_text = ""
+        row[key] = text_value(value_text or "Unknown", f"Item {index} {label}", 300)
+    return row
+
+
+def store_download(command: dict) -> dict:
+    """Download items with streamrip and add them to the shared library."""
+    items = command.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_STORE_ITEMS:
+        raise ValueError(f"Send 1-{MAX_STORE_ITEMS} songs or albums to download.")
+    rows = [store_item(value, index + 1) for index, value in enumerate(items)]
+    from library_client import Rejected, connection, upload_file
+
+    rip = rip_binary()
+    server, key = connection()
+    added, existing, failed = [], [], []
+    for row in rows:
+        label = f"{row['artist']} - {row['title']}"
+        staging = tempfile.mkdtemp(prefix="ember-store-")
+        try:
+            link = f"https://www.deezer.com/{row['kind']}/{row['id']}"
+            completed = subprocess.run(
+                [rip, "--folder", staging, "--no-progress", "--no-db", "url", link],
+                capture_output=True,
+                timeout=RIP_TIMEOUT,
+            )
+            if completed.returncode != 0:
+                raise RuntimeError("streamrip could not download this item.")
+            files = sorted(
+                path for path in Path(staging).rglob("*")
+                if path.is_file() and not path.name.startswith(".")
+                and path.suffix.lower() in STORE_AUDIO_SUFFIXES
+            )
+            if not files:
+                failed.append({"item": label, "message": "The source had no file for this item."})
+                continue
+            for file in files:
+                try:
+                    receipt = upload_file(server, key, file.name, file)
+                except Rejected as error:
+                    failed.append({"item": label, "message": error.message or "The server refused this file."})
+                    continue
+                except (RuntimeError, ValueError, OSError):
+                    failed.append({"item": label, "message": "The file could not be sent to the library."})
+                    continue
+                row_payload = receipt.get("track") if isinstance(receipt, dict) else None
+                if not isinstance(row_payload, dict):
+                    failed.append({"item": label, "message": "The server returned an invalid receipt."})
+                    continue
+                if isinstance(receipt, dict) and receipt.get("existing"):
+                    existing.append(row_payload)
+                else:
+                    added.append(row_payload)
+        except subprocess.TimeoutExpired:
+            failed.append({"item": label, "message": "The download timed out."})
+        except OSError:
+            failed.append({"item": label, "message": "streamrip is not available on this machine."})
+        except RuntimeError as error:
+            failed.append({"item": label, "message": str(error)})
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    return {"added": added, "existing": existing, "failed": failed}
+
+
+def store_action(command: object, real_stdout) -> None:
+    """Search and download from the music store; stdout stays protocol-only."""
+    if not isinstance(command, dict):
+        raise RequestError("Invalid store command.")
+    operation = command.get("op")
+    if operation == "search":
+        query = command.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise RequestError("Enter a song or artist.")
+        query = query.strip()
+        if len(query) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in query):
+            raise RequestError("Enter a song or artist (200 characters max).")
+        emit(real_stdout, {"ok": True, "data": store_search(query.strip())})
+        return
+    if operation == "download":
+        try:
+            payload = store_download(command)
+        except ValueError as error:
+            raise RequestError(str(error)) from None
+        emit(real_stdout, {"ok": True, "data": payload})
+        return
+    raise RequestError("Unknown store command.")
+
+
 def run(real_stdout) -> None:
     request = read_request()
     action = request.get("action")
-    if action not in {"search", "resolve", "lyrics", "cache", "clear_cache", "library", "lastfm", "csv_import"}:
+    if action not in {"search", "resolve", "lyrics", "cache", "clear_cache", "library", "lastfm", "csv_import", "store"}:
         raise RequestError("Unknown music bridge action.")
 
     sys.path.insert(0, str(ROOT))
+    if action == "store":
+        store_action(request.get("command"), real_stdout)
+        return
     if action == "csv_import":
         csv_import_action(request.get("command"), real_stdout)
         return

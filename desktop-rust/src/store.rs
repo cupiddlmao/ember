@@ -1,0 +1,303 @@
+//! The music store: search hits from the public catalog and download
+//! receipts from the shared library.
+//!
+//! Every field crossing the bridge is validated here before the UI sees it.
+//! Store ids name the external catalog (digits); receipt rows are library
+//! rows with the local content-hash ids.
+
+use serde::Deserialize;
+
+const MAX_HITS: usize = 25;
+const MAX_ROWS: usize = 64;
+const MAX_TEXT: usize = 300;
+const MAX_MESSAGE: usize = 240;
+const MAX_URL: usize = 2048;
+const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The only image host a store hit may name.
+pub const COVER_HOST: &str = "e-cdns-images.dzcdn.net";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StoreKind {
+    Track,
+    Album,
+}
+
+impl StoreKind {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "track" => Some(Self::Track),
+            "album" => Some(Self::Album),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreHit {
+    pub id: String,
+    pub kind: StoreKind,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub artwork_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoreSearchData {
+    pub hits: Vec<StoreHit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreFailure {
+    pub item: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoreReceipt {
+    pub added: Vec<crate::library::LibraryTrack>,
+    pub existing: Vec<crate::library::LibraryTrack>,
+    pub failed: Vec<StoreFailure>,
+}
+
+fn clean_text(value: &str, limit: usize) -> Result<String, ()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > limit
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn optional_text(value: &str, limit: usize) -> Result<String, ()> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    clean_text(value, limit)
+}
+
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 19 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn cover_url(value: &Option<String>) -> Result<Option<String>, ()> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > MAX_URL || value.chars().any(char::is_control) {
+        return Err(());
+    }
+    let (scheme, rest) = value.split_once("://").ok_or(())?;
+    if scheme != "https" {
+        return Err(());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || !authority.eq_ignore_ascii_case(COVER_HOST) {
+        return Err(());
+    }
+    Ok(Some(value.clone()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawHit {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    album: String,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    artwork_url: Option<String>,
+}
+
+impl TryFrom<RawHit> for StoreHit {
+    type Error = ();
+
+    fn try_from(raw: RawHit) -> Result<Self, ()> {
+        if !digits(&raw.id) {
+            return Err(());
+        }
+        let kind = StoreKind::parse(&raw.kind).ok_or(())?;
+        let duration_ms = if kind == StoreKind::Track {
+            if raw.duration_ms > MAX_DURATION_MS {
+                return Err(());
+            }
+            raw.duration_ms
+        } else {
+            0
+        };
+        Ok(StoreHit {
+            id: raw.id,
+            kind,
+            title: clean_text(&raw.title, MAX_TEXT)?,
+            artist: clean_text(&raw.artist, MAX_TEXT)?,
+            album: optional_text(&raw.album, MAX_TEXT)?,
+            duration_ms,
+            artwork_url: cover_url(&raw.artwork_url)?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSearch {
+    #[serde(default)]
+    hits: Vec<RawHit>,
+}
+
+#[derive(Deserialize)]
+struct RawFailure {
+    #[serde(default)]
+    item: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct RawReceipt {
+    #[serde(default)]
+    added: Vec<crate::library::LibraryTrack>,
+    #[serde(default)]
+    existing: Vec<crate::library::LibraryTrack>,
+    #[serde(default)]
+    failed: Vec<RawFailure>,
+}
+
+fn library_row(row: &crate::library::LibraryTrack) -> bool {
+    !row.id.is_empty()
+        && row.id.len() <= 64
+        && row.id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !row.title.trim().is_empty()
+        && row.title.chars().count() <= MAX_TEXT
+        && !row.title.chars().any(char::is_control)
+        && row.artist.chars().count() <= MAX_TEXT
+        && !row.artist.chars().any(char::is_control)
+        && row.duration_ms <= MAX_DURATION_MS
+}
+
+impl StoreSearchData {
+    pub fn parse(value: serde_json::Value) -> Result<Self, ()> {
+        let raw: RawSearch = serde_json::from_value(value).map_err(|_| ())?;
+        if raw.hits.len() > MAX_HITS {
+            return Err(());
+        }
+        let mut hits = Vec::with_capacity(raw.hits.len());
+        for hit in raw.hits {
+            hits.push(StoreHit::try_from(hit)?);
+        }
+        Ok(Self { hits })
+    }
+}
+
+impl StoreReceipt {
+    /// Folds one downloaded item's result into the running summary.
+    pub fn absorb(&mut self, other: Self) {
+        self.added.extend(other.added);
+        self.existing.extend(other.existing);
+        self.failed.extend(other.failed);
+    }
+
+    pub fn parse(value: serde_json::Value) -> Result<Self, ()> {
+        let raw: RawReceipt = serde_json::from_value(value).map_err(|_| ())?;
+        if raw.added.len() + raw.existing.len() > MAX_ROWS || raw.failed.len() > MAX_ROWS {
+            return Err(());
+        }
+        for row in raw.added.iter().chain(&raw.existing) {
+            if !library_row(row) {
+                return Err(());
+            }
+        }
+        let mut failed = Vec::with_capacity(raw.failed.len());
+        for failure in raw.failed {
+            failed.push(StoreFailure {
+                item: optional_text(&failure.item, MAX_TEXT)?,
+                message: clean_text(&failure.message, MAX_MESSAGE).unwrap_or_else(|_| {
+                    "This item could not be added to your library.".to_owned()
+                }),
+            });
+        }
+        Ok(Self {
+            added: raw.added,
+            existing: raw.existing,
+            failed,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_shaped_hits() {
+        let data = StoreSearchData::parse(json!({"hits": [
+            {"id": "3135556", "kind": "track", "title": "Awake", "artist": "Tycho",
+             "album": "Awake", "durationMs": 284000,
+             "artworkUrl": "https://e-cdns-images.dzcdn.net/images/cover/x/250x250.jpg"},
+            {"id": "99", "kind": "album", "title": "Dive", "artist": "Tycho",
+             "durationMs": 500000, "artworkUrl": null}
+        ]}))
+        .expect("valid hits");
+        assert_eq!(data.hits.len(), 2);
+        assert_eq!(data.hits[0].duration_ms, 284000);
+        assert!(data.hits[0].artwork_url.is_some());
+        // An album carries no track duration; the bridge sends no cover when
+        // the catalog named a foreign host.
+        assert_eq!(data.hits[1].duration_ms, 0);
+        assert!(data.hits[1].artwork_url.is_none());
+    }
+
+    #[test]
+    fn rejects_hostile_hits() {
+        for hit in [
+            json!({"id": "../etc", "kind": "track", "title": "A", "artist": "B"}),
+            json!({"id": "5", "kind": "podcast", "title": "A", "artist": "B"}),
+            json!({"id": "5", "kind": "track", "title": "bad\u{0001}", "artist": "B"}),
+            json!({"id": "5", "kind": "track", "title": "", "artist": "B"}),
+            json!({"id": "5", "kind": "track", "title": "A", "artist": "B",
+                   "artworkUrl": "http://e-cdns-images.dzcdn.net/x.jpg"}),
+            json!({"id": "5", "kind": "track", "title": "A", "artist": "B",
+                   "artworkUrl": "https://user@e-cdns-images.dzcdn.net/x.jpg"}),
+            json!({"id": "5", "kind": "track", "title": "A", "artist": "B",
+                   "artworkUrl": "https://evil.example/x.jpg"}),
+        ] {
+            assert!(StoreSearchData::parse(json!({"hits": [hit]})).is_err());
+        }
+        let mut many = Vec::new();
+        for _ in 0..=MAX_HITS {
+            many.push(json!({"id": "5", "kind": "track", "title": "A", "artist": "B"}));
+        }
+        assert!(StoreSearchData::parse(json!({"hits": many})).is_err());
+    }
+
+    #[test]
+    fn parses_receipts_and_bounds_failures() {
+        let receipt = StoreReceipt::parse(json!({
+            "added": [{"id": "0123456789abcdef", "title": "A", "artist": "B", "durationMs": 1000}],
+            "existing": [],
+            "failed": [{"item": "C - D", "message": "streamrip could not download this item."}]
+        }))
+        .expect("valid receipt");
+        assert_eq!(receipt.added.len(), 1);
+        assert_eq!(receipt.failed[0].item, "C - D");
+        assert!(StoreReceipt::parse(json!({
+            "added": [{"id": "zz", "title": "A", "artist": "B"}],
+            "existing": [], "failed": []
+        }))
+        .is_err());
+    }
+}
