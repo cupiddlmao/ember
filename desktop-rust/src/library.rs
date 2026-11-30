@@ -4062,15 +4062,22 @@ mod tests {
         assert!(rx.try_recv().is_err(), "opening the menu must not refresh");
         let choices = menu.popover().unwrap().child().unwrap();
         // The surface carries GTK's shadow margin; the menu itself is what must
-        // stay compact: two 30 px rows plus the popover's 6 px padding.
+        // stay compact: three 30 px rows (fill gaps, rename, delete) plus the
+        // popover's 6 px padding.
         assert!(
-            choices.width() <= 160 && choices.height() <= 100,
+            choices.width() <= 160 && choices.height() <= 140,
             "playlist menu is oversized: {}x{}",
             choices.width(),
             choices.height()
         );
-        let rename = choices
+        let fill = choices
             .first_child()
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert_eq!(fill.label().as_deref(), Some("Fill gaps"));
+        let rename = fill
+            .next_sibling()
             .unwrap()
             .downcast::<gtk4::Button>()
             .unwrap();
