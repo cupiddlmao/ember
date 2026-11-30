@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from mobile.backend import replaygain
 from mobile.backend.http_api import track_row
 from mobile.backend.library_catalog import LibraryCatalog
 
@@ -52,26 +53,26 @@ def make_audio(path: Path, title=None, artist=None, album=None) -> None:
 
 class MeasurementMath(unittest.TestCase):
     def test_parses_the_analysis_block_from_ffmpeg_output(self):
-        self.assertEqual(scan.parse_loudnorm(LOUDNORM_OUTPUT), (-23.40, -1.71))
+        self.assertEqual(replaygain.parse_loudnorm(LOUDNORM_OUTPUT), (-23.40, -1.71))
 
     def test_unparseable_output_is_skipped(self):
-        self.assertIsNone(scan.parse_loudnorm("no json here"))
-        self.assertIsNone(scan.parse_loudnorm("{ not json }"))
+        self.assertIsNone(replaygain.parse_loudnorm("no json here"))
+        self.assertIsNone(replaygain.parse_loudnorm("{ not json }"))
 
     def test_track_gain_is_the_reference_minus_the_loudness(self):
-        gain_db, peak = scan.track_values(-23.40, -1.71)
+        gain_db, peak = replaygain.track_values(-23.40, -1.71)
         self.assertAlmostEqual(gain_db, 5.40, places=2)
         self.assertAlmostEqual(peak, 0.821, places=3)
 
     def test_silence_is_left_alone(self):
-        self.assertEqual(scan.track_values(-72.0, -90.0), (0.0, 0.0))
+        self.assertEqual(replaygain.track_values(-72.0, -90.0), (0.0, 0.0))
 
     def test_album_gain_keeps_the_album_dynamics(self):
         # Two equally loud tracks: the album gain equals the track gain.
-        self.assertAlmostEqual(scan.album_gain([-20.0, -20.0]), 2.0, places=3)
+        self.assertAlmostEqual(replaygain.album_gain([-20.0, -20.0]), 2.0, places=3)
         # One loud and one quiet track: the album gain sits between the
         # two track gains (−8 and +12), leaning toward the loud one.
-        gain = scan.album_gain([-10.0, -30.0])
+        gain = replaygain.album_gain([-10.0, -30.0])
         self.assertTrue(-8.0 < gain < -2.0, gain)
 
     def test_merge_recomputes_album_gains_across_resumed_batches(self):
@@ -178,3 +179,56 @@ class SidecarToRow(unittest.TestCase):
         )
         # A second run measures nothing new.
         self.assertEqual(scan.main(["--music-root", str(self.root)]), 0)
+
+
+class ImportSidecar(unittest.TestCase):
+    """The import sidecar: where recordings measured at import land."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gains_path = self.root / "library" / ".replaygain.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_recorded_gains_are_served_and_survive_a_reload(self):
+        make_audio(self.root / "tone.flac", title="Tone", artist="X")
+        catalog = LibraryCatalog(self.root, gains_path=self.gains_path)
+        catalog.refresh()
+        entry = catalog.all()[0]
+        with self.assertRaises(KeyError):
+            catalog.set_gain("0" * 16, {"gain_db": -1.0})
+        updated = catalog.set_gain(
+            entry.id, {"lufs": -21.75, "gain_db": 3.75, "peak": 0.82}
+        )
+        self.assertEqual(updated.gain_db, 3.75)
+        self.assertEqual(catalog.all()[0].gain_db, 3.75)
+        # A fresh process reads the same measurement back.
+        fresh = LibraryCatalog(self.root, gains_path=self.gains_path)
+        fresh.refresh()
+        self.assertEqual(fresh.all()[0].gain_db, 3.75)
+        self.assertEqual(fresh.all()[0].peak, 0.82)
+
+    def test_the_import_sidecar_merges_over_the_scan_sidecar(self):
+        make_audio(self.root / "tone.flac", title="Tone", artist="X")
+        catalog = LibraryCatalog(self.root, gains_path=self.gains_path)
+        catalog.refresh()
+        entry = catalog.all()[0]
+        # The bulk scan has one value for the recording...
+        (self.root / ".replaygain.json").write_text(
+            json.dumps(
+                {"version": 1, "tracks": {entry.id: {"gain_db": 3.75, "peak": 0.82}}}
+            )
+        )
+        # ...and an import measured it again later.
+        self.gains_path.parent.mkdir(parents=True)
+        self.gains_path.write_text(
+            json.dumps(
+                {"version": 1, "tracks": {entry.id: {"gain_db": 0.0, "peak": 0.5}}}
+            )
+        )
+        catalog.refresh()
+        entry = catalog.all()[0]
+        self.assertEqual(entry.gain_db, 0.0)
+        self.assertEqual(entry.peak, 0.5)
