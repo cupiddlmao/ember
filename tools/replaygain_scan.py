@@ -129,6 +129,8 @@ def write_sidecar(path: Path, tracks: dict) -> None:
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(payload)
+        # mkstemp is 0600, but the backend reads this as another user.
+        os.chmod(temp, 0o644)
         os.replace(temp, path)
     except BaseException:
         try:
