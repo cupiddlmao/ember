@@ -55,6 +55,19 @@ pub struct StoreFailure {
     pub message: String,
 }
 
+/// One missing playlist row and the catalog hit chosen for it, if any.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreMatchRow {
+    pub title: String,
+    pub artist: String,
+    pub hit: Option<StoreHit>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoreMatchData {
+    pub matches: Vec<StoreMatchRow>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreReceipt {
     pub added: Vec<crate::library::LibraryTrack>,
@@ -176,6 +189,28 @@ struct RawReceipt {
     failed: Vec<RawFailure>,
 }
 
+#[derive(Default, Deserialize)]
+struct RawMatchItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+}
+
+#[derive(Deserialize)]
+struct RawMatch {
+    #[serde(default)]
+    item: RawMatchItem,
+    #[serde(default)]
+    hit: Option<RawHit>,
+}
+
+#[derive(Deserialize)]
+struct RawMatchData {
+    #[serde(default)]
+    matches: Vec<RawMatch>,
+}
+
 fn library_row(row: &crate::library::LibraryTrack) -> bool {
     !row.id.is_empty()
         && row.id.len() <= 64
@@ -199,6 +234,27 @@ impl StoreSearchData {
             hits.push(StoreHit::try_from(hit)?);
         }
         Ok(Self { hits })
+    }
+}
+
+impl StoreMatchData {
+    pub fn parse(value: serde_json::Value) -> Result<Self, ()> {
+        let raw: RawMatchData = serde_json::from_value(value).map_err(|_| ())?;
+        if raw.matches.len() > MAX_ROWS {
+            return Err(());
+        }
+        let mut matches = Vec::with_capacity(raw.matches.len());
+        for row in raw.matches {
+            matches.push(StoreMatchRow {
+                title: clean_text(&row.item.title, MAX_TEXT)?,
+                artist: clean_text(&row.item.artist, MAX_TEXT)?,
+                hit: match row.hit {
+                    Some(hit) => Some(StoreHit::try_from(hit)?),
+                    None => None,
+                },
+            });
+        }
+        Ok(Self { matches })
     }
 }
 
@@ -282,6 +338,31 @@ mod tests {
             many.push(json!({"id": "5", "kind": "track", "title": "A", "artist": "B"}));
         }
         assert!(StoreSearchData::parse(json!({"hits": many})).is_err());
+    }
+
+    #[test]
+    fn parses_match_rows_and_rejects_hostile_ones() {
+        let data = StoreMatchData::parse(json!({"matches": [
+            {"item": {"title": "Fall For You", "artist": "Secondhand Serenade"},
+             "hit": {"id": "3", "kind": "track", "title": "Fall For You",
+                     "artist": "Secondhand Serenade", "durationMs": 211000}},
+            {"item": {"title": "Dumb Summer", "artist": "Helen 55"}, "hit": null}
+        ]}))
+        .expect("valid matches");
+        assert_eq!(data.matches.len(), 2);
+        assert_eq!(data.matches[0].hit.as_ref().unwrap().id, "3");
+        assert!(data.matches[1].hit.is_none());
+        // A hit that fails validation rejects the whole reply, and an item
+        // without its names is not a row.
+        assert!(StoreMatchData::parse(json!({"matches": [
+            {"item": {"title": "A", "artist": "B"},
+             "hit": {"id": "../x", "kind": "track", "title": "A", "artist": "B"}}
+        ]}))
+        .is_err());
+        assert!(StoreMatchData::parse(json!({"matches": [
+            {"item": {"title": "A"}, "hit": null}
+        ]}))
+        .is_err());
     }
 
     #[test]
