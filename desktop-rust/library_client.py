@@ -21,9 +21,7 @@ MAX_RECOMMENDATIONS = 15
 # seed, so they get a longer budget than an ordinary library read while still
 # fitting inside the bridge's 35-second library job.
 RECOMMENDATIONS_TIMEOUT = 25
-TRACK_ID = re.compile(r"[A-Za-z0-9_-]{11}", re.ASCII)
-ARTWORK_HOSTS = {"i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"}
-ARTWORK_HOSTS.update(f"lh{index}.googleusercontent.com" for index in range(3, 7))
+TRACK_ID = re.compile(r"[0-9a-f]{16}", re.ASCII)
 
 
 def root():
@@ -100,6 +98,26 @@ def connection():
     if not key or len(key) > 4096 or any(ord(ch) < 33 or ord(ch) > 126 for ch in key):
         raise ValueError("Enter the existing Ember access key in Settings.")
     return address, key
+
+
+def music_root():
+    """The music library folder: connection.json's musicRoot, or the env.
+
+    The folder is the same one the API catalog scans - a mounted drive or a
+    network share - and holds the actual files the desktop plays.
+    """
+    configured = ""
+    try:
+        configured = str(read_json(root() / "connection.json", 16384).get("musicRoot") or "").strip()
+    except (OSError, ValueError):
+        pass
+    configured = configured or os.environ.get("EMBER_MUSIC_ROOT", "").strip()
+    path = Path(configured) if configured else None
+    if path is None or not path.is_dir():
+        raise ValueError(
+            "Set musicRoot in the Ember connection settings to the music library folder."
+        )
+    return path
 
 
 class Rejected(Exception):
@@ -181,8 +199,8 @@ def lastfm(command):
     return payload
 
 
-def valid_artwork(value):
-    """Only the thumbnail hosts the server may store, or nothing."""
+def valid_artwork(value, track_id):
+    """This track's own HTTPS artwork URL on the server, or nothing."""
     if not isinstance(value, str) or len(value) > 2048 or any(
         character.isspace() or ord(character) < 32 for character in value
     ):
@@ -193,7 +211,7 @@ def valid_artwork(value):
         or parsed.username is not None
         or parsed.password is not None
         or parsed.port is not None
-        or (parsed.hostname or "").lower() not in ARTWORK_HOSTS
+        or parsed.path != f"/v1/tracks/{track_id}/artwork"
     ):
         return None
     return value
@@ -222,8 +240,8 @@ def recommendation_track(value):
         "artist": artist.strip(),
         "album": "",
         "durationMs": duration,
-        "artworkUrl": valid_artwork(value.get("artworkUrl")),
-        "source": "youtube",
+        "artworkUrl": valid_artwork(value.get("artworkUrl"), track_id),
+        "source": "local",
     }
 
 

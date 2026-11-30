@@ -484,19 +484,19 @@ def csv_file(value: object, label: str) -> Path:
 
 
 def csv_import_action(command: object, real_stdout) -> None:
-    """Run one approved-CSV import step through the checkout's existing script.
+    """Run one CSV import step against the local music library.
 
-    The script owns idempotent retries and saved receipts; the bridge only
-    validates inputs, captures its user-facing messages and keeps stdout as
-    protocol. A preview (apply=False) never writes; an apply replays the exact
-    saved payload on retry, exactly as the command line does.
+    Matching happens inside the importer against the on-disk catalog; the
+    bridge validates inputs, carries the messages and keeps stdout as
+    protocol. A preview (apply=False) never writes; an apply saves through
+    the shared library with a deterministic request id, so a retry after a
+    dropped response cannot duplicate songs.
     """
-    from library_client import Rejected
+    from library_client import Rejected, music_root
 
     if not isinstance(command, dict):
         raise RequestError("Invalid import command.")
     source = csv_file(command.get("source"), "CSV")
-    report = csv_file(command.get("report"), "match report")
     title = str(command.get("title") or "").strip()
     if not 1 <= len(title) <= 120 or any(ord(ch) < 32 for ch in title):
         raise RequestError("Enter a playlist title of 1–120 characters.")
@@ -505,25 +505,22 @@ def csv_import_action(command: object, real_stdout) -> None:
         raise RequestError("Choose an import mode.")
     apply = command.get("apply") is True
     try:
-        from tools import import_ember_playlist as importer
+        root = music_root()
+    except ValueError as error:
+        raise RequestError(str(error)) from None
+    try:
+        from tools import import_local_playlists as importer
     except ImportError:
         raise DependencyError(
             "The checkout import module is unavailable. Check the checkout files."
         ) from None
-    action = {
-        "import": importer.run,
-        "add": importer.add_new,
-        "repair": importer.repair_albums,
-    }[mode]
-    captured = io.StringIO()
     try:
-        with contextlib.redirect_stdout(captured):
-            detail = action(source, report, title, apply)
+        messages, detail = importer.run(source, title, mode, root, apply)
     except Rejected:
         fail(
             real_stdout,
             "rejected",
-            "Ember rejected the import. Its saved state is retained; retry the same import unchanged.",
+            "Ember rejected the import. Retry the same import unchanged.",
         )
         return
     except ValueError as error:
@@ -536,7 +533,6 @@ def csv_import_action(command: object, real_stdout) -> None:
             "The import could not be saved. Check Ember Settings and the connection, then retry the same import.",
         )
         return
-    messages = [line for line in captured.getvalue().splitlines() if line]
     emit(real_stdout, {"ok": True, "data": {"messages": messages, "playlist": detail}})
 
 
