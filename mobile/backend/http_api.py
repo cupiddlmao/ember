@@ -30,7 +30,7 @@ from .playback_service import (
     PlaybackCoordinator,
 )
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 def build_commit() -> str:
