@@ -15,10 +15,10 @@ There is no single version constant; four places have to be edited by hand.
 
 | Component | Where | Current |
 | --- | --- | --- |
-| Desktop | `desktop-rust/Cargo.toml` | `0.6.0` |
-| Backend | `mobile/backend/http_api.py` (`VERSION`) | `0.6.0` |
-| Backend image | `mobile/backend/docker-compose.yml` (`image:`) | `ember-mobile-api:0.6.0` |
-| iPhone | `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` | `0.6.0` / `6` |
+| Desktop | `desktop-rust/Cargo.toml` | `0.7.0` |
+| Backend | `mobile/backend/http_api.py` (`VERSION`) | `0.7.0` |
+| Backend image | `mobile/backend/docker-compose.yml` (`image:`) | `ember-mobile-api:0.7.0` |
+| iPhone | `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` | `0.7.0` / `7` |
 
 ```bash
 grep -m1 '^version' desktop-rust/Cargo.toml
@@ -52,12 +52,12 @@ grep -E 'MARKETING_VERSION|CURRENT_PROJECT_VERSION' \
 ```bash
 python -m unittest discover -s tests -t . -q
 cd desktop-rust && python -m unittest -q test_bridge.py test_cache.py test_library.py
-cd desktop-rust && cargo test --locked          # 84 passed, 13 ignored
+cd desktop-rust && cargo test --locked          # 112 passed, 19 ignored
 .venv/bin/python -m unittest discover -s mobile/backend/tests -t . -v
 ```
 
 - [ ] Every command exits `0`.
-- [ ] `cargo test` still reports **13 ignored**. A higher number means new
+- [ ] `cargo test` still reports **19 ignored**. A higher number means new
       display coverage was added that this run did not execute — the ignored
       tests are the ones that catch visual regressions.
 
@@ -152,7 +152,7 @@ docker compose -p ember-mobile ps
 ```bash
 set -a; . ./.env; set +a
 curl -fsS -H "Authorization: Bearer $EMBER_API_TOKEN" \
-  http://127.0.0.1:18080/v1/health      # {"status":"ok","version":"0.6.0","commit":"…"}
+  http://127.0.0.1:18080/v1/health      # {"status":"ok","version":"0.7.0","commit":"…"}
 # `commit` must be the full SHA you checked out. "unknown" means you built
 # without EMBER_GIT_COMMIT: rebuild with it, do not ship the unstamped image.
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18080/v1/health   # 401
