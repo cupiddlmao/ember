@@ -712,8 +712,7 @@ mod tests {
     #[test]
     fn radio_keeps_seed_first_deduplicates_and_rejects_bad_responses() {
         let seed = Track {
-            id: "aaaaaaaaaaa".into(),
-            uri: "https://music.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            id: "aaaaaaaaaaaaaaaa".into(),
             name: "Seed".into(),
             artists: vec!["Artist".into()],
             album: "Album".into(),
@@ -721,7 +720,7 @@ mod tests {
             artwork_url: None,
         };
         let row =
-            json!({"id":"bbbbbbbbbbb","title":"Related","artist":"Artist","durationMs":180000});
+            json!({"id":"bbbbbbbbbbbbbbbb","title":"Related","artist":"Artist","durationMs":180000});
         let seed_row =
             serde_json::to_value(crate::library::LibraryTrack::from_track(&seed)).unwrap();
         let tracks = radio_mix(
@@ -731,7 +730,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            ["aaaaaaaaaaa", "bbbbbbbbbbb"]
+            ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]
         );
         for value in [
             json!({"tracks":[]}),
@@ -815,9 +814,9 @@ esac
 
     fn fake_checkout(script: &str) -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("temp checkout");
-        let core = root.path().join("core");
-        fs::create_dir_all(&core).expect("core dir");
-        fs::write(core.join("music.py"), "# stub\n").expect("music.py");
+        let backend = root.path().join("mobile/backend");
+        fs::create_dir_all(&backend).expect("backend dir");
+        fs::write(backend.join("lyrics_service.py"), "# stub\n").expect("lyrics_service.py");
         let bridge_dir = root.path().join("desktop-rust");
         fs::create_dir_all(&bridge_dir).expect("bridge dir");
         fs::write(bridge_dir.join("bridge.py"), "# stub\n").expect("bridge.py");

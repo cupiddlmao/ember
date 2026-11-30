@@ -18,10 +18,8 @@ MAX_PLAYLIST_IDS = 10000  # Includes deleted IDs, which must never be reused.
 MAX_ENTRIES = 5000
 MAX_RECEIPTS = 1000
 TRACK_FIELDS = {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"}
-ARTWORK_HOSTS = {"i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"}
-ARTWORK_HOSTS.update(f"lh{i}.googleusercontent.com" for i in range(3, 7))
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Each entry upgrades a database from its key to the next version. A step is either
 # a SQL statement or a callable taking the connection. Raise SCHEMA_VERSION and append
@@ -40,6 +38,12 @@ _MIGRATIONS: dict[int, tuple] = {
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
             request_id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
             status INTEGER NOT NULL, result TEXT NOT NULL)""",
+    ),
+    # Earlier builds stored provider-shaped track JSON. Version 2 only records
+    # whether an entry is known to be unavailable; its original JSON stays in
+    # `track` until it can be matched to the local catalog.
+    1: (
+        "ALTER TABLE entries ADD COLUMN unavailable INTEGER NOT NULL DEFAULT 0",
     ),
 }
 
@@ -84,10 +88,10 @@ def track_metadata(value):
     if not isinstance(value, dict) or set(value) - TRACK_FIELDS:
         raise invalid("Only canonical track metadata may be stored.")
     track_id = value.get("id")
-    if not isinstance(track_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", track_id):
-        raise invalid("A canonical YouTube recording ID is required.")
-    if value.get("source", "youtube") != "youtube":
-        raise invalid("Only YouTube recording references are supported.")
+    if not isinstance(track_id, str) or not re.fullmatch(r"[0-9a-f]{16}", track_id):
+        raise invalid("A local library track ID is required.")
+    if value.get("source", "local") != "local":
+        raise invalid("Only local library recordings are supported.")
     duration = value.get("durationMs", 0)
     if type(duration) is not int or not 0 <= duration <= 86400000:
         raise invalid("Invalid recording duration.")
@@ -96,31 +100,127 @@ def track_metadata(value):
         artwork = text(artwork, 2048)
         try:
             url = urlsplit(artwork)
-            valid = (url.scheme == "https" and url.hostname in ARTWORK_HOSTS
+            valid = (url.scheme == "https"
                      and url.username is None and url.password is None and url.port is None
+                     and url.path == f"/v1/tracks/{track_id}/artwork"
                      and not any(ch.isspace() for ch in artwork))
         except ValueError:
             valid = False
         if not valid:
-            raise invalid("Artwork must use an approved HTTPS thumbnail host.")
-    return {"id": track_id, "source": "youtube", "title": text(value.get("title"), 300),
+            raise invalid("Artwork must be this track's own HTTPS artwork URL.")
+    return {"id": track_id, "source": "local", "title": text(value.get("title"), 300),
             "artist": text(value.get("artist"), 300), "album": text(value.get("album", ""), 300, True),
             "durationMs": duration, "artworkUrl": artwork}
 
 
-def entries_metadata(value):
+def legacy_track_metadata(value):
+    """Validate an old provider-shaped row without pretending it is local.
+
+    These rows are only kept so a user can see and remove an unmatched entry.
+    They are never served as playable local tracks and their artwork is never
+    fetched from the old provider.
+    """
+    if not isinstance(value, dict) or set(value) - TRACK_FIELDS:
+        raise invalid("Only canonical track metadata may be stored.")
+    track_id = value.get("id")
+    if not isinstance(track_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", track_id):
+        raise invalid("An unavailable entry needs its original track ID.")
+    duration = value.get("durationMs", 0)
+    if type(duration) is not int or not 0 <= duration <= 86400000:
+        raise invalid("Invalid recording duration.")
+    return {
+        "id": track_id,
+        "title": text(value.get("title") or "Unavailable track", 300),
+        "artist": text(value.get("artist") or "Unknown artist", 300),
+        "album": text(value.get("album", ""), 300, True),
+        "durationMs": duration,
+        "artworkUrl": None,
+    }
+
+
+def entries_metadata(value, allow_unavailable=False):
     if not isinstance(value, list) or len(value) > MAX_ENTRIES:
         raise invalid(f"A playlist can contain at most {MAX_ENTRIES} entries.")
+    allowed = {"id", "track"} | ({"unavailable"} if allow_unavailable else set())
     entries, seen = [], set()
     for entry in value:
-        if not isinstance(entry, dict) or set(entry) != {"id", "track"}:
+        if not isinstance(entry, dict) or set(entry) not in (allowed, {"id", "track"}):
             raise invalid("Each entry needs its own UUID and track metadata.")
         entry_id = identifier(entry["id"])
         if entry_id in seen:
             raise invalid("Entry IDs must be unique; duplicate songs need different entry IDs.")
         seen.add(entry_id)
-        entries.append({"id": entry_id, "track": track_metadata(entry["track"])})
+        unavailable = entry.get("unavailable", False)
+        if not isinstance(unavailable, bool):
+            raise invalid("The unavailable flag must be true or false.")
+        track = (legacy_track_metadata(entry["track"])
+                 if unavailable else track_metadata(entry["track"]))
+        entries.append({"id": entry_id, "track": track, "unavailable": unavailable})
     return entries
+
+
+def local_track(value):
+    """Return canonical local metadata, or None for a legacy/invalid row."""
+    try:
+        return track_metadata(value)
+    except LibraryError:
+        return None
+
+
+def unavailable_track(entry_id, value):
+    """A safe display row for an entry the local catalog cannot resolve."""
+    row = value if isinstance(value, dict) else {}
+    track_id = row.get("id")
+    if not isinstance(track_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", track_id):
+        track_id = hashlib.sha256(entry_id.encode()).hexdigest()[:16]
+
+    def safe(key, fallback, limit=300):
+        candidate = row.get(key)
+        if not isinstance(candidate, str):
+            return fallback
+        candidate = candidate.strip()
+        if not candidate or len(candidate) > limit or any(
+            unicodedata.category(ch) in ("Cc", "Cs") for ch in candidate
+        ):
+            return fallback
+        return candidate
+
+    duration = row.get("durationMs", 0)
+    if type(duration) is not int or not 0 <= duration <= 86400000:
+        duration = 0
+    return {
+        "id": track_id,
+        "source": "legacy",
+        "title": safe("title", "Unavailable track"),
+        "artist": safe("artist", "Unknown artist"),
+        "album": safe("album", ""),
+        "durationMs": duration,
+        # Never keep a provider artwork host. A missing local match has no cover.
+        "artworkUrl": None,
+    }
+
+
+def catalog_track(entry, artwork_base=""):
+    base = artwork_base.rstrip("/")
+    artwork = f"{base}/v1/tracks/{entry.id}/artwork" if entry.has_art and base else None
+    value = {
+        "id": entry.id,
+        "source": "local",
+        "title": entry.title,
+        "artist": entry.artist,
+        "album": entry.album,
+        "durationMs": entry.duration_ms,
+        "artworkUrl": artwork,
+    }
+    try:
+        return track_metadata(value)
+    except LibraryError:
+        # Catalog metadata is trusted for playback but may contain a value the
+        # playlist schema does not allow (for example a blank artist). Keep the
+        # entry usable rather than failing the whole playlist.
+        value.update(title=entry.title or "Unavailable track",
+                     artist=entry.artist or "Unknown artist", artworkUrl=None)
+        return track_metadata(value)
 
 
 def backup_sqlite_databases(directory: Path, destination: Path) -> list[Path]:
@@ -163,6 +263,7 @@ class LibraryStore:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
         self.path = directory / "playlists.sqlite3"
+        self._compatibility_backup = None
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
         os.chmod(self.path, 0o600)
@@ -196,6 +297,10 @@ class LibraryStore:
             raise newer_schema_error()
         if version == 0 and db.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
             raise RuntimeError("Unrecognized playlist database; refusing to alter it.")
+        # A brand-new database has nothing to preserve. Once an existing schema is
+        # being upgraded, take one backup at its original version and reuse it for
+        # every later step.
+        backed_up = version == 0
         backup = None
         while version < SCHEMA_VERSION:
             steps = _MIGRATIONS.get(version)
@@ -203,7 +308,9 @@ class LibraryStore:
                 raise RuntimeError(
                     f"No playlist schema migration from version {version} to {version + 1}; "
                     "restore a compatible backup or upgrade Ember.")
-            backup = backup or (self._pre_upgrade_backup(version) if version else None)
+            if not backed_up:
+                backup = self._pre_upgrade_backup(version)
+                backed_up = True
             db.execute("BEGIN IMMEDIATE")
             try:
                 # Another process may have applied this step while we waited for the write
@@ -261,16 +368,98 @@ class LibraryStore:
                 "createdAt": row["created_at"], "updatedAt": row["updated_at"],
                 "trackCount": row["track_count"]}
 
-    def get(self, playlist_id):
+    def _compatibility_backup_once(self, playlist_id):
+        """Keep a copy before the first compatibility rewrite in this process."""
+        if self._compatibility_backup is not None:
+            return
+        # Only take a backup when this playlist actually has a row that cannot be
+        # served as a local track. New or fully migrated libraries stay untouched.
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT track FROM entries WHERE playlist_id=?", (playlist_id,)).fetchall()
+        for item in rows:
+            try:
+                value = json.loads(item["track"])
+            except (TypeError, ValueError):
+                value = None
+            if local_track(value) is None:
+                break
+        else:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+        destination = self.path.parent / f"playlists.compat.{stamp}.backup"
+        try:
+            self.backup(destination)
+        except Exception as error:
+            raise RuntimeError(
+                "The playlist database could not be backed up before upgrading its old "
+                f"entries, so it was left unchanged. Check write access to {self.path.parent} "
+                "and try again.") from error
+        self._compatibility_backup = destination
+
+    def get(self, playlist_id, catalog=None, artwork_base=""):
+        """Read a playlist, mapping old provider rows onto the local catalog.
+
+        Mapping is lazy so a large library is not rewritten at startup. Matched
+        entries are committed transactionally in place; an unmatched entry keeps
+        its original stored JSON and is returned with `unavailable: true`, which
+        keeps the playlist readable without pretending the track can play.
+        """
         identifier(playlist_id)
+        if catalog is not None:
+            self._compatibility_backup_once(playlist_id)
         with closing(self._connect()) as db, db:
-            # One read transaction keeps metadata and membership on the same revision.
-            db.execute("BEGIN")
+            # One transaction keeps metadata and membership on the same revision,
+            # and makes a batch of compatibility rewrites all-or-nothing.
+            db.execute("BEGIN IMMEDIATE" if catalog is not None else "BEGIN")
             row = db.execute("SELECT * FROM playlists WHERE id=? AND deleted=0", (playlist_id,)).fetchone()
             if row is None:
                 raise LibraryError(404, "not_found", "Playlist not found.")
-            entries = [{"id": item["id"], "track": json.loads(item["track"])} for item in
-                       db.execute("SELECT id, track FROM entries WHERE playlist_id=? ORDER BY position", (playlist_id,))]
+            entries = []
+            for item in db.execute(
+                "SELECT id, track, unavailable FROM entries WHERE playlist_id=? ORDER BY position",
+                (playlist_id,),
+            ):
+                try:
+                    stored = json.loads(item["track"])
+                except (TypeError, ValueError):
+                    stored = None
+                current = local_track(stored)
+                if current is not None:
+                    entries.append({"id": item["id"], "track": current})
+                    continue
+                matched = None
+                if catalog is not None and isinstance(stored, dict):
+                    try:
+                        matched = catalog.match(stored)
+                    except Exception:
+                        # A malformed stored row or an unavailable catalog must
+                        # not make every other entry in the playlist unreadable.
+                        matched = None
+                if matched is not None:
+                    try:
+                        mapped = catalog_track(matched, artwork_base)
+                    except Exception:
+                        mapped = None
+                    if mapped is not None:
+                        if catalog is not None:
+                            db.execute(
+                                "UPDATE entries SET track=?, unavailable=0 WHERE playlist_id=? AND id=?",
+                                (json.dumps(mapped), playlist_id, item["id"]),
+                            )
+                        entries.append({"id": item["id"], "track": mapped})
+                        continue
+                if catalog is not None and not item["unavailable"]:
+                    # Keep `track` byte-for-byte; only record that it is known to
+                    # be unmatched. The next read can try matching it again.
+                    db.execute(
+                        "UPDATE entries SET unavailable=1 WHERE playlist_id=? AND id=?",
+                        (playlist_id, item["id"]),
+                    )
+                entries.append({
+                    "id": item["id"],
+                    "track": unavailable_track(item["id"], stored),
+                    "unavailable": True,
+                })
             data = self._summary({**dict(row), "track_count": len(entries)})
             data["entries"] = entries
             return data
@@ -295,7 +484,7 @@ class LibraryStore:
         name, entries = "", []
         if method != "DELETE":
             name = text(payload["name"], 120)
-            entries = entries_metadata(payload["entries"])
+            entries = entries_metadata(payload["entries"], allow_unavailable=method == "PUT")
         canonical = [method, playlist_id, expected, name, entries]
         fingerprint = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
         with closing(self._connect()) as db, db:
@@ -316,6 +505,41 @@ class LibraryStore:
                 raise LibraryError(404, "not_found", "Playlist not found.")
             elif row["revision"] != expected:
                 raise LibraryError(409, "revision_conflict", "Playlist changed on another device. Reload before editing.")
+            stored = {}
+            if method == "PUT":
+                stored = {
+                    item["id"]: (item["track"], bool(item["unavailable"]))
+                    for item in db.execute(
+                        "SELECT id, track, unavailable FROM entries WHERE playlist_id=?",
+                        (playlist_id,),
+                    )
+                }
+                incoming = {item["id"]: item for item in entries}
+                for entry_id, (raw, known_unavailable) in stored.items():
+                    try:
+                        is_local = local_track(json.loads(raw)) is not None
+                    except (TypeError, ValueError):
+                        is_local = False
+                    if not is_local and not known_unavailable and entry_id not in incoming:
+                        raise LibraryError(
+                            409,
+                            "playlist_needs_migration",
+                            "This playlist has older entries that have not been checked against "
+                            "the local catalog. Reload the playlist before editing; unmatched "
+                            "songs stay available as unavailable entries.",
+                        )
+                for item in entries:
+                    if not item["unavailable"]:
+                        continue
+                    if item["id"] not in stored:
+                        raise invalid("Only an existing unmatched entry can be marked unavailable.")
+                    raw, known_unavailable = stored[item["id"]]
+                    try:
+                        already_local = local_track(json.loads(raw)) is not None
+                    except (TypeError, ValueError):
+                        already_local = False
+                    if already_local and not known_unavailable:
+                        raise invalid("A local library track cannot be marked unavailable.")
             now = datetime.now(timezone.utc).isoformat()
             revision = expected + 1
             if method == "POST":
@@ -325,9 +549,16 @@ class LibraryStore:
                 db.execute("UPDATE playlists SET name=?, revision=?, updated_at=?, deleted=? WHERE id=?",
                            (name if method != "DELETE" else "", revision, now, int(method == "DELETE"), playlist_id))
                 db.execute("DELETE FROM entries WHERE playlist_id=?", (playlist_id,))
-            db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?)",
-                           [(playlist_id, item["id"], index, json.dumps(item["track"]))
-                            for index, item in enumerate(entries)])
+            rows = []
+            for index, item in enumerate(entries):
+                if method == "PUT" and item["unavailable"]:
+                    # Preserve the original row untouched; the client only saw a
+                    # sanitized display copy.
+                    raw = stored[item["id"]][0]
+                else:
+                    raw = json.dumps(item["track"])
+                rows.append((playlist_id, item["id"], index, raw, int(item.get("unavailable", False))))
+            db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
             result = {"id": playlist_id, "revision": revision, "deleted": method == "DELETE"}
             status = 201 if method == "POST" else 200
             db.execute("INSERT INTO receipts(request_id,fingerprint,status,result) VALUES (?,?,?,?)",

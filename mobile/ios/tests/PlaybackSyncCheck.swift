@@ -34,7 +34,7 @@ struct PlaybackSyncCheck {
         // The heartbeat payload matches the desktop/backend wire shape.
         let identity = PlaybackSyncCore.DeviceIdentity(id: "iphone-1", name: "Noah's iPhone")
         let track = PlaybackSyncCore.TrackSummary(
-            id: "dQw4w9WgXcQ", title: "Song", artist: "Artist")
+            id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist")
         let body = PlaybackSyncCore.heartbeatBody(
             identity: identity, track: track, positionMs: -1,
             playing: true, volume: 4, claim: true)
@@ -46,11 +46,11 @@ struct PlaybackSyncCheck {
         assert(body["playing"] as? Bool == true)
         assert(body["volume"] as? Double == 1)
         assert(body["claim"] as? Bool == true)
-        assert((body["track"] as? [String: Any])?["id"] as? String == "dQw4w9WgXcQ")
+        assert((body["track"] as? [String: Any])?["id"] as? String == "d0d0d0d0d0d0d0d0")
         // The recording length travels when known: mirrors build their seek
         // bar from it.
         let durationed = PlaybackSyncCore.TrackSummary(
-            id: "dQw4w9WgXcQ", title: "Song", artist: "Artist", durationMs: 212_000)
+            id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist", durationMs: 212_000)
         let durationedBody = PlaybackSyncCore.heartbeatBody(
             identity: identity, track: durationed, positionMs: 0,
             playing: true, volume: 1, claim: false)
@@ -71,11 +71,11 @@ struct PlaybackSyncCheck {
           {"seq":1,"action":"pause"},
           {"seq":2,"action":"volume","value":2.5},
           {"seq":4,"action":"definitely-not-real"},
-          {"seq":5,"action":"transfer","trackId":"dQw4w9WgXcQ","positionMs":-5},
+          {"seq":5,"action":"transfer","trackId":"d0d0d0d0d0d0d0d0","positionMs":-5},
           {"seq":6,"action":"next"},
           {"seq":6,"action":"previous"},
-          {"seq":7,"action":"transfer","trackId":"dQw4w9WgXcQ","positionMs":1500,
-           "track":{"id":"dQw4w9WgXcQ","title":"Relayed Song","artist":"Relayed Artist"}}
+          {"seq":7,"action":"transfer","trackId":"d0d0d0d0d0d0d0d0","positionMs":1500,
+           "track":{"id":"d0d0d0d0d0d0d0d0","title":"Relayed Song","artist":"Relayed Artist"}}
         ]}
         """#
         let reply = PlaybackSyncCore.parseHeartbeat(Data(replyJSON.utf8))
@@ -85,15 +85,15 @@ struct PlaybackSyncCheck {
         assert(reply?.commands[1].command == .volume(1))
         assert(reply?.commands[2].command == .seek(61_000))
         assert(reply?.commands[3].command == .transfer(
-            trackID: "dQw4w9WgXcQ", track: nil, positionMs: 0))
+            trackID: "d0d0d0d0d0d0d0d0", track: nil, positionMs: 0))
         let repeatedSeq = reply?.commands[4].command
         assert(repeatedSeq == .next || repeatedSeq == .previous)
         // The newer command carries the source track summary so a receiver
         // without the recording queued can start it.
         assert(reply?.commands[5].command == .transfer(
-            trackID: "dQw4w9WgXcQ",
+            trackID: "d0d0d0d0d0d0d0d0",
             track: PlaybackSyncCore.TrackSummary(
-                id: "dQw4w9WgXcQ", title: "Relayed Song", artist: "Relayed Artist"),
+                id: "d0d0d0d0d0d0d0d0", title: "Relayed Song", artist: "Relayed Artist"),
             positionMs: 1_500))
         assert(PlaybackSyncCore.parseHeartbeat(Data(#"{"active":true}"#.utf8)) == nil)
 
@@ -103,9 +103,9 @@ struct PlaybackSyncCheck {
         assert(PlaybackSyncCore.command(from: ["action": "seek", "value": "9"]) == nil)
         assert(PlaybackSyncCore.command(from: ["action": "volume", "value": -2]) == .volume(0))
         let legacyTransfer = PlaybackSyncCore.command(
-            from: ["action": "transfer", "trackId": "dQw4w9WgXcQ"])
+            from: ["action": "transfer", "trackId": "d0d0d0d0d0d0d0d0"])
         assert(legacyTransfer == .transfer(
-            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
+            trackID: "d0d0d0d0d0d0d0d0", track: nil, positionMs: nil))
         let badTransfer = PlaybackSyncCore.command(
             from: ["action": "transfer", "trackId": "short", "positionMs": 900])
         assert(badTransfer == .transfer(trackID: nil, track: nil, positionMs: 900))
@@ -113,35 +113,35 @@ struct PlaybackSyncCheck {
         // A well-formed summary parses into the transfer command.
         let summarizedTransfer = PlaybackSyncCore.command(from: [
             "action": "transfer",
-            "trackId": "dQw4w9WgXcQ",
+            "trackId": "d0d0d0d0d0d0d0d0",
             "positionMs": 1500,
-            "track": ["id": "dQw4w9WgXcQ", "title": "Song", "artist": "Artist"]
+            "track": ["id": "d0d0d0d0d0d0d0d0", "title": "Song", "artist": "Artist"]
         ])
         assert(summarizedTransfer == .transfer(
-            trackID: "dQw4w9WgXcQ",
+            trackID: "d0d0d0d0d0d0d0d0",
             track: PlaybackSyncCore.TrackSummary(
-                id: "dQw4w9WgXcQ", title: "Song", artist: "Artist"),
+                id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist"),
             positionMs: 1_500))
 
         // A malformed or incomplete summary is ignored without losing the
         // command itself.
         let badSummary = PlaybackSyncCore.command(from: [
-            "action": "transfer", "trackId": "dQw4w9WgXcQ",
+            "action": "transfer", "trackId": "d0d0d0d0d0d0d0d0",
             "track": ["id": "short", "title": "Song", "artist": "Artist"]
         ])
         assert(badSummary == .transfer(
-            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
+            trackID: "d0d0d0d0d0d0d0d0", track: nil, positionMs: nil))
         let blankSummary = PlaybackSyncCore.command(from: [
-            "action": "transfer", "trackId": "dQw4w9WgXcQ",
-            "track": ["id": "dQw4w9WgXcQ", "title": "  ", "artist": "Artist"]
+            "action": "transfer", "trackId": "d0d0d0d0d0d0d0d0",
+            "track": ["id": "d0d0d0d0d0d0d0d0", "title": "  ", "artist": "Artist"]
         ])
         assert(blankSummary == .transfer(
-            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
+            trackID: "d0d0d0d0d0d0d0d0", track: nil, positionMs: nil))
         let scalarSummary = PlaybackSyncCore.command(from: [
-            "action": "transfer", "trackId": "dQw4w9WgXcQ", "track": "not-an-object"
+            "action": "transfer", "trackId": "d0d0d0d0d0d0d0d0", "track": "not-an-object"
         ])
         assert(scalarSummary == .transfer(
-            trackID: "dQw4w9WgXcQ", track: nil, positionMs: nil))
+            trackID: "d0d0d0d0d0d0d0d0", track: nil, positionMs: nil))
 
         let devicesJSON = #"""
         {"devices":[
@@ -200,14 +200,14 @@ struct PlaybackSyncCheck {
             "index": 1,
             "positionMs": 4_000,
             "tracks": [
-                ["id": "dQw4w9WgXcQ", "title": "One", "artist": "A", "durationMs": 100],
+                ["id": "d0d0d0d0d0d0d0d0", "title": "One", "artist": "A", "durationMs": 100],
                 ["id": "abc12345678", "title": "Two", "artist": "B"]
             ]
         ])
         assert(playTrackCommand == .playTrack(
             tracks: [
                 PlaybackSyncCore.TrackSummary(
-                    id: "dQw4w9WgXcQ", title: "One", artist: "A", durationMs: 100),
+                    id: "d0d0d0d0d0d0d0d0", title: "One", artist: "A", durationMs: 100),
                 PlaybackSyncCore.TrackSummary(id: "abc12345678", title: "Two", artist: "B")
             ],
             index: 1,
@@ -220,7 +220,7 @@ struct PlaybackSyncCheck {
         ]) == nil)
         assert(PlaybackSyncCore.command(from: [
             "action": "play_track", "index": 2,
-            "tracks": [["id": "dQw4w9WgXcQ", "title": "One", "artist": "A"]]
+            "tracks": [["id": "d0d0d0d0d0d0d0d0", "title": "One", "artist": "A"]]
         ]) == nil)
 
         // The mirror snapshot: a playing remote drifts forward by the reply's
@@ -229,7 +229,7 @@ struct PlaybackSyncCheck {
         let listeningJSON = #"""
         {"active":false,"commands":[],"listening":{
           "deviceId":"desktop-one","name":"Noah's PC","kind":"desktop",
-          "track":{"id":"dQw4w9WgXcQ","title":"Song","artist":"Artist","durationMs":212000},
+          "track":{"id":"d0d0d0d0d0d0d0d0","title":"Song","artist":"Artist","durationMs":212000},
           "positionMs":30000,"playing":true,"volume":0.4,"ageMs":1500}}
         """#
         let mirrorReply = PlaybackSyncCore.parseHeartbeat(Data(listeningJSON.utf8))
@@ -241,7 +241,7 @@ struct PlaybackSyncCheck {
         assert(mirror?.playing == true)
         assert(mirror?.volume == 0.4)
         assert(mirror?.track == PlaybackSyncCore.TrackSummary(
-            id: "dQw4w9WgXcQ", title: "Song", artist: "Artist", durationMs: 212_000))
+            id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist", durationMs: 212_000))
         assert(mirror?.position(elapsedMs: 500) == 32_000)
         let pausedMirror = PlaybackSyncCore.ListeningSnapshot(
             deviceID: "desktop-one", name: "Noah's PC", kind: "desktop", track: nil,

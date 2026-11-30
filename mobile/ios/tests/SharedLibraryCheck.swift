@@ -65,16 +65,23 @@ private final class LibraryProtocol: URLProtocol {
 struct SharedLibraryCheck {
     @MainActor
     static func main() async throws {
-        let thumbnail = URL(string: "https://i.ytimg.com/vi/L_r0ZCORnJk/hqdefault.jpg")!
-        assert(ArtworkURL.display(thumbnail)?.lastPathComponent == "maxresdefault.jpg")
-        assert(ArtworkURL.display(thumbnail, fallback: true)?.lastPathComponent == "mqdefault.jpg")
-        let album = URL(string: "https://yt3.googleusercontent.com/cover=w544-h544")!
-        assert(ArtworkURL.display(album) == album)
-        let otherHost = URL(string: "https://example.invalid/vi/L_r0ZCORnJk/hqdefault.jpg")!
-        assert(ArtworkURL.display(otherHost) == otherHost)
-        let badID = URL(string: "https://i.ytimg.com/vi/short/hqdefault.jpg")!
-        assert(ArtworkURL.display(badID) == badID)
-        assert(ArtworkURL.display(nil) == nil)
+        let legacy = """
+        {"id":"entry-1","unavailable":true,"track":{"id":"dQw4w9WgXcQ","title":"Old","artist":"Artist","album":"","durationMs":1000}}
+        """
+        let legacyEntry = try JSONDecoder().decode(SharedPlaylistEntry.self, from: Data(legacy.utf8))
+        assert(legacyEntry.unavailable)
+        let current = SharedPlaylistEntry(track: Track(
+            id: "aaaaaaaaaaaaaaaa", title: "New", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil
+        ))
+        assert(!current.unavailable)
+        let currentJSON = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(current)
+        ) as? [String: Any]
+        assert(currentJSON?["unavailable"] == nil)
+        let legacyJSON = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(legacyEntry)
+        ) as? [String: Any]
+        assert(legacyJSON?["unavailable"] as? Bool == true)
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -90,8 +97,8 @@ struct SharedLibraryCheck {
         await model.refresh()
         assert(model.canEdit)
 
-        let track = Track(id: "dQw4w9WgXcQ", title: "Song", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
-        let accented = Track(id: "dQw4w9WgXcQ", title: "Élan", artist: "Saosin", album: "Translating the Name", durationMs: 1000, artworkUrl: nil)
+        let track = Track(id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let accented = Track(id: "d0d0d0d0d0d0d0d0", title: "Élan", artist: "Saosin", album: "Translating the Name", durationMs: 1000, artworkUrl: nil)
         assert(accented.matchesPlaylistSearch(" ELAN "))
         assert(accented.matchesPlaylistSearch("SAOSIN"))
         assert(accented.matchesPlaylistSearch("translating"))

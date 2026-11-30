@@ -3,9 +3,9 @@ import Foundation
 @main
 struct QueueCheck {
     static func main() {
-        let a = Track(id: "aaaaaaaaaaa", title: "A", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
-        let b = Track(id: "bbbbbbbbbbb", title: "B", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
-        let c = Track(id: "ccccccccccc", title: "C", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let a = Track(id: "aaaaaaaaaaaaaaaa", title: "A", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let b = Track(id: "bbbbbbbbbbbbbbbb", title: "B", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
+        let c = Track(id: "cccccccccccccccc", title: "C", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
 
         var queue = PlaybackQueue()
         queue.replace(tracks: [a, b, c], startingAt: 3)

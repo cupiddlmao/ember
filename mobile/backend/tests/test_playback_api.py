@@ -18,7 +18,7 @@ from mobile.backend.playback_service import (
 )
 
 TOKEN = "test-token-that-is-long-enough-1234"
-TRACK_ID = "dQw4w9WgXcQ"
+TRACK_ID = "0123456789abcdef"
 
 
 class FakeClock:
@@ -181,7 +181,7 @@ class PlaybackCoordinatorTests(unittest.TestCase):
                 "action": "transfer",
                 "target": "desktop-two",
                 "value": None,
-                "trackId": "AAAAAAAAAAA",
+                "trackId": "aaaaaaaaaaaaaaaa",
             }
         )
         command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
@@ -335,7 +335,7 @@ class PlaybackCoordinatorTests(unittest.TestCase):
 
     def test_transfer_embeds_the_source_track_summary(self):
         source_track = {
-            "id": "abcDEF12345",
+            "id": "abcdef1234567890",
             "title": "Source Song",
             "artist": "Source Artist",
         }
@@ -348,7 +348,7 @@ class PlaybackCoordinatorTests(unittest.TestCase):
                 "action": "transfer",
                 "target": "desktop-two",
                 "value": None,
-                "trackId": "abcDEF12345",
+                "trackId": "abcdef1234567890",
             }
         )
         command = self.coordinator.heartbeat(heartbeat_body("desktop-two"))["commands"][0]
@@ -361,7 +361,7 @@ class PlaybackCoordinatorTests(unittest.TestCase):
                 "seq": 1,
                 "action": "transfer",
                 "value": None,
-                "trackId": "abcDEF12345",
+                "trackId": "abcdef1234567890",
                 "positionMs": 61_300,
                 "track": source_track,
             },
@@ -454,7 +454,7 @@ class PlaybackCoordinatorTests(unittest.TestCase):
                 "target": "desktop-one",
                 "tracks": [
                     {"id": TRACK_ID, "title": "One", "artist": "A"},
-                    {"id": "AAAAAAAAAAA", "title": "Two", "artist": "B"},
+                    {"id": "aaaaaaaaaaaaaaaa", "title": "Two", "artist": "B"},
                 ],
                 "index": 1,
                 "positionMs": 4_000,
@@ -471,7 +471,7 @@ class PlaybackCoordinatorTests(unittest.TestCase):
             command["tracks"],
             [
                 {"id": TRACK_ID, "title": "One", "artist": "A"},
-                {"id": "AAAAAAAAAAA", "title": "Two", "artist": "B"},
+                {"id": "aaaaaaaaaaaaaaaa", "title": "Two", "artist": "B"},
             ],
         )
 
@@ -489,14 +489,14 @@ class PlaybackCoordinatorTests(unittest.TestCase):
             {
                 "action": "play_track",
                 "target": "desktop-one",
-                "tracks": [{"id": "AAAAAAAAAAA", "title": "Two", "artist": "B"}],
+                "tracks": [{"id": "aaaaaaaaaaaaaaaa", "title": "Two", "artist": "B"}],
                 "index": 0,
             }
         )
         self.assertGreater(second["seq"], first["seq"])
         commands = self.coordinator.heartbeat(heartbeat_body("desktop-one"))["commands"]
         self.assertEqual(len(commands), 1)
-        self.assertEqual(commands[0]["tracks"][0]["id"], "AAAAAAAAAAA")
+        self.assertEqual(commands[0]["tracks"][0]["id"], "aaaaaaaaaaaaaaaa")
 
     def test_play_track_validates_its_queue(self):
         self.coordinator.heartbeat(heartbeat_body("desktop-one"))
@@ -614,7 +614,7 @@ class PlaybackLongPollTests(unittest.TestCase):
         coordinator.heartbeat(
             heartbeat_body(
                 "desktop-one",
-                track={"id": "AAAAAAAAAAA", "title": "Next", "artist": "B"},
+                track={"id": "aaaaaaaaaaaaaaaa", "title": "Next", "artist": "B"},
                 positionMs=0,
             )
         )
@@ -622,7 +622,7 @@ class PlaybackLongPollTests(unittest.TestCase):
         self.assertFalse(waiter.is_alive())
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(
-            result["reply"]["listening"]["track"]["id"], "AAAAAAAAAAA"
+            result["reply"]["listening"]["track"]["id"], "aaaaaaaaaaaaaaaa"
         )
 
     def test_a_mirror_follower_is_not_woken_by_ordinary_drift(self):
@@ -655,19 +655,14 @@ class PlaybackApiTests(unittest.TestCase):
         root = Path(self.temporary.name)
         settings = Settings(
             token=TOKEN,
-            cache_dir=root / "cache",
             library_dir=root / "library",
-            cache_max_bytes=8 * 1024 * 1024,
-            max_audio_bytes=4 * 1024 * 1024,
             rate_limit_per_minute=1000,
         )
         self.clock = FakeClock()
         self.coordinator = PlaybackCoordinator(clock=self.clock)
         self.server = create_server(
             settings,
-            service=object(),
             address=("127.0.0.1", 0),
-            playlists=object(),
             lyrics=object(),
             library=FakeLibrary(),
             playback=self.coordinator,

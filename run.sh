@@ -6,6 +6,5 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 . ./desktop-env.sh
 ember_ensure_venv
-ember_export_cookies
 cargo build --release --manifest-path desktop-rust/Cargo.toml
 exec desktop-rust/target/release/ember-rust "$@"

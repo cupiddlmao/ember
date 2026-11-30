@@ -9,9 +9,8 @@ pending); Rust integration is implemented and works against the live server (nat
 interaction checks pending).
 This is one private library shared by devices holding the existing Ember bearer key.
 There are no user accounts, provider logins, provider writes or network calls in the
-library store. Existing `/v1/playlists/...` public-provider preview routes are unchanged.
-This stores track references, not audio, playback queue or position. Playback availability
-still depends on the recording/provider.
+library store. This stores references to tracks in the server's local catalog, not audio,
+queue or position. Playback availability depends on the local file still being present.
 
 ## Routes
 
@@ -47,8 +46,8 @@ Create body (generate fresh real UUIDs, not these example IDs):
     {
       "id": "9e12c19b-bb12-4aa3-b9be-9fbd50c70fba",
       "track": {
-        "source": "youtube",
-        "id": "dQw4w9WgXcQ",
+        "source": "local",
+        "id": "0123456789abcdef",
         "title": "Recording title",
         "artist": "Artist",
         "album": "Album",
@@ -62,11 +61,12 @@ Create body (generate fresh real UUIDs, not these example IDs):
 
 `entries: []` creates an empty playlist. Each occurrence has its own UUID, so two
 copies of the same song are separate entries. Keep occurrence UUIDs when reordering.
-Track fields match existing mobile search (`title`, `artist`, `durationMs`, etc.);
-`source` defaults to `youtube`, album/duration/artwork may be omitted. Rust clients
+Track fields match the local catalog search (`title`, `artist`, `durationMs`, etc.);
+`source` defaults to `local`, and album/duration/artwork may be omitted. Rust clients
 must map `name`/`artists`/`duration_ms`/`artwork_url` to these API fields. Track IDs are
-11-character YouTube IDs, duration 0–86400000ms. Artwork is null or bounded HTTPS on
-the canonical YouTube thumbnail allowlist. No URI or temporary audio URL is stored.
+16-character lowercase hex local-catalog IDs, duration 0–86400000ms. Artwork is null or
+the server's own HTTPS `/v1/tracks/<id>/artwork` route for the same track. No URI or
+temporary audio URL is stored.
 Names are 1–120 characters; title/artist/album max 300 each. At most 200 live
 playlists and 5000 entries per playlist. All deleted IDs are retained as tombstones;
 at most 10000 total playlist IDs can be allocated. This prevents deleted IDs being
@@ -149,7 +149,7 @@ if you are recovering Last.fm) into the library volume with UID 10001 ownership 
 0600 permissions, remove old WAL/SHM files from the restored location, then start the
 API. Never restore over a running database.
 
-The playlist schema is `PRAGMA user_version` 1. A database written by a newer Ember, an
+The playlist schema is `PRAGMA user_version` 2. A database written by a newer Ember, an
 unversioned database that already holds tables, or a version with no declared migration
 stops startup without being altered. Upgrades apply one declared step at a time, each
 in its own transaction: a step that fails is rolled back, the database stays at the
@@ -158,17 +158,31 @@ changes an existing database also writes a `playlists.v<N>.<timestamp>.backup` c
 beside it. Any schema change must add a step to `_MIGRATIONS` in
 `mobile/backend/library_store.py` and raise `SCHEMA_VERSION`.
 
+Version 2 adds `entries.unavailable`. Playlists written before the local-catalog
+switch can contain 11-character YouTube IDs. When such a playlist is first read,
+`LibraryStore.get` matches each entry against the current catalog by the original
+metadata. Matched rows are rewritten transactionally to the local 16-hex track
+and keep their occurrence UUID, position, name and revision. Unmatched rows are
+not deleted: they are marked `unavailable: true`, keep their original `track` JSON
+in SQLite, and are returned with sanitized metadata and no artwork URL. One
+unmatched entry never makes the playlist unreadable. Before the first such
+rewrite the server writes `playlists.compat.<timestamp>.backup` beside the
+database; if that backup fails, the read fails safely and the database is left
+unchanged. A later edit may remove or reorder an unavailable entry, but omitting
+an entry that the client has not seen marked unavailable returns HTTP 409
+`playlist_needs_migration`.
+
 ## Client integration status
 
 - Rust now has server/key settings (private owner-only file), native library management and local desktop audio resolution. Use the same existing server/key as the phone.
 - SwiftUI list/detail/create/rename/delete/reorder and Add to playlist are implemented in source using this API. Build/device checks remain pending. Rust library integration is implemented and exercised against the live 0.3.0 server (shared playlists render in the desktop UI); installing the desktop app as a bundle remains pending.
-- Map canonical track metadata and keep separate occurrence IDs. Treat provider
-  bookmarks as a separate feature; only an explicit import copies membership.
+- Map canonical local-track metadata and keep separate occurrence IDs. Only an
+explicit import copies membership.
 - Save success only after acknowledgment, refresh after mutations/foreground/library
   entry, and handle409 explicitly. No realtime service is necessary.
 - Cache successful reads privately for read-only offline viewing. Do not allow offline
   edits or silently fork a local library in this first version.
-- `tools/import_ember_playlist.py` imports approved CSV match reports through the existing create route, with private retry receipts. Matching is a separate local step; see `docs/transfer.md`.
+- `tools/import_local_playlists.py` imports a Spotify CSV through the existing create route, matching each row against the local catalog first, with private retry receipts.
 
 ## Checks
 

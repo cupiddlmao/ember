@@ -3,13 +3,13 @@
 # terminal.
 #
 # The launcher entry points at a shim, the shim execs the binary in this
-# checkout, and the checkout is what discovers core/music.py, .venv/bin/python and
-# desktop-rust/bridge.py by walking up from the executable. Nothing here copies
+# checkout, and the checkout is what discovers mobile/backend/lyrics_service.py,
+# .venv/bin/python and desktop-rust/bridge.py by walking up from the executable. Nothing here copies
 # a binary or sets EMBER_CHECKOUT_ROOT: docs/RELEASE.md explains why a copied
 # runtime bundle is the failure mode this shape exists to prevent.
 #
 # Safe to re-run. It rewrites the shim, the desktop entry and the icon, and it
-# never touches the cache, the library or the cookies file.
+# never touches the cache, the library or the Ember connection settings.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -40,12 +40,10 @@ cat > "$shim.tmp" <<'SHIM'
 #
 # Execs the build in the checkout rather than a copy of it, so this launcher
 # cannot drift behind `bash __ROOT__/run.sh`. The venv check is the same one
-# run.sh does, because a stale .venv fails YouTube sign-in fetches in a way
-# that looks like YouTube's fault.
+# run.sh does, because a stale .venv fails the bridge's local-library imports.
 cd "__ROOT__" || exit 1
 . ./desktop-env.sh
 ember_ensure_venv || :
-ember_export_cookies
 
 BIN="__ROOT__/desktop-rust/target/release/ember-rust"
 if [ ! -x "$BIN" ]; then

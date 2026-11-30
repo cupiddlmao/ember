@@ -25,10 +25,11 @@ class _SteppingClock:
 
 
 TRACK = {
-    'source': 'youtube', 'type': 'track', 'id': 'dm4tkSNKfFI',
-    'uri': 'https://music.youtube.com/watch?v=dm4tkSNKfFI',
-    'name': 'Awake', 'artists': [{'name': 'Tycho'}],
-    'album': {'name': 'Awake', 'images': []}, 'duration_ms': 284000,
+    'id': '0123456789abcdef',
+    'name': 'Awake',
+    'artists': ['Tycho'],
+    'album': 'Awake',
+    'duration_ms': 284000,
 }
 
 
@@ -42,23 +43,24 @@ class AudioStoreTests(unittest.TestCase):
             index_path=self.root / 'audio-index.sqlite3',
             limit=250,
         )
-        self.download = patch('core.audio_cache.music.download_audio', side_effect=self.fake_download)
-        self.download_mock = self.download.start()
-        self.addCleanup(self.download.stop)
+        self.fetches = 0
         self.addCleanup(self.folder.cleanup)
 
-    @staticmethod
-    def fake_download(track, folder, progress=None):
+    def fake_download(self, track, folder):
+        self.fetches += 1
         folder = Path(folder)
-        path = folder / (track['id'] + '.webm')
+        path = folder / (track['id'] + '.flac')
         path.write_bytes(b'x' * 100)
         return {**track, 'name': track['name'] + ' (resolved)'}, path
 
-    def track(self, video, name='Track'):
-        return {**TRACK, 'id': video, 'name': name, 'uri': 'https://music.youtube.com/watch?v=' + video}
+    def download(self, track, **options):
+        return self.store.download(track, fetch=self.fake_download, **options)
+
+    def track(self, track_id, name='Track'):
+        return {**TRACK, 'id': track_id, 'name': name}
 
     def test_explicit_download_is_private_persistent_and_removable(self):
-        result = self.store.download(TRACK, pinned=True)
+        result = self.download(TRACK, pinned=True)
         self.assertTrue(result['pinned'])
         self.assertTrue(result['path'].is_relative_to(self.store.download_root))
         self.assertEqual(result['path'].stat().st_mode & 0o777, 0o600)
@@ -72,21 +74,21 @@ class AudioStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.lookup(TRACK))
 
     def test_automatic_cache_is_bounded_and_lru_evicts_oldest(self):
-        first = self.track('aaaaaaaaaaa', 'First')
-        second = self.track('bbbbbbbbbbb', 'Second')
-        third = self.track('ccccccccccc', 'Third')
+        first = self.track('aaaaaaaaaaaaaaaa', 'First')
+        second = self.track('bbbbbbbbbbbbbbbb', 'Second')
+        third = self.track('cccccccccccccccc', 'Third')
         with patch('core.audio_cache.time', _SteppingClock()):
-            self.store.download(first)
-            self.store.download(second)
+            self.download(first)
+            self.download(second)
             self.store.lookup(first)
-            self.store.download(third)
+            self.download(third)
             self.assertIsNotNone(self.store.lookup(first))
             self.assertIsNone(self.store.lookup(second))
             self.assertIsNotNone(self.store.lookup(third))
         self.assertLessEqual(self.store.stats()['auto_bytes'], 250)
 
     def test_automatic_copy_can_be_promoted_without_redownloading(self):
-        cached = self.store.download(TRACK)
+        cached = self.download(TRACK)
         self.assertFalse(cached['pinned'])
         self.assertTrue(cached['path'].is_relative_to(self.store.cache_root))
         pinned = self.store.pin(TRACK['id'])
@@ -94,25 +96,28 @@ class AudioStoreTests(unittest.TestCase):
         self.assertTrue(pinned['path'].is_relative_to(self.store.download_root))
         self.store.clear_auto()
         self.assertEqual(self.store.lookup(TRACK)['path'], pinned['path'])
-        self.assertEqual(self.download_mock.call_count, 1)
+        self.assertEqual(self.fetches, 1)
 
     def test_clear_invalidates_running_and_queued_auto_downloads(self):
         epoch = self.store.generation
+
         def clear_during_download(track, folder):
             result = self.fake_download(track, folder)
             self.store.clear_auto()
             return result
-        self.download_mock.side_effect = clear_during_download
-        self.assertIsNone(self.store.download(TRACK))
+
+        self.assertIsNone(
+            self.store.download(TRACK, fetch=clear_during_download)
+        )
         self.assertIsNone(self.store.entry(TRACK['id']))
-        self.assertFalse(list(self.store.cache_root.rglob('*.webm')))
-        self.download_mock.reset_mock()
+        self.assertFalse(list(self.store.cache_root.rglob('*.flac')))
         self.assertIsNone(self.store.download(TRACK, expected_generation=epoch))
-        self.download_mock.assert_not_called()
-        self.assertTrue(self.store.download(TRACK, pinned=True, expected_generation=epoch)['pinned'])
+        self.assertTrue(
+            self.download(TRACK, pinned=True, expected_generation=epoch)['pinned']
+        )
 
     def test_missing_file_is_pruned(self):
-        result = self.store.download(TRACK, pinned=True)
+        result = self.download(TRACK, pinned=True)
         result['path'].unlink()
         self.assertIsNone(self.store.entry(TRACK['id']))
         self.assertEqual(self.store.stats()['pinned_count'], 0)
@@ -125,7 +130,7 @@ class AudioStoreTests(unittest.TestCase):
         self.assertFalse(temp.exists())
 
     def test_cleanup_keeps_valid_cached_rows(self):
-        self.store.download(TRACK, pinned=True)
+        self.download(TRACK, pinned=True)
         self.store.cleanup()
         self.assertIsNotNone(self.store.lookup(TRACK))
 

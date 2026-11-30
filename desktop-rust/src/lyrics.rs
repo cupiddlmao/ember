@@ -1,4 +1,4 @@
-use crate::model::valid_video_id;
+use crate::model::valid_track_id;
 use serde::Deserialize;
 use std::fmt;
 
@@ -48,7 +48,7 @@ impl std::error::Error for LyricsError {}
 
 impl LyricsData {
     pub fn validate(mut self) -> Result<Self, LyricsError> {
-        if !valid_video_id(&self.track_id) {
+        if !valid_track_id(&self.track_id) {
             return Err(LyricsError("invalid lyric track"));
         }
         if self.source != "lrclib" {
@@ -136,7 +136,7 @@ mod tests {
 
     fn synced() -> LyricsData {
         LyricsData {
-            track_id: "dm4tkSNKfFI".to_owned(),
+            track_id: "0123456789abcdef".to_owned(),
             source: "lrclib".to_owned(),
             kind: LyricsKind::Synced,
             lines: vec![
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn plain_lines_are_not_seekable_and_empty_states_are_explicit() {
         let plain = LyricsData {
-            track_id: "dm4tkSNKfFI".to_owned(),
+            track_id: "0123456789abcdef".to_owned(),
             source: "lrclib".to_owned(),
             kind: LyricsKind::Plain,
             lines: vec![line("Words", None, None)],
@@ -187,7 +187,7 @@ mod tests {
 
         for kind in [LyricsKind::Instrumental, LyricsKind::Missing] {
             let value = LyricsData {
-                track_id: "dm4tkSNKfFI".to_owned(),
+                track_id: "0123456789abcdef".to_owned(),
                 source: "lrclib".to_owned(),
                 kind,
                 lines: Vec::new(),

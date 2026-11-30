@@ -107,23 +107,68 @@ struct APIClient {
         }
     }
 
+    /// Extensions the backend serves for local recordings. AVPlayer chooses a
+    /// decoder from the file, so keeping the source extension matters.
+    static let audioFileExtensions = ["m4a", "mp3", "flac", "aac", "wav", "aiff", "ogg"]
+
+    static func audioExtension(for contentType: String) -> String? {
+        let mediaType = (contentType.split(separator: ";").first.map(String.init) ?? "")
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        switch mediaType {
+        case "audio/mp4", "audio/x-m4a": return "m4a"
+        case "audio/mpeg", "audio/mp3": return "mp3"
+        case "audio/flac", "audio/x-flac": return "flac"
+        case "audio/aac": return "aac"
+        case "audio/wav", "audio/x-wav": return "wav"
+        case "audio/aiff", "audio/x-aiff": return "aiff"
+        case "audio/ogg": return "ogg"
+        default: return nil
+        }
+    }
+
+    static func existingAudioFile(for trackID: String, in directory: URL) -> URL? {
+        for ext in Self.audioFileExtensions {
+            let url = directory.appendingPathComponent("\(trackID).\(ext)")
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > 0, size <= 48 * 1024 * 1024 {
+                return url
+            }
+        }
+        return nil
+    }
+
+    static func audioFileNames(for trackIDs: Set<String>) -> Set<String> {
+        Set(trackIDs.flatMap { id in Self.audioFileExtensions.map { "\(id).\($0)" } })
+    }
+
+    @discardableResult
+    static func removeAudioFiles(for trackID: String, in directory: URL) -> Int {
+        var removed = 0
+        for ext in Self.audioFileExtensions {
+            let url = directory.appendingPathComponent("\(trackID).\(ext)")
+            do {
+                try FileManager.default.removeItem(at: url)
+                removed += 1
+            } catch {}
+        }
+        return removed
+    }
+
     func downloadAudio(for track: Track, protectingTrackIDs: Set<String> = []) async throws -> URL {
         let directory = try audioDirectory()
-        let destination = directory.appendingPathComponent("\(track.id).m4a")
-        let protectedNames = Set([destination.lastPathComponent] + protectingTrackIDs.map { "\($0).m4a" })
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
-           let size = attributes[.size] as? NSNumber,
-           size.intValue > 0, size.intValue <= 48 * 1024 * 1024 {
-            try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+        let protectedNames = Self.audioFileNames(for: protectingTrackIDs.union([track.id]))
+        if let existing = Self.existingAudioFile(for: track.id, in: directory) {
+            try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: existing.path)
             try Self.trimAudioCache(directory, protecting: protectedNames)
-            return destination
+            return existing
         }
-        try? FileManager.default.removeItem(at: destination)
+        Self.removeAudioFiles(for: track.id, in: directory)
 
         var request = URLRequest(url: endpoint("v1", "tracks", track.id, "audio"))
         request.timeoutInterval = 180
         authorize(&request)
-        request.setValue("audio/mp4", forHTTPHeaderField: "Accept")
+        request.setValue("audio/*", forHTTPHeaderField: "Accept")
 
         let downloadResult: (URL, URLResponse)
         do {
@@ -146,11 +191,12 @@ struct APIClient {
                 .flatMap { $0.count < 16_384 ? $0 : nil }
             throw serverError(status: http.statusCode, data: data)
         }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        guard contentType.hasPrefix("audio/mp4") else {
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        guard let ext = Self.audioExtension(for: contentType) else {
             throw APIError.invalidResponse
         }
-        try? FileManager.default.removeItem(at: destination)
+        let destination = directory.appendingPathComponent("\(track.id).\(ext)")
+        Self.removeAudioFiles(for: track.id, in: directory)
         do {
             try FileManager.default.moveItem(at: temporary, to: destination)
         } catch {
@@ -174,11 +220,8 @@ struct APIClient {
     /// name and renames only after the bytes validate, so a crash can never
     /// leave a truncated file where the manifest expects audio.
     func fetchAudio(for track: Track, into directory: URL) async throws -> URL {
-        let destination = directory.appendingPathComponent("\(track.id).m4a")
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
-           let size = attributes[.size] as? NSNumber,
-           size.intValue > 0, size.intValue <= 48 * 1024 * 1024 {
-            return destination
+        if let existing = Self.existingAudioFile(for: track.id, in: directory) {
+            return existing
         }
         let temporary = directory.appendingPathComponent("\(UUID().uuidString).part")
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -186,7 +229,7 @@ struct APIClient {
         var request = URLRequest(url: endpoint("v1", "tracks", track.id, "audio"))
         request.timeoutInterval = 180
         authorize(&request)
-        request.setValue("audio/mp4", forHTTPHeaderField: "Accept")
+        request.setValue("audio/*", forHTTPHeaderField: "Accept")
 
         let downloadResult: (URL, URLResponse)
         do {
@@ -206,8 +249,8 @@ struct APIClient {
                 .flatMap { $0.count < 16_384 ? $0 : nil }
             throw serverError(status: http.statusCode, data: data)
         }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        guard contentType.hasPrefix("audio/mp4") else {
+        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        guard let ext = Self.audioExtension(for: contentType) else {
             throw APIError.invalidResponse
         }
         try? FileManager.default.removeItem(at: temporary)
@@ -224,7 +267,8 @@ struct APIClient {
         if expected > 0, Int64(expected) != size {
             throw APIError.invalidResponse
         }
-        try? FileManager.default.removeItem(at: destination)
+        let destination = directory.appendingPathComponent("\(track.id).\(ext)")
+        Self.removeAudioFiles(for: track.id, in: directory)
         do {
             try FileManager.default.moveItem(at: temporary, to: destination)
         } catch {
@@ -234,9 +278,10 @@ struct APIClient {
     }
 
     static func trimAudioCache(_ directory: URL, protecting names: Set<String>,
-                               maxBytes: Int = 512 * 1024 * 1024) throws {        let files = try FileManager.default.contentsOfDirectory(
+                               maxBytes: Int = 512 * 1024 * 1024) throws {
+        let files = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]
-        ).filter { $0.pathExtension == "m4a" }.map { url in
+        ).filter { Self.audioFileExtensions.contains($0.pathExtension) }.map { url in
             let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             return (url: url, size: values.fileSize ?? 0, date: values.contentModificationDate ?? .distantPast)
         }.sorted { $0.date < $1.date }
@@ -245,46 +290,6 @@ struct APIClient {
             try FileManager.default.removeItem(at: file.url)
             total -= file.size
         }
-    }
-
-    func previewPlaylist(url: String, limit: Int = 50) async throws -> PlaylistPage {
-        guard var components = URLComponents(
-            url: endpoint("v1", "playlists", "preview"),
-            resolvingAgainstBaseURL: false
-        ) else {
-            throw APIError.invalidConfiguration("The playlist URL is invalid.")
-        }
-        components.queryItems = [
-            URLQueryItem(name: "url", value: url),
-            URLQueryItem(name: "limit", value: String(limit))
-        ]
-        guard let requestURL = components.url else {
-            throw APIError.invalidConfiguration("The playlist URL is invalid.")
-        }
-        var request = URLRequest(url: requestURL)
-        request.timeoutInterval = 90
-        authorize(&request)
-        return try await decode(PlaylistPage.self, from: request)
-    }
-
-    func playlistPage(playlistID: String, offset: Int, limit: Int = 100) async throws -> PlaylistPage {
-        guard var components = URLComponents(
-            url: endpoint("v1", "playlists", playlistID),
-            resolvingAgainstBaseURL: false
-        ) else {
-            throw APIError.invalidConfiguration("The playlist URL is invalid.")
-        }
-        components.queryItems = [
-            URLQueryItem(name: "offset", value: String(offset)),
-            URLQueryItem(name: "limit", value: String(limit))
-        ]
-        guard let requestURL = components.url else {
-            throw APIError.invalidConfiguration("The playlist URL is invalid.")
-        }
-        var request = URLRequest(url: requestURL)
-        request.timeoutInterval = 90
-        authorize(&request)
-        return try await decode(PlaylistPage.self, from: request)
     }
 
     func libraryPlaylists() async throws -> [SharedPlaylist] {
