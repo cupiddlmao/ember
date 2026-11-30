@@ -9,14 +9,32 @@ Wire contract (JSON keys are camelCase, matching the rest of this API):
 POST /v1/playback/heartbeat[?wait_seconds=0..25]
     {"device": {"id", "name", "kind"}, "track": {"id", "title", "artist"} | null,
      "positionMs": int, "playing": bool, "volume": float, "claim": bool}
+    -> {"active": bool, "commands": [...], "listening": snapshot | null}
 
     wait_seconds defaults to 0. A positive value long-polls: the reply is held
-    until a command is queued for this device, the device's TTL runs out, or
-    the wait elapses, so controls feel instant without a busy poll.
+    until a command is queued for this device, the device's TTL runs out, the
+    ACTIVE device's state changes meaningfully (track, playing, volume, device
+    or a seek), or the wait elapses, so controls and the mirror feel instant
+    without a busy poll.
+
+    "listening" is the active device's live state:
+        {"deviceId", "name", "kind", "track", "positionMs", "playing",
+         "volume", "ageMs"}
+    where ageMs is milliseconds since that device's last heartbeat; null when
+    nothing is active. A passive controller mirrors it: its transport controls
+    become commands to the active device and its displayed position ticks
+    locally from positionMs + ageMs + elapsed.
 
 POST /v1/playback/command
-    {"action": "play|pause|volume|next|prev|seek|transfer",
+    {"action": "play|pause|volume|next|prev|seek|transfer|play_track",
      "target": device id, "value": number | null, "trackId": video id | null}
+
+    A play_track command plays a queue on the target:
+        "tracks": [{"id", "title", "artist"}, ...], "index": int,
+        "positionMs": int (optional, default 0)
+    plays tracks[index] from positionMs. At most 2000 tracks; the command route
+    accepts up to 512 KiB while heartbeats and simple commands stay at 8 KiB.
+    A pending play_track is replaced by a newer play_track (latest play wins).
 
     A transfer command also carries the handoff position, derived server-side:
         "positionMs": source device's last heartbeat position + 300 ms of
@@ -28,12 +46,20 @@ POST /v1/playback/command
     was never in the receiver's own queue:
         "track": {"id", "title", "artist"}
 
-    The caller's "trackId" is echoed unchanged; "track" is omitted when the
-    source device or its track is unknown.
+    The source's "track" summary is omitted when the source device or its
+    track is unknown; when it is present, "trackId" names that same recording
+    (what the receiver plays), which is what lets a device take playback over
+    to itself ("listen here") and still start the right song.
 
 GET /v1/playback/devices
     {"devices": [{"id", "name", "kind", "playing", "track", "positionMs",
                   "volume", "active", "lastSeenAgeMs"}]}
+
+Transport controls never take over: only an explicit transfer moves the
+session. Two recovery rules keep playback with the audio: a device that is
+producing audio while not active sends claim:true and is honoured only while
+the active device is idle (or none exists), and expiry reassignment prefers a
+device that is playing.
 
 Commands are drained on read: every command a heartbeat returns is applied
 exactly once by that device. A lost response therefore loses that command
@@ -64,11 +90,19 @@ MAX_PENDING_COMMANDS = 64
 MAX_POSITION_MS = 86_400_000
 MAX_TRACK_TEXT = 300
 MAX_PLAYBACK_BODY = 8 * 1024
+# A play_track command names a whole queue; the command route accepts a much
+# larger body than a heartbeat or a simple transport command.
+MAX_PLAY_TRACK_BODY = 512 * 1024
+MAX_PLAY_TRACKS = 2000
 
 DEVICE_ID = re.compile(r"[A-Za-z0-9_.:-]{8,64}", re.ASCII)
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}", re.ASCII)
-ACTIONS = ("play", "pause", "volume", "next", "prev", "seek", "transfer")
-NO_VALUE_ACTIONS = ("play", "pause", "next", "prev", "transfer")
+ACTIONS = ("play", "pause", "volume", "next", "prev", "seek", "transfer", "play_track")
+NO_VALUE_ACTIONS = ("play", "pause", "next", "prev", "transfer", "play_track")
+# A skip, pause or seek on the active device is a real change worth waking
+# passive controllers for; ordinary playback drift between its heartbeats is
+# not (its heartbeats are ~1.5 s apart).
+SEEK_JUMP_MS = 2_500
 
 
 def _invalid(code: str, message: str) -> LibraryError:
@@ -114,11 +148,16 @@ def _track(value) -> dict | None:
     track_id = value.get("id")
     if not isinstance(track_id, str) or not VIDEO_ID.fullmatch(track_id):
         raise _invalid("invalid_track", "A canonical YouTube recording ID is required.")
-    return {
+    track = {
         "id": track_id,
         "title": _text(value.get("title"), MAX_TRACK_TEXT, "invalid_track", "Track title"),
         "artist": _text(value.get("artist"), MAX_TRACK_TEXT, "invalid_track", "Track artist"),
     }
+    # Optional, sent by clients so a mirror can show and seek a real progress
+    # bar; a summary without it keeps working.
+    if "durationMs" in value:
+        track["durationMs"] = _position(value["durationMs"])
+    return track
 
 
 def _position(value) -> int:
@@ -138,6 +177,40 @@ def _volume(value) -> float:
     ):
         raise _invalid("invalid_volume", "volume must be a number between 0.0 and 1.0.")
     return float(value)
+
+
+def _tracks(value) -> list[dict]:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_PLAY_TRACKS:
+        raise _invalid(
+            "invalid_tracks",
+            f"tracks must be a list of 1-{MAX_PLAY_TRACKS} recordings.",
+        )
+    tracks = []
+    for item in value:
+        track = _track(item)
+        if track is None:
+            raise _invalid("invalid_track", "Every track needs an id, title and artist.")
+        tracks.append(track)
+    return tracks
+
+
+def _play_index(value, count: int) -> int:
+    if type(value) is not int or not 0 <= value < count:
+        raise _invalid("invalid_index", "index must name one of the listed tracks.")
+    return value
+
+
+def _position_jump(old: "_DevicePlayback", position_ms: int, playing: bool, now: float) -> bool:
+    """Whether this report moved the playhead where playback alone would not.
+
+    Ordinary drift between two ~1.5 s heartbeats is a few thousand ms and is
+    not a change worth waking mirror followers for; a skip or a seek is.
+    """
+    if old.playing and playing:
+        expected = old.position_ms + (now - old.last_seen) * 1000
+    else:
+        expected = old.position_ms
+    return abs(position_ms - expected) > SEEK_JUMP_MS
 
 
 @dataclass
@@ -162,6 +235,9 @@ class PlaybackCoordinator:
         self._condition = threading.Condition(threading.Lock())
         self._devices: dict[str, _DevicePlayback] = {}
         self._active: str | None = None
+        # Bumped when the active session changes in a way mirror followers
+        # care about; long polls wake and return a fresh "listening" snapshot.
+        self._state_rev = 0
 
     # -- device roster ---------------------------------------------------
 
@@ -177,20 +253,27 @@ class PlaybackCoordinator:
             # Long polls waiting on an expired device wake and re-register.
             self._condition.notify_all()
         if self._active not in self._devices:
-            # Exactly one live device stays active: the most recently heard.
+            # Exactly one live device stays active: a device that is playing
+            # (playback follows the audio) and failing that, the most recently
+            # heard one.
             self._active = (
-                max(self._devices.values(), key=lambda playback: playback.last_seen).id
+                max(
+                    self._devices.values(),
+                    key=lambda playback: (playback.playing, playback.last_seen),
+                ).id
                 if self._devices
                 else None
             )
+            self._state_rev += 1
 
-    def _wait_locked(self, device_id: str, timeout: float) -> None:
-        """Wait for commands to arrive; the long-poll seam.
+    def _wait_locked(self, device_id: str, timeout: float, state_rev: int) -> None:
+        """Wait for commands or a mirror-relevant change; the long-poll seam.
 
         Wakes on a queued command, on this device's expiry (so it heartbeats
-        again before another caller reaps it), or when the wait elapses. The
-        caller already holds the condition; a fake clock bounds the wait and
-        the condition itself still waits in real time.
+        again before another caller reaps it), when the active session changes
+        for a mirror follower (a skip, pause, seek or takeover), or when the
+        wait elapses. The caller already holds the condition; a fake clock
+        bounds the wait and the condition itself still waits in real time.
         """
         playback = self._devices.get(device_id)
         if playback is None:
@@ -200,7 +283,7 @@ class PlaybackCoordinator:
         )
         while True:
             current = self._devices.get(device_id)
-            if current is None or current.commands:
+            if current is None or current.commands or self._state_rev != state_rev:
                 return
             remaining = deadline - self.clock()
             if remaining <= 0:
@@ -227,6 +310,7 @@ class PlaybackCoordinator:
         with self._condition:
             self._purge_locked(now)
             playback = self._devices.get(device["id"])
+            state_changed = False
             if playback is None:
                 if len(self._devices) >= MAX_PLAYBACK_DEVICES:
                     raise LibraryError(
@@ -244,6 +328,18 @@ class PlaybackCoordinator:
                 )
                 self._devices[device["id"]] = playback
             else:
+                # Only changes a mirror follower cares about wake it: the
+                # active device's track, playing flag, volume, or a real
+                # playhead jump (skip/seek). Ordinary drift is not one.
+                state_changed = (
+                    self._active == playback.id
+                    and (
+                        playback.track != track
+                        or playback.playing != playing
+                        or playback.volume != volume
+                        or _position_jump(playback, position_ms, playing, now)
+                    )
+                )
                 playback.name = device["name"]
                 playback.kind = device["kind"]
                 playback.track = track
@@ -252,19 +348,61 @@ class PlaybackCoordinator:
                 playback.volume = volume
                 playback.last_seen = now
 
-            # A local transport action claims the session on its next heartbeat.
-            if claim or self._active is None:
-                self._active = device["id"]
+            # A device producing audio while not active reclaims the session
+            # (network blip recovery), but never steals it from a device that
+            # is itself playing. Transport presses send no claim at all.
+            if self._active is None:
+                self._active = playback.id
+                state_changed = True
+            elif (
+                claim
+                and playing
+                and self._active != playback.id
+            ):
+                holder = self._devices.get(self._active)
+                if holder is None or not holder.playing:
+                    self._active = playback.id
+                    state_changed = True
+            if state_changed:
+                self._state_rev += 1
+                self._condition.notify_all()
 
+            state_rev = self._state_rev
             if wait_seconds > 0:
-                self._wait_locked(device["id"], min(wait_seconds, PLAYBACK_DEVICE_TTL))
+                self._wait_locked(
+                    device["id"], min(wait_seconds, PLAYBACK_DEVICE_TTL), state_rev
+                )
                 playback = self._devices.get(device["id"])
                 if playback is None:
-                    return {"active": False, "commands": []}
+                    return {
+                        "active": False,
+                        "commands": [],
+                        "listening": self._listening_locked(self.clock()),
+                    }
 
             commands = list(playback.commands)
             playback.commands.clear()
-            return {"active": self._active == device["id"], "commands": commands}
+            return {
+                "active": self._active == playback.id,
+                "commands": commands,
+                "listening": self._listening_locked(self.clock()),
+            }
+
+    def _listening_locked(self, now: float) -> dict | None:
+        """The active device's live state for passive controllers to mirror."""
+        active = self._devices.get(self._active) if self._active else None
+        if active is None:
+            return None
+        return {
+            "deviceId": active.id,
+            "name": active.name,
+            "kind": active.kind,
+            "track": dict(active.track) if active.track else None,
+            "positionMs": active.position_ms,
+            "playing": active.playing,
+            "volume": active.volume,
+            "ageMs": max(0, round((now - active.last_seen) * 1000)),
+        }
 
     # -- commands --------------------------------------------------------
 
@@ -283,6 +421,14 @@ class PlaybackCoordinator:
             not isinstance(track_id, str) or not VIDEO_ID.fullmatch(track_id)
         ):
             raise _invalid("invalid_track", "trackId must be a canonical YouTube recording ID.")
+        tracks = None
+        index = None
+        play_position = None
+        if action == "play_track":
+            tracks = _tracks(body.get("tracks"))
+            index = _play_index(body.get("index"), len(tracks))
+            raw_position = body.get("positionMs", 0)
+            play_position = _position(0 if raw_position is None else raw_position)
 
         if action == "volume":
             value = _volume(value)
@@ -315,11 +461,19 @@ class PlaybackCoordinator:
                     )
                     if source.track is not None:
                         source_track = dict(source.track)
+                        # The source's recording is what the receiver plays,
+                        # so the id names it even when the caller's echo
+                        # named the caller's own track ("listen here").
+                        track_id = source_track["id"]
 
             signature = (action, value, track_id, position_ms, source_track)
             if playback.commands:
                 previous = playback.commands[-1]
-                if (
+                if action == "play_track" and previous["action"] == "play_track":
+                    # Latest play wins over a play still waiting to be
+                    # delivered; the queue keeps its tail-slot semantics.
+                    playback.commands.pop()
+                elif (
                     previous["action"],
                     previous["value"],
                     previous["trackId"],
@@ -342,6 +496,10 @@ class PlaybackCoordinator:
                 "value": value,
                 "trackId": track_id,
             }
+            if action == "play_track":
+                command["tracks"] = tracks
+                command["index"] = index
+                command["positionMs"] = play_position
             if position_ms is not None:
                 command["positionMs"] = position_ms
             if source_track is not None:
@@ -349,7 +507,6 @@ class PlaybackCoordinator:
             playback.commands.append(command)
             self._condition.notify_all()
             return {"ok": True, "seq": playback.seq}
-
     # -- reading the roster ----------------------------------------------
 
     def devices(self) -> dict:

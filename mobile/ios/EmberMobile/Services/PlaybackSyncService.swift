@@ -14,6 +14,7 @@ enum PlaybackSyncCore {
     static let deviceKind = "iphone"
     static let maxPositionMs = 86_400_000
     static let longPollWaitSeconds = 20
+    static let maxPlayTracks = 2_000
     static let deviceIDKey = "ember.playback.device.id"
 
     struct DeviceIdentity: Equatable {
@@ -25,6 +26,16 @@ enum PlaybackSyncCore {
         let id: String
         let title: String
         let artist: String
+        /// Recording length when the sender knows it: mirrors build a real
+        /// seek bar from it. Older summaries omit it.
+        let durationMs: Int?
+
+        init(id: String, title: String, artist: String, durationMs: Int? = nil) {
+            self.id = id
+            self.title = title
+            self.artist = artist
+            self.durationMs = durationMs
+        }
     }
 
     struct Snapshot: Equatable {
@@ -46,6 +57,10 @@ enum PlaybackSyncCore {
         /// the recording queued needs it to start playback. Older servers
         /// omit it, and the case then behaves exactly as it always did.
         case transfer(trackID: String?, track: TrackSummary?, positionMs: Int?)
+        /// The queue a local play would have started, delivered to the active
+        /// device instead (Spotify's "play on the other device"). `positionMs`
+        /// starts the remote playhead mid-track like a transfer does.
+        case playTrack(tracks: [TrackSummary], index: Int, positionMs: Int)
     }
 
     struct QueuedCommand: Equatable {
@@ -60,6 +75,59 @@ enum PlaybackSyncCore {
         let playing: Bool
         let active: Bool
         let trackTitle: String?
+    }
+
+    /// The active device's live state, sent on every heartbeat reply so a
+    /// controller can mirror what another device plays.
+    struct ListeningSnapshot: Equatable {
+        let deviceID: String
+        let name: String
+        let kind: String
+        let track: TrackSummary?
+        let positionMs: Int
+        let playing: Bool
+        let volume: Double
+        /// Milliseconds since that device's last heartbeat when the reply was
+        /// built; a playing mirror advances by it before ticking on locally.
+        let ageMs: Int
+
+        /// The mirrored playhead, ticking locally between heartbeat replies.
+        ///
+        /// `elapsedMs` is the time since the reply arrived. A stopped remote
+        /// stands still however stale its last report is; a playing one drifts.
+        func position(elapsedMs: Int) -> Int {
+            let drift = playing ? max(ageMs, 0) + max(elapsedMs, 0) : 0
+            return min(max(positionMs, 0) + drift, PlaybackSyncCore.maxPositionMs)
+        }
+    }
+
+    /// A transport press: what the user meant, before choosing the device.
+    enum TransportAction: Equatable {
+        case play
+        case pause
+        case toggle
+        case next
+        case previous
+        case seek(Int)
+
+        /// The wire action for this press against a device in `remotePlaying`
+        /// state: a toggle becomes the press that device's state calls for.
+        func wireAction(remotePlaying: Bool) -> (action: String, value: Int?)? {
+            switch self {
+            case .play:
+                return ("play", nil)
+            case .pause:
+                return ("pause", nil)
+            case .toggle:
+                return remotePlaying ? ("pause", nil) : ("play", nil)
+            case .next:
+                return ("next", nil)
+            case .previous:
+                return ("prev", nil)
+            case .seek(let ms):
+                return ("seek", clampPosition(ms))
+            }
+        }
     }
 
     // -- identity -------------------------------------------------------
@@ -128,7 +196,7 @@ enum PlaybackSyncCore {
     ) -> [String: Any] {
         let trackValue: Any
         if let track, validTrackID(track.id) {
-            trackValue = ["id": track.id, "title": track.title, "artist": track.artist]
+            trackValue = trackRow(track)
         } else {
             trackValue = NSNull()
         }
@@ -142,19 +210,86 @@ enum PlaybackSyncCore {
         ]
     }
 
+    /// Builds the POST body for one transport command to the active device.
+    static func commandBody(action: String, target: String, value: Any?) -> [String: Any] {
+        [
+            "action": action,
+            "target": target,
+            "value": value ?? NSNull(),
+            "trackId": NSNull()
+        ]
+    }
+
+    /// Builds the POST body for a `play_track` command: the queue a local play
+    /// would have started, delivered to the active device instead. Nil when
+    /// that queue cannot be sent (empty, oversized, or without that entry).
+    static func playTrackBody(
+        target: String,
+        tracks: [TrackSummary],
+        index: Int,
+        positionMs: Int? = nil
+    ) -> [String: Any]? {
+        guard !tracks.isEmpty, tracks.count <= maxPlayTracks,
+              tracks.indices.contains(index) else {
+            return nil
+        }
+        return [
+            "action": "play_track",
+            "target": target,
+            "tracks": tracks.map { trackRow($0) },
+            "index": index,
+            "positionMs": positionMs.map { clampPosition($0) as Any } ?? NSNull()
+        ]
+    }
+
+    /// Transport presses never claim. Only a device that plays while another
+    /// one holds the session claims — recovery — and the server honours it
+    /// only while the holder is idle.
+    static func claimRecovery(playing: Bool, active: Bool) -> Bool {
+        playing && !active
+    }
+
     // -- replies --------------------------------------------------------
 
     /// Parses one heartbeat reply. An unknown action or malformed row is
     /// skipped so a newer server cannot wedge an older client; seq order is
     /// restored and a repeated seq within one drained batch is dropped.
-    static func parseHeartbeat(_ data: Data) -> (active: Bool, commands: [QueuedCommand])? {
+    static func parseHeartbeat(_ data: Data) -> (active: Bool, commands: [QueuedCommand], listening: ListeningSnapshot?)? {
         guard let object = try? JSONSerialization.jsonObject(with: data),
               let reply = object as? [String: Any],
               let active = reply["active"] as? Bool,
               let rows = reply["commands"] as? [[String: Any]] else {
             return nil
         }
-        return (active, queuedCommands(from: rows))
+        return (active, queuedCommands(from: rows), listeningSnapshot(from: reply["listening"]))
+    }
+
+    /// The active device's live state from a heartbeat reply. A missing or
+    /// malformed row just means nothing to mirror; a malformed track summary
+    /// degrades the mirror to no track rather than no mirror.
+    static func listeningSnapshot(from value: Any?) -> ListeningSnapshot? {
+        guard let row = value as? [String: Any],
+              let deviceID = row["deviceId"] as? String, validDeviceID(deviceID),
+              let name = summaryText(row["name"]),
+              let positionMs = row["positionMs"] as? Int,
+              let playing = row["playing"] as? Bool else {
+            return nil
+        }
+        let kind = summaryText(row["kind"]) ?? "device"
+        let volume = (row["volume"] as? Double)
+            ?? (row["volume"] as? Int).map { Double($0) } ?? 1
+        let ageMs = (row["ageMs"] as? Int)
+            ?? (row["ageMs"] as? Double).map { Int($0) } ?? 0
+        return ListeningSnapshot(
+            deviceID: deviceID,
+            name: name,
+            kind: kind,
+            track: trackSummary(from: row["track"]),
+            positionMs: clampPosition(positionMs),
+            playing: playing,
+            volume: clampVolume(volume),
+            ageMs: max(ageMs, 0)
+        )
     }
 
     static func queuedCommands(from rows: [[String: Any]]) -> [QueuedCommand] {
@@ -200,22 +335,55 @@ enum PlaybackSyncCore {
             let position = (row["positionMs"] as? Int).map(clampPosition)
             return .transfer(
                 trackID: trackID,
-                track: transferTrack(from: row["track"]),
+                track: trackSummary(from: row["track"]),
                 positionMs: position
             )
+        case "play_track":
+            guard let rows = row["tracks"] as? [[String: Any]] else { return nil }
+            let tracks = rows.compactMap { trackSummary(from: $0) }
+            // A malformed row degrades the whole queue: a receiver must not
+            // silently drop a recording the sender ordered.
+            guard !tracks.isEmpty, tracks.count <= maxPlayTracks,
+                  tracks.count == rows.count,
+                  let index = row["index"] as? Int,
+                  tracks.indices.contains(index) else {
+                return nil
+            }
+            let position = (row["positionMs"] as? Int).map(clampPosition) ?? 0
+            return .playTrack(tracks: tracks, index: index, positionMs: position)
         default:
             return nil
         }
     }
 
-    /// The transfer command's optional source track summary. A malformed
-    /// summary is ignored: the command still applies with the older fallback.
-    static func transferTrack(from value: Any?) -> TrackSummary? {
+    /// The wire row for one recording: its duration travels when known so a
+    /// mirror can build a real seek bar.
+    static func trackRow(_ track: TrackSummary) -> [String: Any] {
+        var row: [String: Any] = [
+            "id": track.id, "title": track.title, "artist": track.artist
+        ]
+        if let durationMs = track.durationMs, durationMs > 0 {
+            row["durationMs"] = clampPosition(durationMs)
+        }
+        return row
+    }
+
+    /// A summary row from a transfer command, a `play_track` queue or the
+    /// mirror snapshot. A malformed or incomplete summary is ignored: its
+    /// command still applies with the older fallback.
+    static func trackSummary(from value: Any?) -> TrackSummary? {
         guard let row = value as? [String: Any],
               let id = row["id"] as? String, validTrackID(id),
               let title = summaryText(row["title"]),
               let artist = summaryText(row["artist"]) else { return nil }
-        return TrackSummary(id: id, title: title, artist: artist)
+        let raw = (row["durationMs"] as? Int)
+            ?? (row["durationMs"] as? Double).map { Int($0) }
+        return TrackSummary(
+            id: id,
+            title: title,
+            artist: artist,
+            durationMs: raw.flatMap { $0 > 0 ? clampPosition($0) : nil }
+        )
     }
 
     static func summaryText(_ value: Any?) -> String? {
@@ -263,6 +431,12 @@ private extension Character {
 /// library (through the closures `start` installs), so there is no second
 /// connection configuration. Command application runs on the main actor via
 /// the player/model closures the Now Playing screen installs.
+///
+/// Like Spotify Connect, transport presses command the active device and
+/// never claim the session: only an explicit transfer in the device sheet
+/// moves playback. Starting playback while another device is active plays on
+/// that device, and `claim` exists purely for recovery — a device that plays
+/// while inactive reclaims only when the holder goes idle.
 @MainActor
 final class PlaybackSyncService: ObservableObject {
     static let shared = PlaybackSyncService()
@@ -271,6 +445,8 @@ final class PlaybackSyncService: ObservableObject {
     @Published private(set) var isRefreshingDevices = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var active = false
+    /// The active device's session while this phone only controls it.
+    @Published private(set) var listening: PlaybackSyncCore.ListeningSnapshot?
 
     private(set) var identity: PlaybackSyncCore.DeviceIdentity
     private let session: URLSession
@@ -281,12 +457,14 @@ final class PlaybackSyncService: ObservableObject {
     private var loopTask: Task<Void, Never>?
     private var requestTask: Task<(Data, URLResponse), Error>?
     private var isForeground = true
-    private var pendingClaim = false
     private var volume: Double = 1.0
     private var cancellables: Set<AnyCancellable> = []
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var pendingTransferSeek: (trackID: String, positionMs: Int)?
-    private var suppressClaimUntil = Date.distantPast
+    private var listeningReceivedAt = Date.distantPast
+    /// True while sync commands are being applied: their presses are echoes
+    /// of another device's decision and must never route back out.
+    private var isApplyingCommand = false
 
     var otherDevices: [PlaybackSyncCore.DeviceRow] {
         devices.filter { $0.id != identity.id }
@@ -304,10 +482,81 @@ final class PlaybackSyncService: ObservableObject {
         session = URLSession(configuration: configuration)
     }
 
-    /// A transport press on this device claims the session on the next
-    /// heartbeat, exactly like the desktop's local buttons.
-    func markLocalAction() {
-        pendingClaim = true
+    // -- remote control -------------------------------------------------
+
+    /// The active device's session while this phone is only controlling it:
+    /// nil while this phone plays (or nothing plays anywhere).
+    var mirror: PlaybackSyncCore.ListeningSnapshot? {
+        active ? nil : listening
+    }
+
+    /// The mirrored playhead in ms, ticking locally between heartbeat replies.
+    func mirrorPosition(now: Date = Date()) -> Int? {
+        guard let mirror else { return nil }
+        let elapsed = Int(max(now.timeIntervalSince(listeningReceivedAt), 0) * 1000)
+        return mirror.position(elapsedMs: elapsed)
+    }
+
+    /// Routes a transport press to the active device while one is mirrored,
+    /// leaving the local player alone. Returns false when this device plays
+    /// locally — including while applying a sync command, which never routes
+    /// back out — so the caller performs the press here instead. Transport
+    /// presses never claim the session; only explicit transfers move it.
+    @discardableResult
+    func routeTransport(_ action: PlaybackSyncCore.TransportAction) -> Bool {
+        guard !isApplyingCommand,
+              let mirror,
+              let wire = action.wireAction(remotePlaying: mirror.playing) else {
+            return false
+        }
+        sendCommand(PlaybackSyncCore.commandBody(
+            action: wire.action, target: mirror.deviceID, value: wire.value
+        ))
+        return true
+    }
+
+    /// Routes the start of playback to the active device while one is
+    /// mirrored: that device takes this queue, like Spotify's play. Returns
+    /// false when the queue starts here.
+    @discardableResult
+    func routeStart(tracks: [PlaybackSyncCore.TrackSummary], index: Int) -> Bool {
+        guard !isApplyingCommand,
+              let mirror,
+              let body = PlaybackSyncCore.playTrackBody(
+                  target: mirror.deviceID, tracks: tracks, index: index
+              ) else {
+            return false
+        }
+        sendCommand(body)
+        return true
+    }
+
+    /// Posts one command to the active device. Failures surface in the
+    /// device sheet; success needs no fanfare because the mirror shows it.
+    private func sendCommand(_ body: [String: Any]) {
+        guard let baseURL = baseURLProvider?(),
+              let token = tokenProvider?(), !token.isEmpty else {
+            errorMessage = "Connect to your Ember server first."
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let request = try self.authorizedRequest(
+                    url: self.endpoint(baseURL, "v1", "playback", "command"),
+                    token: token,
+                    body: body
+                )
+                let (_, response) = try await self.session.data(for: request)
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode) else {
+                    self.errorMessage = "The command did not reach the active device."
+                    return
+                }
+            } catch {
+                self.errorMessage = "The command did not reach the active device."
+            }
+        }
     }
 
     // -- networking -----------------------------------------------------
@@ -358,9 +607,17 @@ final class PlaybackSyncService: ObservableObject {
                     continue
                 }
                 active = reply.active
+                listening = reply.active ? nil : reply.listening
+                listeningReceivedAt = Date()
                 errorMessage = nil
-                for queued in reply.commands {
-                    commandHandler?(queued.command)
+                if !reply.commands.isEmpty {
+                    // Applied commands are another device's decisions; their
+                    // presses must never route back out as fresh ones.
+                    isApplyingCommand = true
+                    for queued in reply.commands {
+                        commandHandler?(queued.command)
+                    }
+                    isApplyingCommand = false
                 }
                 // A server without long polls answers immediately; keep the
                 // old plain cadence instead of spinning.
@@ -461,10 +718,14 @@ final class PlaybackSyncService: ObservableObject {
         }
     }
 
+    /// Hands the session to another device — or takes it here, "listen here".
+    /// The server carries the source's track and position across, so the
+    /// target keeps playing where the source left off. This is the only way
+    /// to move the session; transport presses never do.
     func transfer(to deviceID: String) async {
-        guard deviceID != identity.id,
-              let baseURL = baseURLProvider?(),
+        guard let baseURL = baseURLProvider?(),
               let token = tokenProvider?(), !token.isEmpty else { return }
+        let here = deviceID == identity.id
         var trackValue: Any = NSNull()
         if let trackID = snapshotProvider?().track?.id {
             trackValue = trackID
@@ -487,10 +748,19 @@ final class PlaybackSyncService: ObservableObject {
                 return
             }
             _ = data
-            active = false
             errorMessage = nil
-            // The source device goes quiet after handing off, like Spotify.
-            commandHandler?(.pause)
+            if here {
+                // Taking the session here: stop mirroring at once instead of
+                // waiting for the next heartbeat. The server's queued
+                // transfer command starts the source's track momentarily.
+                active = true
+                listening = nil
+            } else {
+                // The source device goes quiet after handing off, like
+                // Spotify.
+                active = false
+                commandHandler?(.pause)
+            }
         } catch {
             errorMessage = "Could not transfer playback."
         }
@@ -517,20 +787,20 @@ extension PlaybackSyncService {
             let track: PlaybackSyncCore.TrackSummary?
             if let loaded = player.track, PlaybackSyncCore.validTrackID(loaded.id) {
                 track = PlaybackSyncCore.TrackSummary(
-                    id: loaded.id, title: loaded.title, artist: loaded.artist)
+                    id: loaded.id, title: loaded.title, artist: loaded.artist,
+                    durationMs: loaded.durationMs)
             } else {
                 track = nil
             }
-            let claim = self.pendingClaim
-            self.pendingClaim = false
+            let playing = player.state == .playing
             let positionMs = player.currentTime.isFinite
                 ? Int((max(0, player.currentTime) * 1000).rounded()) : 0
             return PlaybackSyncCore.Snapshot(
                 track: track,
                 positionMs: PlaybackSyncCore.clampPosition(positionMs),
-                playing: player.state == .playing,
+                playing: playing,
                 volume: self.volume,
-                claim: claim
+                claim: PlaybackSyncCore.claimRecovery(playing: playing, active: self.active)
             )
         }
         commandHandler = { [weak self, weak model, weak player] command in
@@ -546,7 +816,6 @@ extension PlaybackSyncService {
     private func apply(_ command: PlaybackSyncCore.Command,
                        model: AppModel?, player: PlayerController?) {
         guard let player else { return }
-        suppressClaimUntil = Date().addingTimeInterval(1.5)
         switch command {
         case .play:
             player.resume()
@@ -557,13 +826,22 @@ extension PlaybackSyncService {
         case .previous:
             model?.playPreviousTrack()
         case .seek(let positionMs):
-            player.seek(to: Double(positionMs) / 1000)
+            player.seekLocally(to: Double(positionMs) / 1000)
         case .volume(let position):
             volume = position
             player.setVolume(position)
+        case .playTrack(let tracks, let index, let positionMs):
+            // Another device chose what plays next: this phone takes its
+            // queue, exactly as if the play had started here.
+            let list = tracks.map {
+                Track(id: $0.id, title: $0.title, artist: $0.artist,
+                      album: "", durationMs: $0.durationMs ?? 0, artworkUrl: nil)
+            }
+            model?.play(tracks: list, startingAt: index)
+            if positionMs > 0, list.indices.contains(index) {
+                pendingTransferSeek = (list[index].id, positionMs)
+            }
         case .transfer(let trackID, let summary, let positionMs):
-            // A transfer is allowed to restart playback after it resolves.
-            suppressClaimUntil = Date().addingTimeInterval(4)
             if let trackID, player.track?.id != trackID {
                 if let entry = model?.queue.entries.first(where: { $0.track.id == trackID }) {
                     model?.playQueueEntry(entry)
@@ -580,17 +858,17 @@ extension PlaybackSyncService {
                         title: summary.title,
                         artist: summary.artist,
                         album: "",
-                        durationMs: 0,
+                        durationMs: summary.durationMs ?? 0,
                         artworkUrl: nil
                     ))
                     if let positionMs {
                         pendingTransferSeek = (trackID, positionMs)
                     }
                 } else if let positionMs {
-                    player.seek(to: Double(positionMs) / 1000)
+                    player.seekLocally(to: Double(positionMs) / 1000)
                 }
             } else if let positionMs {
-                player.seek(to: Double(positionMs) / 1000)
+                player.seekLocally(to: Double(positionMs) / 1000)
             }
             if player.state != .playing {
                 player.resume()
@@ -608,24 +886,10 @@ extension PlaybackSyncService {
                        player.track?.id == pending.trackID,
                        state != .loading {
                         self.pendingTransferSeek = nil
-                        player.seek(to: Double(pending.positionMs) / 1000)
+                        // A handoff resume point: local, never routed back
+                        // out to whoever just handed playback over.
+                        player.seekLocally(to: Double(pending.positionMs) / 1000)
                     }
-                    // A transport press on the lock screen (or anywhere
-                    // outside this view) claims on the next heartbeat.
-                    if state == .playing || state == .paused,
-                       Date() >= self.suppressClaimUntil {
-                        self.pendingClaim = true
-                    }
-                }
-            }
-            .store(in: &cancellables)
-        player.$track
-            .dropFirst()
-            .sink { [weak self, weak player] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, let player, player.state == .playing,
-                          Date() >= self.suppressClaimUntil else { return }
-                    self.pendingClaim = true
                 }
             }
             .store(in: &cancellables)

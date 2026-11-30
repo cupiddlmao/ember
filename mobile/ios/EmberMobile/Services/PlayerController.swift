@@ -81,6 +81,9 @@ final class PlayerController: NSObject, ObservableObject {
     }
 
     func togglePlayPause() {
+        // While another device plays, the press belongs to it (Spotify
+        // Connect); the mirror shows the result.
+        if PlaybackSyncService.shared.routeTransport(.toggle) { return }
         if isPreparingPlayback?() == true || state == .playing || state == .loading {
             pause()
         } else {
@@ -104,7 +107,7 @@ final class PlayerController: NSObject, ObservableObject {
         guard player.currentItem != nil, state != .failed else { return }
         if state == .finished {
             lastFM.begin()
-            seek(to: 0)
+            seekLocally(to: 0)
         }
         guard activateAudioSession() else { return }
         playbackRequested = true
@@ -114,6 +117,16 @@ final class PlayerController: NSObject, ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        // A scrub while another device plays seeks that device.
+        if PlaybackSyncService.shared.routeTransport(.seek(Int((seconds * 1000).rounded()))) {
+            return
+        }
+        seekLocally(to: seconds)
+    }
+
+    /// A seek that must never command another device: sync command
+    /// application and handoff resume points.
+    func seekLocally(to seconds: Double) {
         lastFM.breakContinuity()
         guard player.currentItem != nil else { return }
         let upperBound = duration > 0 ? duration : max(0, seconds)
@@ -345,12 +358,16 @@ final class PlayerController: NSObject, ObservableObject {
 
         center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
+                // The lock screen is the user's hand: its transport presses
+                // command the active device like the in-app ones.
+                if PlaybackSyncService.shared.routeTransport(.play) { return }
                 self?.resume()
             }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
+                if PlaybackSyncService.shared.routeTransport(.pause) { return }
                 self?.pause()
             }
             return .success
