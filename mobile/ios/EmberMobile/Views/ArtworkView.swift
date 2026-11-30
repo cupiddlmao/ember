@@ -8,23 +8,10 @@ struct ArtworkView: View {
     var body: some View {
         Group {
             if let url {
-                AsyncImage(url: ArtworkURL.display(url)) { phase in
-                    switch phase {
-                    case .success(let image):
+                AsyncImage(url: url) { phase in
+                    if case .success(let image) = phase {
                         cover(image)
-                    case .failure:
-                        if ArtworkURL.display(url) != ArtworkURL.display(url, fallback: true) {
-                            AsyncImage(url: ArtworkURL.display(url, fallback: true)) { fallbackPhase in
-                                if case .success(let image) = fallbackPhase {
-                                    cover(image)
-                                } else {
-                                    placeholder
-                                }
-                            }
-                        } else {
-                            placeholder
-                        }
-                    default:
+                    } else {
                         placeholder
                     }
                 }

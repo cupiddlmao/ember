@@ -31,7 +31,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var preparingTrackID: String?
     @Published private(set) var preparingEntryID: UUID?
     @Published private(set) var queue = PlaybackQueue()
-    @Published private(set) var savedPlaylists: [SavedPlaylist] = []
     @Published var activeSheet: Sheet?
     @Published private(set) var lastFMNeedsReauth = false
 
@@ -56,7 +55,6 @@ final class AppModel: ObservableObject {
         self.persistsQueue = persistsQueue
         serverURL = UserDefaults.standard.string(forKey: Self.serverURLKey) ?? ""
         accessKey = ""
-        savedPlaylists = PlaylistStore.load()
         if persistsQueue,
            let snapshot = QueueStateStore.load(),
            !snapshot.entries.isEmpty {
@@ -382,51 +380,6 @@ final class AppModel: ObservableObject {
     func clearUpcoming() {
         queue.clearUpcoming()
         restartPrefetch()
-    }
-
-    func addPlaylist(_ summary: PlaylistSummary) {
-        let saved = SavedPlaylist(summary: summary)
-        var updated = savedPlaylists.filter { $0.id != saved.id }
-        updated.insert(saved, at: 0)
-        updated = Array(updated.prefix(200))
-        do {
-            try PlaylistStore.save(updated)
-            savedPlaylists = updated
-        } catch {
-            errorMessage = "Could not save this playlist on the iPhone."
-        }
-    }
-
-    func removePlaylist(_ playlist: SavedPlaylist) {
-        let updated = savedPlaylists.filter { $0.id != playlist.id }
-        do {
-            try PlaylistStore.save(updated)
-            savedPlaylists = updated
-        } catch {
-            errorMessage = "Could not update the saved playlist library."
-        }
-    }
-
-    func isSavedPlaylist(_ summary: PlaylistSummary) -> Bool {
-        savedPlaylists.contains { $0.id == summary.id }
-    }
-
-    func previewPlaylist(url: String) async throws -> PlaylistPage {
-        guard let api = client else {
-            throw APIError.invalidConfiguration("Connect to your Ember server first.")
-        }
-        let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else {
-            throw APIError.invalidConfiguration("Paste a public or unlisted YouTube Music playlist link.")
-        }
-        return try await api.previewPlaylist(url: value)
-    }
-
-    func playlistPage(id: String, offset: Int, limit: Int = 100) async throws -> PlaylistPage {
-        guard let api = client else {
-            throw APIError.invalidConfiguration("Connect to your Ember server first.")
-        }
-        return try await api.playlistPage(playlistID: id, offset: offset, limit: limit)
     }
 
     func lyrics(for track: Track) async throws -> LyricsResponse {

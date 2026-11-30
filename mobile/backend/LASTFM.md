@@ -18,7 +18,7 @@ The Last.fm session and pending scrobbles live in owner-only `lastfm.sqlite3` in
 - Now-playing updates are sent only while playing. Last.fm has no clear-now-playing method, so its prior flag can remain briefly after pause. No Discord RPC integration is added.
 - Completed listens are saved locally before submission, retained across app restarts, and transferred into a durable backend outbox. Playback UUIDs make app retries idempotent. The original listening timestamp is preserved for upstream retries. A network failure after Last.fm accepts a submission is inherently ambiguous; there is no upstream idempotency key.
 - Upstream retry runs while the backend is running. Client retries run while the app's playback timer is active; iPhone resumes retries with playback. Offline cold starts require a successful status check before new listening is counted. Partial listening counters are in memory and are lost if the app is terminated. No background timer is invented to bypass iOS suspension.
-- Both devices listening independently count as separate playbacks. Metadata uses the catalog's title, artist and album when available; incorrect YouTube metadata can produce an incorrect Last.fm match.
+- Both devices listening independently count as separate playbacks. Metadata uses the local catalog's title, artist and album when available; incorrect embedded tags can produce an incorrect Last.fm match.
 - Client outboxes are capped at 1,000 events; the backend keeps up to 20,000 pending/receipt records and expires records after 14 days. These are bounded personal-use queues, not an archival history store.
 
 ## Authenticated API
@@ -34,8 +34,8 @@ The iPhone track menus and Now Playing song-options menu offer **Song radio**.
 `{"tracks":[…]}` in the standard search-track format. Ember authentication is
 required; a connected personal Last.fm account is not. The server uses its existing
 Last.fm API credentials for `track.getSimilar` (up to12 suggestions), then searches
-YouTube Music's songs catalog with four concurrent workers and5second network
-timeouts. Matches require normalized title and artist equality; unavailable or
+local catalog with four concurrent workers and5second network timeouts.
+  Matches require normalized title and artist equality; unavailable or
 failed lookups and duplicate IDs are skipped. This favors exact recordings over
 loose matches and can produce a short or empty mix for obscure metadata.
 

@@ -13,8 +13,8 @@ struct OfflineStoreCheck {
         assert(store.playlists.isEmpty)
         assert(store.pinnedTrackIDs().isEmpty)
 
-        // Track ID gate: only 11-character video IDs become file names.
-        assert(OfflineStore.isTrackID("dQw4w9WgXcQ"))
+        // Track ID gate: only 16-character local catalog IDs become file names.
+        assert(OfflineStore.isTrackID("d0d0d0d0d0d0d0d0"))
         assert(!OfflineStore.isTrackID("short"))
         assert(!OfflineStore.isTrackID("../../etc/passwd"))
         assert(!OfflineStore.isTrackID("dQw4w9WgXc!"))
@@ -25,13 +25,13 @@ struct OfflineStoreCheck {
             ))
         }
         let playlist = SharedPlaylist(
-            id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeeeeeeee",
             name: "Test",
             revision: 3,
             createdAt: "2026-01-01T00:00:00Z",
             updatedAt: "2026-01-01T00:00:00Z",
             trackCount: 2,
-            entries: [track("dQw4w9WgXcQ"), track("aaaaaaaaaaa")]
+            entries: [track("d0d0d0d0d0d0d0d0"), track("aaaaaaaaaaaaaaaa")]
         )
 
         // A download against an unreachable server creates the manifest and
@@ -39,43 +39,43 @@ struct OfflineStoreCheck {
         let unreachable = APIClient(baseURL: URL(string: "https://127.0.0.1:9/ember")!, token: "k")
         await store.download(playlist: playlist, api: unreachable)
         var state = store.state(for: playlist.id)
-        assert(state?.trackIDs == ["dQw4w9WgXcQ", "aaaaaaaaaaa"], "the manifest pins its tracks")
+        assert(state?.trackIDs == ["d0d0d0d0d0d0d0d0", "aaaaaaaaaaaaaaaa"], "the manifest pins its tracks")
         assert(state?.complete == false, "no files yet, so the download is partial")
         assert(state?.revision == 3)
-        assert(store.fileURL(for: "dQw4w9WgXcQ") == nil)
+        assert(store.fileURL(for: "d0d0d0d0d0d0d0d0") == nil)
 
         // Files appearing on disk make the manifest complete after a sync.
-        try Data(repeating: 7, count: 4096).write(to: directory.appendingPathComponent("dQw4w9WgXcQ.m4a"))
-        try Data(repeating: 7, count: 8192).write(to: directory.appendingPathComponent("aaaaaaaaaaa.m4a"))
+        try Data(repeating: 7, count: 4096).write(to: directory.appendingPathComponent("d0d0d0d0d0d0d0d0.m4a"))
+        try Data(repeating: 7, count: 8192).write(to: directory.appendingPathComponent("aaaaaaaaaaaaaaaa.m4a"))
         try store.updateManifest(for: playlist)
         state = store.state(for: playlist.id)
         assert(state?.complete == true, "both files exist so the manifest is complete")
-        assert(store.fileURL(for: "dQw4w9WgXcQ") != nil)
-        assert(store.contains("aaaaaaaaaaa"))
+        assert(store.fileURL(for: "d0d0d0d0d0d0d0d0") != nil)
+        assert(store.contains("aaaaaaaaaaaaaaaa"))
 
         // A truncated file is not a download.
-        try Data().write(to: directory.appendingPathComponent("aaaaaaaaaaa.m4a"))
-        assert(store.contains("aaaaaaaaaaa") == false)
-        try Data(repeating: 7, count: 8192).write(to: directory.appendingPathComponent("aaaaaaaaaaa.m4a"))
+        try Data().write(to: directory.appendingPathComponent("aaaaaaaaaaaaaaaa.m4a"))
+        assert(store.contains("aaaaaaaaaaaaaaaa") == false)
+        try Data(repeating: 7, count: 8192).write(to: directory.appendingPathComponent("aaaaaaaaaaaaaaaa.m4a"))
 
         // Persistence round-trip survives a new store over the same directory.
         let reloaded = OfflineStore(directory: directory)
-        assert(reloaded.state(for: playlist.id)?.trackIDs == ["dQw4w9WgXcQ", "aaaaaaaaaaa"])
-        assert(reloaded.contains("dQw4w9WgXcQ"))
+        assert(reloaded.state(for: playlist.id)?.trackIDs == ["d0d0d0d0d0d0d0d0", "aaaaaaaaaaaaaaaa"])
+        assert(reloaded.contains("d0d0d0d0d0d0d0d0"))
 
         // A revision change updates the manifest and deletes unshared audio.
         let changed = SharedPlaylist(
             id: playlist.id, name: "Test", revision: 4,
             createdAt: playlist.createdAt, updatedAt: playlist.updatedAt, trackCount: 2,
-            entries: [track("dQw4w9WgXcQ"), track("bbbbbbbbbbb")]
+            entries: [track("d0d0d0d0d0d0d0d0"), track("bbbbbbbbbbbbbbbb")]
         )
         try store.updateManifest(for: changed)
         let updated = store.state(for: playlist.id)
-        assert(updated?.trackIDs == ["dQw4w9WgXcQ", "bbbbbbbbbbb"])
+        assert(updated?.trackIDs == ["d0d0d0d0d0d0d0d0", "bbbbbbbbbbbbbbbb"])
         assert(updated?.revision == 4)
-        assert(!manager.fileExists(atPath: directory.appendingPathComponent("aaaaaaaaaaa.m4a").path),
+        assert(!manager.fileExists(atPath: directory.appendingPathComponent("aaaaaaaaaaaaaaaa.m4a").path),
                "unshared audio from the old revision is deleted")
-        assert(manager.fileExists(atPath: directory.appendingPathComponent("dQw4w9WgXcQ.m4a").path))
+        assert(manager.fileExists(atPath: directory.appendingPathComponent("d0d0d0d0d0d0d0d0.m4a").path))
 
         // A load that carries no entries must never wipe a manifest.
         let empty = SharedPlaylist(
@@ -84,47 +84,46 @@ struct OfflineStoreCheck {
             entries: nil
         )
         try store.updateManifest(for: empty)
-        assert(store.state(for: playlist.id)?.trackIDs == ["dQw4w9WgXcQ", "bbbbbbbbbbb"],
+        assert(store.state(for: playlist.id)?.trackIDs == ["d0d0d0d0d0d0d0d0", "bbbbbbbbbbbbbbbb"],
                "an entries-less load keeps the manifest")
 
         // Orphaned audio (crash leftovers, races with removal) is swept when no
         // manifest pins it. A fresh store sweeps at init.
         try Data(repeating: 7, count: 2048).write(
-            to: directory.appendingPathComponent("eeeeeeeeeee.m4a")
+            to: directory.appendingPathComponent("eeeeeeeeeeeeeeee.m4a")
         )
         let sweeper = OfflineStore(directory: directory)
-        assert(!manager.fileExists(atPath: directory.appendingPathComponent("eeeeeeeeeee.m4a").path),
+        assert(!manager.fileExists(atPath: directory.appendingPathComponent("eeeeeeeeeeeeeeee.m4a").path),
                "a new store sweeps audio nothing pins")
         _ = sweeper
 
         // Audio another playlist still pins survives removing one playlist.
         // Both manifests live on one store so the pins are actually shared.
         let second = SharedPlaylist(
-            id: "ffffffff-0000-4ccc-8ddd-111111111111",
+            id: "ffffffff-0000-4ccc-8ddd-11111111111111111",
             name: "Second", revision: 1,
             createdAt: playlist.createdAt, updatedAt: playlist.updatedAt, trackCount: 1,
-            entries: [track("dQw4w9WgXcQ")]
+            entries: [track("d0d0d0d0d0d0d0d0")]
         )
         await store.download(playlist: second, api: unreachable)
-        assert(store.state(for: second.id)?.trackIDs == ["dQw4w9WgXcQ"])
+        assert(store.state(for: second.id)?.trackIDs == ["d0d0d0d0d0d0d0d0"])
         try store.remove(playlistID: playlist.id)
         assert(store.state(for: playlist.id) == nil)
-        assert(manager.fileExists(atPath: directory.appendingPathComponent("dQw4w9WgXcQ.m4a").path),
+        assert(manager.fileExists(atPath: directory.appendingPathComponent("d0d0d0d0d0d0d0d0.m4a").path),
                "shared audio survives removal")
-        assert(!manager.fileExists(atPath: directory.appendingPathComponent("bbbbbbbbbbb.m4a").path),
+        assert(!manager.fileExists(atPath: directory.appendingPathComponent("bbbbbbbbbbbbbbbb.m4a").path),
                "audio nothing else pins goes with the playlist")
 
         try store.remove(playlistID: second.id)
-        assert(!manager.fileExists(atPath: directory.appendingPathComponent("dQw4w9WgXcQ.m4a").path))
+        assert(!manager.fileExists(atPath: directory.appendingPathComponent("d0d0d0d0d0d0d0d0.m4a").path))
         assert(store.bytesUsed() == 0)
         assert(OfflineStore.byteText(4096).contains("4"))
 
-        // A recording YouTube refuses is skipped, so one age-restricted or
-        // sign-in-gated track cannot abort a whole playlist download. The
-        // server reports that refusal as 502 upstream_error.
+        // A recording missing from the local catalog is skipped, so one
+        // unmatched track cannot abort a whole playlist download.
         assert(OfflineStore.isTrackFailure(
-            .server(502, "YouTube could not provide this audio.", "upstream_error")
-        ), "a refused recording is skipped")
+            .server(502, "That recording is missing.", "upstream_error")
+        ), "a missing recording is skipped")
         assert(OfflineStore.isTrackFailure(.server(404, nil, nil)))
         assert(OfflineStore.isTrackFailure(.fileTooLarge))
         assert(OfflineStore.isTrackFailure(.invalidResponse))

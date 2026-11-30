@@ -43,26 +43,6 @@ struct APIErrorBody: Decodable {
     let error: Detail
 }
 
-struct PlaylistSummary: Identifiable, Decodable, Equatable {
-    let id: String
-    let title: String
-    let owner: String
-    let artworkUrl: URL?
-    let trackCount: Int
-    let unavailableCount: Int
-
-    var artwork: URL? { artworkUrl }
-}
-
-struct PlaylistPage: Decodable {
-    let playlist: PlaylistSummary
-    let tracks: [Track]
-    let offset: Int
-    let limit: Int
-    let total: Int
-    let hasMore: Bool
-}
-
 struct LyricsWord: Decodable, Equatable {
     let text: String
     let startMs: Int?
@@ -91,14 +71,33 @@ struct LyricsResponse: Decodable {
     let message: String?
 }
 
-// Ember-owned playlists are separate from saved provider bookmarks.
 struct SharedPlaylistEntry: Codable, Identifiable, Equatable {
     let id: String
     let track: Track
+    /// An older provider entry the local catalog could not match. It stays in
+    /// the playlist so the user can see and remove it, but it is never queued.
+    let unavailable: Bool
 
-    init(track: Track) {
+    private enum CodingKeys: String, CodingKey { case id, track, unavailable }
+
+    init(track: Track, unavailable: Bool = false) {
         id = UUID().uuidString.lowercased()
         self.track = track
+        self.unavailable = unavailable
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        track = try container.decode(Track.self, forKey: .track)
+        unavailable = try container.decodeIfPresent(Bool.self, forKey: .unavailable) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(track, forKey: .track)
+        if unavailable { try container.encode(true, forKey: .unavailable) }
     }
 }
 
@@ -153,26 +152,5 @@ struct LibraryMutation: Codable {
         Self(operation: .delete, playlistID: playlist.id,
              body: Body(requestId: UUID().uuidString.lowercased(), id: nil,
                         expectedRevision: playlist.revision, name: nil, entries: nil))
-    }
-}
-
-// YouTube's 4:3 thumbnails include letterboxing; use widescreen frames before square cropping.
-enum ArtworkURL {
-    static func display(_ original: URL?, fallback: Bool = false) -> URL? {
-        guard let original,
-              original.scheme == "https",
-              let host = original.host,
-              ["i.ytimg.com", "img.youtube.com"].contains(host),
-              original.user == nil, original.password == nil, original.port == nil,
-              var parts = URLComponents(url: original, resolvingAgainstBaseURL: false)
-        else { return original }
-        let path = parts.path.split(separator: "/")
-        guard path.count == 3, path[0] == "vi",
-              path[1].count == 11,
-              path[1].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
-              ["default.jpg", "mqdefault.jpg", "hqdefault.jpg", "sddefault.jpg", "maxresdefault.jpg"].contains(String(path[2]))
-        else { return original }
-        parts.path = "/vi/\(path[1])/\(fallback ? "mqdefault.jpg" : "maxresdefault.jpg")"
-        return parts.url ?? original
     }
 }

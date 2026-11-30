@@ -91,6 +91,8 @@ pub struct Playlist {
 pub struct Entry {
     pub id: String,
     pub track: LibraryTrack,
+    #[serde(default)]
+    pub unavailable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -185,7 +187,22 @@ impl LibraryState {
                 if !uuid(&e.id) || !ids.insert(&e.id) {
                     return Err("Invalid occurrence".into());
                 }
-                e.track.playable()?;
+                if e.unavailable {
+                    // An old provider row is kept visible and removable, never
+                    // queued. Its metadata is display-only.
+                    if e.track.title.trim().is_empty()
+                        || e.track.title.chars().count() > 300
+                        || e.track.artist.chars().count() > 300
+                        || e.track.album.chars().count() > 300
+                        || e.track.title.chars().any(char::is_control)
+                        || e.track.artist.chars().any(char::is_control)
+                        || e.track.album.chars().any(char::is_control)
+                    {
+                        return Err("Invalid unavailable track".into());
+                    }
+                } else {
+                    e.track.playable()?;
+                }
             }
         }
         Ok(self)
@@ -313,12 +330,22 @@ fn shuffled_tracks(tracks: &[Track]) -> Vec<Track> {
     shuffled
 }
 
+fn entry_playable(entry: &Entry) -> bool {
+    !entry.unavailable && entry.track.playable().is_ok()
+}
+
 fn playlist_meta(entries: &[Entry]) -> String {
     if entries.is_empty() {
         return "Empty playlist".into();
     }
     let total: u64 = entries.iter().map(|entry| entry.track.duration_ms).sum();
-    format!("{} · {}", count_label(entries.len()), spoken_length(total))
+    let unavailable = entries.iter().filter(|entry| entry.unavailable).count();
+    let unavailable = if unavailable == 0 {
+        String::new()
+    } else {
+        format!(" · {unavailable} unavailable")
+    };
+    format!("{} · {}{}", count_label(entries.len()), spoken_length(total), unavailable)
 }
 
 /// A length a listener can read off the hero. Minutes run into five digits on a
@@ -818,6 +845,7 @@ fn home_playlist_hero(
     let tracks: Rc<Vec<Track>> = Rc::new(
         entries
             .iter()
+            .filter(|entry| entry_playable(entry))
             .filter_map(|entry| entry.track.playable().ok())
             .collect(),
     );
@@ -963,14 +991,13 @@ fn playlist_song_row(
     entry: &Entry,
     index: usize,
     total: usize,
+    playable_index: Option<usize>,
     tracks: &Rc<Vec<Track>>,
     editable: bool,
     loader: &Rc<RefCell<ArtworkLoader>>,
     tx: &mpsc::Sender<Action>,
 ) -> gtk4::Box {
-    let Some(track) = tracks.get(index).cloned() else {
-        return gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    };
+    let track = playable_index.and_then(|index| tracks.get(index)).cloned();
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     row.add_css_class("library-song");
     row.set_valign(gtk4::Align::Start);
@@ -982,7 +1009,13 @@ fn playlist_song_row(
     play.set_halign(gtk4::Align::Fill);
     play.set_valign(gtk4::Align::Center);
     play.set_vexpand(false);
-    play.set_tooltip_text(Some(&format!("Play {}", entry.track.title)));
+    play.set_sensitive(track.is_some());
+    let play_tooltip = if track.is_some() {
+        format!("Play {}", entry.track.title)
+    } else {
+        "Unavailable in the local catalog".to_string()
+    };
+    play.set_tooltip_text(Some(&play_tooltip));
     let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     content.set_valign(gtk4::Align::Center);
     let number = label(&(index + 1).to_string(), "song-index");
@@ -1003,25 +1036,38 @@ fn playlist_song_row(
     let title = label(&entry.track.title, "song-title");
     title.set_hexpand(true);
     ellipsized(&title, 54);
-    let artist = label(&entry.track.artist, "song-artist");
+    let artist_text = if entry.unavailable {
+        format!("{} · Unavailable", entry.track.artist)
+    } else {
+        entry.track.artist.clone()
+    };
+    let artist = label(&artist_text, "song-artist");
     artist.set_hexpand(true);
     ellipsized(&artist, 54);
     text.append(&title);
     text.append(&artist);
     content.append(&text);
-    let duration = label(&track.duration_text(), "song-duration");
+    let duration = label(
+        &track
+            .as_ref()
+            .map_or_else(|| "Unavailable".to_string(), |track| track.duration_text()),
+        "song-duration",
+    );
     duration.set_valign(gtk4::Align::Center);
     content.append(&duration);
     play.set_child(Some(&content));
     play.update_property(&[gtk4::accessible::Property::Label(&format!(
-        "Play {} by {}",
+        "{} {} by {}",
+        if track.is_some() { "Play" } else { "Unavailable" },
         entry.track.title, entry.track.artist
     ))]);
-    let all = tracks.clone();
-    let play_tx = tx.clone();
-    play.connect_clicked(move |_| {
-        let _ = play_tx.send(Action::Play(all.as_ref().clone(), index));
-    });
+    if let Some(queue_index) = playable_index {
+        let all = tracks.clone();
+        let play_tx = tx.clone();
+        play.connect_clicked(move |_| {
+            let _ = play_tx.send(Action::Play(all.as_ref().clone(), queue_index));
+        });
+    }
     row.append(&play);
 
     let menu = gtk4::MenuButton::new();
@@ -1038,10 +1084,13 @@ fn playlist_song_row(
     let choices = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     let next = button("Play next");
     next.add_css_class("menu-action");
+    next.set_sensitive(track.is_some());
     let add = button("Add to queue");
     add.add_css_class("menu-action");
+    add.set_sensitive(track.is_some());
     let radio = button("Song radio");
     radio.add_css_class("menu-action");
+    radio.set_sensitive(track.is_some());
     let up = button("Move up");
     up.add_css_class("menu-action");
     up.set_sensitive(editable && index > 0);
@@ -1056,27 +1105,29 @@ fn playlist_song_row(
         choices.append(item);
     }
     popover.set_child(Some(&choices));
-    let popover_weak = popover.downgrade();
-    let radio_tx = tx.clone();
-    let radio_track = track.clone();
-    let radio_popover = popover.downgrade();
-    radio.connect_clicked(move |_| {
-        let _ = radio_tx.send(Action::Radio(radio_track.clone()));
-        close_popover(&radio_popover);
-    });
-    let next_tx = tx.clone();
-    let next_track = track.clone();
-    next.connect_clicked(move |_| {
-        let _ = next_tx.send(Action::Queue(next_track.clone(), true));
-        close_popover(&popover_weak);
-    });
-    let popover_weak = popover.downgrade();
-    let add_tx = tx.clone();
-    let add_track = track.clone();
-    add.connect_clicked(move |_| {
-        let _ = add_tx.send(Action::Queue(add_track.clone(), false));
-        close_popover(&popover_weak);
-    });
+    if let Some(track) = track {
+        let radio_tx = tx.clone();
+        let radio_track = track.clone();
+        let radio_popover = popover.downgrade();
+        radio.connect_clicked(move |_| {
+            let _ = radio_tx.send(Action::Radio(radio_track.clone()));
+            close_popover(&radio_popover);
+        });
+        let next_tx = tx.clone();
+        let next_track = track.clone();
+        let next_popover = popover.downgrade();
+        next.connect_clicked(move |_| {
+            let _ = next_tx.send(Action::Queue(next_track.clone(), true));
+            close_popover(&next_popover);
+        });
+        let add_tx = tx.clone();
+        let add_track = track;
+        let add_popover = popover.downgrade();
+        add.connect_clicked(move |_| {
+            let _ = add_tx.send(Action::Queue(add_track.clone(), false));
+            close_popover(&add_popover);
+        });
+    }
     for (button, operation, delta) in [
         (&up, "move", -1),
         (&down, "move", 1),
@@ -1899,6 +1950,7 @@ impl LibraryPane {
         let tracks: Rc<Vec<Track>> = Rc::new(
             entries
                 .iter()
+                .filter(|entry| entry_playable(entry))
                 .filter_map(|entry| entry.track.playable().ok())
                 .collect(),
         );
@@ -2128,6 +2180,12 @@ impl LibraryPane {
     fn append_rows(&mut self, pane: &Rc<RefCell<Self>>, detail: &Playlist, editable: bool) {
         let entries = detail.entries.as_deref().unwrap_or_default();
         let end = (self.rendered + 100).min(entries.len());
+        // The playable queue skips unavailable entries, so rows need their own
+        // queue position; using the playlist position would play the wrong song.
+        let mut playable_index = entries[..self.rendered]
+            .iter()
+            .filter(|entry| entry_playable(entry))
+            .count();
         // shortcut: visited rows stay alive until the page refreshes; virtualize if 5000-song lists become costly.
         for (index, entry) in entries.iter().enumerate().take(end).skip(self.rendered) {
             let row = playlist_song_row(
@@ -2137,11 +2195,15 @@ impl LibraryPane {
                 entry,
                 index,
                 entries.len(),
+                entry_playable(entry).then_some(playable_index),
                 &self.playlist_tracks,
                 editable,
                 &self.artwork_loader,
                 &self.tx,
             );
+            if entry_playable(entry) {
+                playable_index += 1;
+            }
             self.rows.append(&row);
         }
         self.rendered = end;
@@ -3010,6 +3072,21 @@ mod tests {
         assert_ne!(entries[0].id, entries[1].id);
     }
     #[test]
+    fn an_unavailable_legacy_entry_is_visible_but_never_playable() {
+        let mut legacy = state();
+        let entries = legacy.detail.as_mut().unwrap().entries.as_mut().unwrap();
+        entries[0].unavailable = true;
+        entries[0].track.id = "dQw4w9WgXcQ".into();
+        entries[0].track.source = "legacy".into();
+        entries[0].track.artwork_url = None;
+        let validated = legacy.validate().unwrap();
+        let entries = validated.detail.as_ref().unwrap().entries.as_ref().unwrap();
+        assert!(entries[0].track.playable().is_err());
+        assert_eq!(entries.iter().filter(|entry| entry_playable(entry)).count(), 1);
+        assert!(playlist_meta(entries).contains("1 unavailable"));
+    }
+
+    #[test]
     fn rejects_duplicate_occurrences_and_unsafe_metadata() {
         let mut duplicate = state();
         let entries = duplicate.detail.as_mut().unwrap().entries.as_mut().unwrap();
@@ -3665,6 +3742,7 @@ mod tests {
             .map(|index| Entry {
                 id: format!("{index:08x}-2222-4222-8222-222222222222"),
                 track: template.track.clone(),
+                unavailable: false,
             })
             .collect();
         large.detail.as_mut().unwrap().entries = Some(entries);

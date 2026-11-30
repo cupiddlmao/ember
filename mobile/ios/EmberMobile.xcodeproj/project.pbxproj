@@ -22,10 +22,8 @@
 		CC000000000000000000000D /* ArtworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000D /* ArtworkView.swift */; };
 		CC000000000000000000000E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB000000000000000000000E /* Assets.xcassets */; };
 		CC000000000000000000000F /* PlaybackQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000010 /* PlaybackQueue.swift */; };
-		CC0000000000000000000010 /* PlaylistStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000011 /* PlaylistStore.swift */; };
 		CC0000000000000000000011 /* MiniPlayerBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000012 /* MiniPlayerBar.swift */; };
 		CC0000000000000000000012 /* LibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000013 /* LibraryView.swift */; };
-		CC0000000000000000000013 /* PlaylistDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000014 /* PlaylistDetailView.swift */; };
 		CC0000000000000000000014 /* QueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000015 /* QueueView.swift */; };
 		CC0000000000000000000015 /* LyricsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000016 /* LyricsView.swift */; };
 		CC0000000000000000000016 /* LyricsTiming.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000000000000000000017 /* LyricsTiming.swift */; };
@@ -55,10 +53,8 @@
 		BB000000000000000000000E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB000000000000000000000F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000000000000000000010 /* PlaybackQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackQueue.swift; sourceTree = "<group>"; };
-		BB0000000000000000000011 /* PlaylistStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistStore.swift; sourceTree = "<group>"; };
 		BB0000000000000000000012 /* MiniPlayerBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPlayerBar.swift; sourceTree = "<group>"; };
 		BB0000000000000000000013 /* LibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
-		BB0000000000000000000014 /* PlaylistDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistDetailView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000015 /* QueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000016 /* LyricsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsView.swift; sourceTree = "<group>"; };
 		BB0000000000000000000017 /* LyricsTiming.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LyricsTiming.swift; sourceTree = "<group>"; };
@@ -131,7 +127,6 @@
 				BB0000000000000000000006 /* PlayerController.swift */,
 				BB0000000000000000000007 /* AppModel.swift */,
 				BB000000000000000000001C /* OfflineStore.swift */,
-				BB0000000000000000000011 /* PlaylistStore.swift */,
 				BB0000000000000000000017 /* LyricsTiming.swift */,
 			);
 			path = Services;
@@ -150,7 +145,6 @@
 				BB000000000000000000000D /* ArtworkView.swift */,
 				BB0000000000000000000012 /* MiniPlayerBar.swift */,
 				BB0000000000000000000013 /* LibraryView.swift */,
-				BB0000000000000000000014 /* PlaylistDetailView.swift */,
 				BB0000000000000000000015 /* QueueView.swift */,
 				BB0000000000000000000016 /* LyricsView.swift */,
 			);
@@ -246,10 +240,8 @@
 				CC000000000000000000000C /* SettingsView.swift in Sources */,
 				CC000000000000000000000D /* ArtworkView.swift in Sources */,
 				CC000000000000000000000F /* PlaybackQueue.swift in Sources */,
-				CC0000000000000000000010 /* PlaylistStore.swift in Sources */,
 				CC0000000000000000000011 /* MiniPlayerBar.swift in Sources */,
 				CC0000000000000000000012 /* LibraryView.swift in Sources */,
-				CC0000000000000000000013 /* PlaylistDetailView.swift in Sources */,
 				CC0000000000000000000014 /* QueueView.swift in Sources */,
 				CC0000000000000000000015 /* LyricsView.swift in Sources */,
 				CC0000000000000000000016 /* LyricsTiming.swift in Sources */,

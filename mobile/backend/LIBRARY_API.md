@@ -149,7 +149,7 @@ if you are recovering Last.fm) into the library volume with UID 10001 ownership 
 0600 permissions, remove old WAL/SHM files from the restored location, then start the
 API. Never restore over a running database.
 
-The playlist schema is `PRAGMA user_version` 1. A database written by a newer Ember, an
+The playlist schema is `PRAGMA user_version` 2. A database written by a newer Ember, an
 unversioned database that already holds tables, or a version with no declared migration
 stops startup without being altered. Upgrades apply one declared step at a time, each
 in its own transaction: a step that fails is rolled back, the database stays at the
@@ -157,6 +157,20 @@ version it already reached, and the next start resumes from there. The first ste
 changes an existing database also writes a `playlists.v<N>.<timestamp>.backup` copy
 beside it. Any schema change must add a step to `_MIGRATIONS` in
 `mobile/backend/library_store.py` and raise `SCHEMA_VERSION`.
+
+Version 2 adds `entries.unavailable`. Playlists written before the local-catalog
+switch can contain 11-character YouTube IDs. When such a playlist is first read,
+`LibraryStore.get` matches each entry against the current catalog by the original
+metadata. Matched rows are rewritten transactionally to the local 16-hex track
+and keep their occurrence UUID, position, name and revision. Unmatched rows are
+not deleted: they are marked `unavailable: true`, keep their original `track` JSON
+in SQLite, and are returned with sanitized metadata and no artwork URL. One
+unmatched entry never makes the playlist unreadable. Before the first such
+rewrite the server writes `playlists.compat.<timestamp>.backup` beside the
+database; if that backup fails, the read fails safely and the database is left
+unchanged. A later edit may remove or reorder an unavailable entry, but omitting
+an entry that the client has not seen marked unavailable returns HTTP 409
+`playlist_needs_migration`.
 
 ## Client integration status
 

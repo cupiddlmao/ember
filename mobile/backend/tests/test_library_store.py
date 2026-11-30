@@ -1,5 +1,6 @@
 """Persistent, two-client playlist edits without provider/network access."""
 import concurrent.futures
+import json
 import sqlite3
 import tempfile
 import threading
@@ -10,6 +11,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from mobile.backend.library_catalog import TrackEntry
 from mobile.backend.library_store import (
     LibraryError,
     LibraryStore,
@@ -142,6 +144,212 @@ class LibraryTests(unittest.TestCase):
             LibraryStore(backup_dir)
 
 
+class LegacyPlaylistCompatibilityTests(unittest.TestCase):
+    """Old provider-shaped rows must become local tracks or visible unavailable entries."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "library"
+        self.store = LibraryStore(self.root)
+        self.catalog = MappingCatalog([
+            TrackEntry(
+                id="0123456789abcdef", title="Matched", artist="Local Artist",
+                album="Local Album", track_no=1, duration_ms=180000, size=1,
+                format="flac", has_art=True, path="Local Artist/Local Album/01.flac",
+            ),
+        ])
+
+    def create_empty(self):
+        playlist_id = uid()
+        self.store.mutate("POST", None, {
+            "id": playlist_id, "requestId": uid(), "name": "Old playlist", "entries": [],
+        })
+        return playlist_id
+
+    def test_compatibility_backup_failure_leaves_the_old_playlist_untouched(self):
+        playlist_id = self.create_empty()
+        entry_id = uid()
+        old = legacy("dQw4w9WgXcQ", "Matched")
+        self.insert_raw(playlist_id, [(entry_id, old)])
+
+        def fail_backup(destination):
+            raise OSError("read-only library")
+
+        self.store.backup = fail_backup
+        with self.assertRaises(RuntimeError) as error:
+            self.store.get(playlist_id, self.catalog, "")
+        self.assertIn("left unchanged", str(error.exception))
+        with closing(sqlite3.connect(self.store.path)) as db:
+            raw, unavailable = db.execute(
+                "SELECT track, unavailable FROM entries WHERE playlist_id=?", (playlist_id,)
+            ).fetchone()
+        self.assertEqual(json.loads(raw), old)
+        self.assertFalse(unavailable)
+
+    def test_a_matcher_error_marks_only_that_entry_unavailable(self):
+        playlist_id = self.create_empty()
+        first, broken = uid(), uid()
+        self.insert_raw(playlist_id, [
+            (first, legacy("dQw4w9WgXcQ", "Matched")),
+            (broken, legacy("aaaaaaaaaaa", "Boom")),
+        ])
+
+        class ExplodingCatalog(MappingCatalog):
+            def match(self, row):
+                if row.get("title") == "Boom":
+                    raise TypeError("bad stored metadata")
+                return super().match(row)
+
+        saved = self.store.get(playlist_id, ExplodingCatalog(self.catalog.entries.values()), "")
+        self.assertEqual(saved["entries"][0]["track"]["id"], "0123456789abcdef")
+        self.assertFalse(saved["entries"][0].get("unavailable", False))
+        self.assertTrue(saved["entries"][1]["unavailable"])
+
+    def insert_raw(self, playlist_id, rows):
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.executemany(
+                "INSERT INTO entries (playlist_id, id, position, track) VALUES (?, ?, ?, ?)",
+                [(playlist_id, entry_id, position, json.dumps(track))
+                 for position, (entry_id, track) in enumerate(rows)],
+            )
+
+    def test_old_ids_map_in_place_and_duplicate_occurrences_keep_their_order(self):
+        playlist_id = self.create_empty()
+        first, unmatched, duplicate = uid(), uid(), uid()
+        matched = legacy("dQw4w9WgXcQ", "Matched")
+        missing = legacy("aaaaaaaaaaa", "Missing")
+        self.insert_raw(playlist_id, [
+            (first, matched), (unmatched, missing), (duplicate, matched),
+        ])
+
+        saved = self.store.get(playlist_id, self.catalog, "https://music.example")
+        self.assertEqual(saved["revision"], 1)
+        self.assertEqual(saved["name"], "Old playlist")
+        self.assertEqual([item["id"] for item in saved["entries"]], [first, unmatched, duplicate])
+        self.assertEqual(saved["entries"][0]["track"]["id"], "0123456789abcdef")
+        self.assertEqual(saved["entries"][2]["track"]["id"], "0123456789abcdef")
+        self.assertEqual(saved["entries"][0]["track"]["source"], "local")
+        self.assertEqual(saved["entries"][0]["track"]["artworkUrl"],
+                         "https://music.example/v1/tracks/0123456789abcdef/artwork")
+        self.assertEqual(saved["entries"][1]["track"]["id"], "aaaaaaaaaaa")
+        self.assertTrue(saved["entries"][1]["unavailable"])
+        self.assertIsNone(saved["entries"][1]["track"]["artworkUrl"])
+
+        # The mapped rows are committed transactionally, without changing the
+        # playlist revision or collapsing duplicate occurrences.
+        with closing(sqlite3.connect(self.store.path)) as db:
+            rows = db.execute(
+                "SELECT id, track, unavailable FROM entries WHERE playlist_id=? ORDER BY position",
+                (playlist_id,),
+            ).fetchall()
+        self.assertEqual([row[0] for row in rows], [first, unmatched, duplicate])
+        self.assertEqual(json.loads(rows[0][1])["id"], "0123456789abcdef")
+        self.assertEqual(json.loads(rows[2][1])["id"], "0123456789abcdef")
+        self.assertFalse(rows[0][2])
+        self.assertTrue(rows[1][2])
+        self.assertEqual(json.loads(rows[1][1]), missing)
+
+        backups = list(self.root.glob("playlists.compat.*.backup"))
+        self.assertEqual(len(backups), 1)
+        with closing(sqlite3.connect(backups[0])) as db:
+            raw = db.execute(
+                "SELECT track FROM entries WHERE playlist_id=? ORDER BY position", (playlist_id,)
+            ).fetchall()
+        self.assertEqual([json.loads(row[0]) for row in raw], [matched, missing, matched])
+
+        # A second read is stable and does not take another backup.
+        again = self.store.get(playlist_id, self.catalog, "https://music.example")
+        self.assertEqual(again["entries"], saved["entries"])
+        self.assertEqual(len(list(self.root.glob("playlists.compat.*.backup"))), 1)
+
+    def test_unmatched_entry_survives_edits_and_is_never_silently_dropped(self):
+        playlist_id = self.create_empty()
+        matched_id, missing_id = uid(), uid()
+        missing = legacy("aaaaaaaaaaa", "Missing")
+        self.insert_raw(playlist_id, [
+            (matched_id, legacy("dQw4w9WgXcQ", "Matched")), (missing_id, missing),
+        ])
+        saved = self.store.get(playlist_id, self.catalog, "https://music.example")
+
+        # An edit from a client that has seen the playlist keeps the unavailable
+        # occurrence and its original stored JSON.
+        status, _ = self.store.mutate("PUT", playlist_id, {
+            "requestId": uid(), "expectedRevision": 1, "name": "Renamed",
+            "entries": saved["entries"],
+        })
+        self.assertEqual(status, 200)
+        edited = self.store.get(playlist_id, self.catalog, "https://music.example")
+        self.assertEqual(edited["name"], "Renamed")
+        self.assertEqual([item["id"] for item in edited["entries"]], [matched_id, missing_id])
+        self.assertTrue(edited["entries"][1]["unavailable"])
+        with closing(sqlite3.connect(self.store.path)) as db:
+            raw = db.execute(
+                "SELECT track FROM entries WHERE playlist_id=? AND id=?",
+                (playlist_id, missing_id),
+            ).fetchone()[0]
+        self.assertEqual(json.loads(raw), missing)
+
+        # A stale editor that has not seen the legacy playlist cannot omit the
+        # entry and erase it; it must reload first.
+        other_id = self.create_empty()
+        self.insert_raw(other_id, [(uid(), legacy("bbbbbbbbbbb", "Unknown"))])
+        with self.assertRaises(LibraryError) as conflict:
+            self.store.mutate("PUT", other_id, {
+                "requestId": uid(), "expectedRevision": 1, "name": "Stale", "entries": [],
+            })
+        self.assertEqual(conflict.exception.code, "playlist_needs_migration")
+        self.assertEqual(self.store.get(other_id)["trackCount"], 1)
+        with closing(sqlite3.connect(self.store.path)) as db:
+            raw = db.execute("SELECT track FROM entries WHERE playlist_id=?", (other_id,)).fetchone()[0]
+        self.assertEqual(json.loads(raw)["id"], "bbbbbbbbbbb")
+
+    def test_read_without_a_catalog_and_malformed_rows_stay_readable(self):
+        playlist_id = self.create_empty()
+        good_id, broken_id = uid(), uid()
+        good = legacy("dQw4w9WgXcQ", "Matched")
+        self.insert_raw(playlist_id, [(good_id, good), (broken_id, None)])
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("UPDATE entries SET track='{' WHERE playlist_id=? AND id=?",
+                       (playlist_id, broken_id))
+
+        # No catalog means no rewrite, but the playlist still renders with the
+        # old IDs marked unavailable rather than becoming unreadable.
+        saved = self.store.get(playlist_id)
+        self.assertEqual([item["id"] for item in saved["entries"]], [good_id, broken_id])
+        self.assertTrue(all(item.get("unavailable") for item in saved["entries"]))
+        self.assertEqual(saved["entries"][0]["track"]["id"], "dQw4w9WgXcQ")
+        self.assertEqual(len(saved["entries"][1]["track"]["id"]), 16)
+        self.assertEqual(list(self.root.glob("playlists.compat.*.backup")), [])
+
+        saved = self.store.get(playlist_id, self.catalog, "https://music.example")
+        self.assertFalse(saved["entries"][0].get("unavailable", False))
+        self.assertEqual(saved["entries"][0]["track"]["id"], "0123456789abcdef")
+        self.assertTrue(saved["entries"][1]["unavailable"])
+
+
+class MappingCatalog:
+    def __init__(self, entries):
+        self.entries = {entry.title: entry for entry in entries}
+
+    def match(self, row):
+        if not isinstance(row, dict):
+            return None
+        return self.entries.get(row.get("title"))
+
+
+def legacy(track_id, title):
+    return {
+        "id": track_id,
+        "source": "youtube",
+        "title": title,
+        "artist": "Old Artist",
+        "album": "Old Album",
+        "durationMs": 200000,
+        "artworkUrl": f"https://i.ytimg.com/vi/{track_id}/hqdefault.jpg",
+    }
+
+
 class SchemaUpgradeTests(unittest.TestCase):
     """A schema bump must upgrade existing data instead of refusing to start."""
 
@@ -161,15 +369,15 @@ class SchemaUpgradeTests(unittest.TestCase):
     def test_upgrade_applies_ordered_steps_and_keeps_a_pre_upgrade_backup(self):
         def add_notes(db):
             db.execute("ALTER TABLE playlists ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
-        steps = {1: (add_notes,), 2: ("CREATE TABLE radio_seeds (id TEXT PRIMARY KEY)",)}
-        with patch("mobile.backend.library_store.SCHEMA_VERSION", 3), \
+        steps = {2: (add_notes,), 3: ("CREATE TABLE radio_seeds (id TEXT PRIMARY KEY)",)}
+        with patch("mobile.backend.library_store.SCHEMA_VERSION", 4), \
                 patch("mobile.backend.library_store._MIGRATIONS", steps):
             upgraded = LibraryStore(self.root)
-            self.assertEqual(self.version(), 3)
+            self.assertEqual(self.version(), 4)
             self.assertEqual(upgraded.get(self.id)["trackCount"], 1)
-            backups = list(self.root.glob("playlists.v1.*.backup"))
+            backups = list(self.root.glob("playlists.v2.*.backup"))
             self.assertEqual(len(backups), 1)
-            self.assertEqual(self.version(backups[0]), 1)
+            self.assertEqual(self.version(backups[0]), 2)
             LibraryStore(self.root)
             self.assertEqual(len(list(self.root.glob("playlists.v*.backup"))), 1)
         with closing(sqlite3.connect(self.root / "playlists.sqlite3")) as db:
@@ -178,23 +386,23 @@ class SchemaUpgradeTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table'")])
 
     def test_failed_step_rolls_back_and_a_fixed_retry_resumes(self):
-        broken = {1: ("CREATE TABLE good (id TEXT)",), 2: ("CREATE TABLE bad (",)}
-        with patch("mobile.backend.library_store.SCHEMA_VERSION", 3), \
+        broken = {2: ("CREATE TABLE good (id TEXT)",), 3: ("CREATE TABLE bad (",)}
+        with patch("mobile.backend.library_store.SCHEMA_VERSION", 4), \
                 patch("mobile.backend.library_store._MIGRATIONS", broken):
             with self.assertRaises(RuntimeError) as error:
                 LibraryStore(self.root)
-        self.assertIn("version 2 to version 3", str(error.exception))
-        self.assertEqual(self.version(), 2)
+        self.assertIn("version 3 to version 4", str(error.exception))
+        self.assertEqual(self.version(), 3)
         self.assertEqual(self.store.get(self.id)["trackCount"], 1)
         with closing(sqlite3.connect(self.root / "playlists.sqlite3")) as db:
             tables = [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         self.assertIn("good", tables)
         self.assertNotIn("bad", tables)
-        with patch("mobile.backend.library_store.SCHEMA_VERSION", 3), \
+        with patch("mobile.backend.library_store.SCHEMA_VERSION", 4), \
                 patch("mobile.backend.library_store._MIGRATIONS",
-                      {2: ("CREATE TABLE bad (id TEXT)",)}):
+                      {3: ("CREATE TABLE bad (id TEXT)",)}):
             LibraryStore(self.root)
-        self.assertEqual(self.version(), 3)
+        self.assertEqual(self.version(), 4)
 
     def test_corrupt_database_is_refused_without_being_replaced(self):
         """An unreadable file must refuse the same way a newer schema does, not guess."""
@@ -227,7 +435,8 @@ class SchemaUpgradeTests(unittest.TestCase):
                 outcomes.append(error)
 
         outcomes = []
-        with patch("mobile.backend.library_store._MIGRATIONS", {0: _MIGRATIONS[0] + (hold_lock,)}):
+        with patch("mobile.backend.library_store._MIGRATIONS",
+                   {0: _MIGRATIONS[0] + (hold_lock,), 1: _MIGRATIONS[1]}):
             first = threading.Thread(target=boot, args=(outcomes,))
             first.start()
             self.assertTrue(inside.wait(10))
@@ -242,11 +451,11 @@ class SchemaUpgradeTests(unittest.TestCase):
         self.assertEqual(outcomes[0].list(), {"playlists": []})
 
     def test_missing_step_newer_and_unversioned_databases_are_refused(self):
-        with patch("mobile.backend.library_store.SCHEMA_VERSION", 2), \
+        with patch("mobile.backend.library_store.SCHEMA_VERSION", 3), \
                 patch("mobile.backend.library_store._MIGRATIONS", {}):
             with self.assertRaises(RuntimeError):
                 LibraryStore(self.root)
-        self.assertEqual(self.version(), 1)
+        self.assertEqual(self.version(), 2)
         self.assertEqual(self.store.get(self.id)["trackCount"], 1)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
