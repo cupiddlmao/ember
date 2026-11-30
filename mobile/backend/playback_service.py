@@ -96,7 +96,7 @@ MAX_PLAY_TRACK_BODY = 512 * 1024
 MAX_PLAY_TRACKS = 2000
 
 DEVICE_ID = re.compile(r"[A-Za-z0-9_.:-]{8,64}", re.ASCII)
-VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}", re.ASCII)
+TRACK_ID = re.compile(r"[0-9a-f]{16}", re.ASCII)
 ACTIONS = ("play", "pause", "volume", "next", "prev", "seek", "transfer", "play_track")
 NO_VALUE_ACTIONS = ("play", "pause", "next", "prev", "transfer", "play_track")
 # A skip, pause or seek on the active device is a real change worth waking
@@ -146,8 +146,8 @@ def _track(value) -> dict | None:
     if not isinstance(value, dict):
         raise _invalid("invalid_track", "Track must be an object or null.")
     track_id = value.get("id")
-    if not isinstance(track_id, str) or not VIDEO_ID.fullmatch(track_id):
-        raise _invalid("invalid_track", "A canonical YouTube recording ID is required.")
+    if not isinstance(track_id, str) or not TRACK_ID.fullmatch(track_id):
+        raise _invalid("invalid_track", "A local library track ID is required.")
     track = {
         "id": track_id,
         "title": _text(value.get("title"), MAX_TRACK_TEXT, "invalid_track", "Track title"),
@@ -418,9 +418,9 @@ class PlaybackCoordinator:
         value = body.get("value")
         track_id = body.get("trackId")
         if track_id is not None and (
-            not isinstance(track_id, str) or not VIDEO_ID.fullmatch(track_id)
+            not isinstance(track_id, str) or not TRACK_ID.fullmatch(track_id)
         ):
-            raise _invalid("invalid_track", "trackId must be a canonical YouTube recording ID.")
+            raise _invalid("invalid_track", "trackId must be a local library track ID.")
         tracks = None
         index = None
         play_position = None

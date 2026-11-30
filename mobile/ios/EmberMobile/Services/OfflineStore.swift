@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-/// A downloaded Ember playlist: the video IDs it pins and the revision it was
+/// A downloaded Ember playlist: the local track IDs it pins and the revision it was
 /// built from. Audio files are keyed by `track.id`, so one file can serve
 /// several playlists and a revision bump never invalidates audio.
 struct OfflinePlaylistState: Codable, Equatable {
@@ -58,7 +58,7 @@ final class OfflineStore: ObservableObject {
     }
 
     static func isTrackID(_ value: String) -> Bool {
-        value.count == 11 && value.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        value.count == 16 && value.allSatisfy { $0.isHexDigit }
     }
 
     // MARK: Reading
@@ -67,10 +67,7 @@ final class OfflineStore: ObservableObject {
     /// a missing or truncated file means the track is not really downloaded.
     func fileURL(for trackID: String) -> URL? {
         guard Self.isTrackID(trackID) else { return nil }
-        let url = directory.appendingPathComponent("\(trackID).m4a")
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size > 0, size <= 48 * 1024 * 1024 else { return nil }
-        return url
+        return APIClient.existingAudioFile(for: trackID, in: directory)
     }
 
     func contains(_ trackID: String) -> Bool { fileURL(for: trackID) != nil }
@@ -84,7 +81,7 @@ final class OfflineStore: ObservableObject {
             at: directory, includingPropertiesForKeys: [.fileSizeKey]
         )) ?? []
         return files
-            .filter { $0.pathExtension == "m4a" }
+            .filter { APIClient.audioFileExtensions.contains($0.pathExtension) }
             .reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
 
@@ -111,7 +108,7 @@ final class OfflineStore: ObservableObject {
     // MARK: Manifest maintenance
 
     /// Refreshes one downloaded playlist's manifest after an online library
-    /// load. Adds newly appearing video IDs, drops (and deletes, unless another
+    /// load. Adds newly appearing local track IDs, drops (and deletes, unless another
     /// playlist still pins them) removed ones, and records the new revision.
     /// Playlists never downloaded are left alone.
     @discardableResult
@@ -127,7 +124,7 @@ final class OfflineStore: ObservableObject {
         state.revision = playlist.revision
         playlists[playlist.id] = state
         for id in removed where !pinnedTrackIDs().contains(id) {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).m4a"))
+            APIClient.removeAudioFiles(for: id, in: directory)
         }
         state.complete = complete(state)
         playlists[playlist.id] = state
@@ -143,7 +140,7 @@ final class OfflineStore: ObservableObject {
         guard let state = playlists.removeValue(forKey: playlistID) else { return }
         let stillPinned = pinnedTrackIDs()
         for id in state.trackIDs where !stillPinned.contains(id) {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(id).m4a"))
+            APIClient.removeAudioFiles(for: id, in: directory)
         }
         try save()
         objectWillChange.send()
@@ -192,17 +189,15 @@ final class OfflineStore: ObservableObject {
     }
 
     /// A failure that belongs to one recording rather than to the server or the
-    /// network: YouTube declined the audio - age-restricted, sign-in-gated or
-    /// removed - or it came back unusable. A playlist download skips these and
-    /// keeps going; anything else stops the run, because every later track
-    /// would fail the same way.
+    /// network: the local file is missing, unreadable, or came back unusable.
+    /// A playlist download skips these and keeps going; anything else stops the
+    /// run, because every later track would fail the same way.
     static func isTrackFailure(_ error: APIError) -> Bool {
         switch error {
         case .fileTooLarge, .invalidResponse, .server(404, _, _):
             return true
         case .server(_, _, let code):
-            // The server reports "YouTube would not serve this recording" as
-            // upstream_error. A gateway error without that code has no track
+            // A gateway error without a track-specific code has no recording
             // behind it - the server itself is unreachable or overloaded - so
             // it must still stop the run.
             return code == "upstream_error"
@@ -259,8 +254,8 @@ final class OfflineStore: ObservableObject {
                         continue
                     }
                     if Self.isTrackFailure(error) {
-                        // One recording YouTube will not serve must not block the
-                        // playlist: skip it and keep downloading the rest.
+                        // One missing recording must not block the playlist:
+                        // skip it and keep downloading the rest.
                         unavailable += 1
                     } else {
                         lastError = error
@@ -303,7 +298,7 @@ final class OfflineStore: ObservableObject {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil
         )) ?? []
-        for file in files where file.pathExtension == "m4a" {
+        for file in files where APIClient.audioFileExtensions.contains(file.pathExtension) {
             let id = file.deletingPathExtension().lastPathComponent
             if !pinned.contains(id) {
                 try? FileManager.default.removeItem(at: file)
@@ -317,8 +312,9 @@ final class OfflineStore: ObservableObject {
 
     private func storedBytes(of ids: [String]) -> Int64 {
         ids.reduce(Int64(0)) { total, id in
-            total + Int64((try? directory.appendingPathComponent("\(id).m4a")
-                .resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            let size = APIClient.existingAudioFile(for: id, in: directory)
+                .flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? 0
+            return total + Int64(size)
         }
     }
 
@@ -336,7 +332,7 @@ final class OfflineStore: ObservableObject {
 
     private func completeMessage(playlistID: String, total: Int, unavailable: Int) -> String {
         guard total > 0 else { return "Download finished." }
-        let suffix = unavailable > 0 ? " · \(unavailable) unavailable on YouTube" : ""
+        let suffix = unavailable > 0 ? " · \(unavailable) unavailable in the local catalog" : ""
         // Counts use the run-start snapshot; bytes reflect what is on disk now.
         let bytes = playlists[playlistID].map { storedBytes(of: $0.trackIDs) } ?? 0
         return "Downloaded \(max(0, total - unavailable)) of \(total) songs (\(Self.byteText(bytes)))\(suffix)."
@@ -351,7 +347,7 @@ final class OfflineStore: ObservableObject {
         var seen = Set<String>()
         var tracks: [Track] = []
         for entry in playlist.entries ?? [] where !seen.contains(entry.track.id) {
-            guard Self.isTrackID(entry.track.id) else { continue }
+            guard !entry.unavailable, Self.isTrackID(entry.track.id) else { continue }
             seen.insert(entry.track.id)
             tracks.append(entry.track)
         }

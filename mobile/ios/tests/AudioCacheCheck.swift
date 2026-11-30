@@ -4,6 +4,9 @@ import Foundation
 struct AudioCacheCheck {
     @MainActor
     static func main() throws {
+        assert(APIClient.audioExtension(for: "audio/flac") == "flac")
+        assert(APIClient.audioExtension(for: "audio/mpeg; charset=binary") == "mp3")
+        assert(APIClient.audioExtension(for: "text/plain") == nil)
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)

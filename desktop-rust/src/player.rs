@@ -45,11 +45,39 @@ impl Player {
         Ok(())
     }
 
-    pub fn new(events: mpsc::Sender<PlayerEvent>) -> Result<Self, String> {
+    /// Creates a player. ``authorization`` is sent only to HTTP(S) sources,
+    /// which are the local Ember server's authenticated audio route; a cached
+    /// file URI never receives it.
+    pub fn new(
+        events: mpsc::Sender<PlayerEvent>,
+        authorization: Option<String>,
+    ) -> Result<Self, String> {
         Self::check_available()?;
         let playbin = gst::ElementFactory::make("playbin")
             .build()
             .map_err(|_| "GStreamer playbin could not be created.".to_owned())?;
+        if let Some(authorization) = authorization {
+            // playbin creates its source element per URI, so the header has
+            // to be attached in source-setup rather than to the pipeline.
+            playbin.connect("source-setup", false, move |values| {
+                let Some(source) = values
+                    .get(1)
+                    .and_then(|value| value.get::<gst::Element>().ok())
+                else {
+                    return None;
+                };
+                if source
+                    .factory()
+                    .is_some_and(|factory| factory.name() == "souphttpsrc")
+                {
+                    let headers =
+                        soup::MessageHeaders::new(soup::MessageHeadersType::Request);
+                    headers.append("Authorization", &authorization);
+                    source.set_property("extra-headers", headers);
+                }
+                None
+            });
+        }
         let id = NEXT_PLAYER_ID.fetch_add(1, Ordering::SeqCst);
         let bus = playbin
             .bus()
@@ -214,7 +242,7 @@ mod tests {
                     .expect("ffmpeg fixture encoder");
                 assert!(encoded.success());
                 let (tx, _) = mpsc::channel();
-                let player = Player::new(tx).expect("player");
+                let player = Player::new(tx, None).expect("player");
                 let sink = gst::ElementFactory::make("fakesink")
                     .property("sync", true)
                     .build()
@@ -265,7 +293,7 @@ mod tests {
         context
             .with_thread_default(|| {
                 let (tx, rx) = mpsc::channel();
-                let player = Player::new(tx).expect("player");
+                let player = Player::new(tx, None).expect("player");
                 let child = gst::ElementFactory::make("fakesrc")
                     .build()
                     .expect("source");

@@ -13,9 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import library_client as client
 from mobile.backend.config import Settings
 from mobile.backend.http_api import create_server
-from mobile.backend.tests.test_http_api import FakeService, FakePlaylists, FakeLyrics, TOKEN
+from mobile.backend.tests.test_http_api import FakeCatalog, FakeLyrics, TOKEN
 
-TRACK = {"id": "dm4tkSNKfFI", "title": "Awake", "artist": "Tycho", "album": "Awake", "durationMs": 284000, "artworkUrl": None, "source": "youtube"}
+TRACK = {"id": "0123456789abcdef", "title": "Awake", "artist": "Tycho", "album": "Awake", "durationMs": 284000, "artworkUrl": None, "source": "local"}
 
 class LibraryTests(unittest.TestCase):
     def setUp(self):
@@ -24,8 +24,8 @@ class LibraryTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.env = patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "desktop")})
         self.env.start(); self.addCleanup(self.env.stop)
-        settings = Settings(token=TOKEN, cache_dir=root / "cache", library_dir=root / "library", rate_limit_per_minute=1000)
-        self.server = create_server(settings, service=FakeService(root), address=("127.0.0.1", 0), playlists=FakePlaylists(), lyrics=FakeLyrics())
+        settings = Settings(token=TOKEN, library_dir=root / "library", rate_limit_per_minute=1000)
+        self.server = create_server(settings, local_library=FakeCatalog(root), address=("127.0.0.1", 0), lyrics=FakeLyrics())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start(); self.addCleanup(self.stop)
         self.address = "http://127.0.0.1:" + str(self.server.server_address[1]) + "/ember"
@@ -155,7 +155,7 @@ class LibraryTests(unittest.TestCase):
         [suggestion] = state["recommendations"]
         self.assertEqual(
             (suggestion["title"], suggestion["artist"], suggestion["source"]),
-            ("Suggested Song", "Suggested Artist", "youtube"),
+            ("Suggested Song", "Suggested Artist", "local"),
         )
         self.assertEqual(set(suggestion), {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"})
         state = self.call("add", id=detail["id"], track=suggestion)

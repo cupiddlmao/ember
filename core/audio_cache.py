@@ -1,8 +1,7 @@
 """Private, file-backed audio downloads and a bounded automatic cache.
 
-The existing disk_cache module is intentionally byte-oriented and capped at a
-few hundred MiB. Audio belongs in files: it can be several MiB per track,
-GStreamer can play it directly, and eviction should never load it into RAM.
+Audio belongs in files: it can be several MiB per track, GStreamer can play it
+directly, and eviction should never load it into RAM.
 """
 import hashlib
 import json
@@ -16,20 +15,18 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import music
-
 DEFAULT_LIMIT = 2 * 1024 ** 3
 _CACHE_HOME = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
 _DATA_HOME = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local' / 'share'))
 DEFAULT_CACHE_ROOT = _CACHE_HOME / 'ember-player' / 'audio'
 DEFAULT_DOWNLOAD_ROOT = _DATA_HOME / 'ember-player' / 'downloads'
 DEFAULT_INDEX_PATH = _DATA_HOME / 'ember-player' / 'audio-index.sqlite3'
-_VIDEO = re.compile(r'[\w-]{11}', re.ASCII)
+_TRACK_ID = re.compile(r'[0-9a-f]{16}', re.ASCII)
 _SUFFIX = re.compile(r'\.[A-Za-z0-9]{1,8}', re.ASCII)
 
 
 class AudioStore:
-    """Store audio as owner-only files, keyed by public YouTube video ID."""
+    """Store audio as owner-only files, keyed by local catalog track ID."""
 
     def __init__(self, cache_root=None, download_root=None, index_path=None, limit=None):
         self.cache_root = Path(cache_root or DEFAULT_CACHE_ROOT)
@@ -73,8 +70,8 @@ class AudioStore:
     @staticmethod
     def _video(track):
         video = str((track or {}).get('id') or '')
-        if not _VIDEO.fullmatch(video):
-            raise ValueError('Invalid YouTube track ID.')
+        if not _TRACK_ID.fullmatch(video):
+            raise ValueError('Invalid local track ID.')
         return video
 
     @staticmethod
@@ -137,7 +134,7 @@ class AudioStore:
     def entry(self, video):
         """Return a ready entry without changing its recency."""
         video = str(video or '')
-        if not _VIDEO.fullmatch(video):
+        if not _TRACK_ID.fullmatch(video):
             return None
         with self._db() as con:
             row = con.execute('SELECT * FROM audio WHERE video_id=?', (video,)).fetchone()
@@ -189,11 +186,13 @@ class AudioStore:
         except OSError:
             pass
 
-    def download(self, track, pinned=False, protect=None, expected_generation=None):
+    def download(self, track, pinned=False, protect=None, expected_generation=None, fetch=None):
         """Download a track, or return/promote an existing copy.
 
-        ``protect`` is a video ID that automatic LRU eviction must not remove
-        (normally the currently playing track).
+        ``fetch(track, folder)`` returns ``(track, path)`` for the caller's
+        audio source; this module never knows a provider. ``protect`` is a
+        track ID that automatic LRU eviction must not remove (normally the
+        currently playing track).
         """
         with self.lock:
             epoch = self.generation if expected_generation is None else expected_generation
@@ -212,10 +211,12 @@ class AudioStore:
         temp_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         work = Path(tempfile.mkdtemp(prefix='audio-', dir=temp_parent))
         try:
-            resolved, source = music.download_audio(track, work)
+            if fetch is None:
+                raise RuntimeError('No audio source is configured.')
+            resolved, source = fetch(track, work)
             source = Path(source)
             if not source.is_file():
-                raise RuntimeError('YouTube did not produce an audio file.')
+                raise RuntimeError('The audio source did not produce a file.')
             destination = self._file_for(root, video, source.suffix)
             data = self._metadata(track, resolved)
             now = time.time()

@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::model::{Track, valid_video_id};
+use crate::model::{Track, valid_track_id};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1500);
 /// The server holds a heartbeat this long while the queue is empty.
@@ -171,7 +171,7 @@ impl TransferTrack {
     /// Parses one bare summary object, as play_track's queue sends them.
     fn parse_summary(value: &Value) -> Option<Self> {
         let value = value.as_object()?;
-        let id = value.get("id")?.as_str().filter(|id| valid_video_id(id))?;
+        let id = value.get("id")?.as_str().filter(|id| valid_track_id(id))?;
         Some(Self {
             id: id.to_owned(),
             title: summary_text(value.get("title"))?,
@@ -199,7 +199,6 @@ impl TransferTrack {
         }
         Track {
             id: self.id.clone(),
-            uri: format!("https://music.youtube.com/watch?v={}", self.id),
             name: self.title.clone(),
             artists,
             album: String::new(),
@@ -249,7 +248,7 @@ impl Command {
         let track_id = row
             .get("trackId")
             .and_then(Value::as_str)
-            .filter(|id| valid_video_id(id))
+            .filter(|id| valid_track_id(id))
             .map(str::to_owned);
         Some(match row.get("action")?.as_str()? {
             "play" => Self::Play,
@@ -443,7 +442,7 @@ pub fn play_track_body(
     }
     let summaries: Vec<Value> = tracks
         .iter()
-        .filter(|track| valid_video_id(&track.id))
+        .filter(|track| valid_track_id(&track.id))
         .map(|track| {
             let mut summary = json!({
                 "id": track.id,
@@ -484,7 +483,7 @@ pub fn heartbeat_body(
     claim: bool,
 ) -> Value {
     let track = track
-        .filter(|track| valid_video_id(&track.id))
+        .filter(|track| valid_track_id(&track.id))
         .map(|track| {
             let mut summary = json!({
                 "id": track.id,
@@ -1015,7 +1014,6 @@ mod tests {
     fn track(id: &str, name: &str) -> Track {
         Track {
             id: id.to_owned(),
-            uri: format!("https://music.youtube.com/watch?v={id}"),
             name: name.to_owned(),
             artists: vec!["Test Artist".to_owned()],
             album: String::new(),
@@ -1104,7 +1102,7 @@ mod tests {
     fn heartbeat_payload_carries_the_current_transport_state() {
         let body = heartbeat_body(
             &identity(),
-            Some(&track("dQw4w9WgXcQ", "Test Song")),
+            Some(&track("0123456789abcdef", "Test Song")),
             1234,
             true,
             0.7,
@@ -1114,7 +1112,7 @@ mod tests {
             body,
             json!({
                 "device": {"id": "desktop-one", "name": "Studio", "kind": "desktop"},
-                "track": {"id": "dQw4w9WgXcQ", "title": "Test Song", "artist": "Test Artist", "durationMs": 180000},
+                "track": {"id": "0123456789abcdef", "title": "Test Song", "artist": "Test Artist", "durationMs": 180000},
                 "positionMs": 1234,
                 "playing": true,
                 "volume": 0.7,
@@ -1139,7 +1137,7 @@ mod tests {
                 {"seq": 2, "action": "volume", "value": 0.25, "trackId": null},
                 {"seq": 2, "action": "pause", "value": null, "trackId": null},
                 {"seq": 4, "action": "warp", "value": null, "trackId": null},
-                {"seq": 5, "action": "transfer", "value": null, "trackId": "dQw4w9WgXcQ",
+                {"seq": 5, "action": "transfer", "value": null, "trackId": "0123456789abcdef",
                  "positionMs": 12_500},
                 {"seq": 6, "action": "transfer", "value": null, "trackId": null},
             ],
@@ -1154,7 +1152,7 @@ mod tests {
                 (2, Command::Volume(0.25)),
                 (3, Command::Seek(5000)),
                 (5, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track_id: Some("0123456789abcdef".to_owned()),
                     track: None,
                     position_ms: Some(12_500),
                 }),
@@ -1213,7 +1211,7 @@ mod tests {
 
         apply(
             &Command::Transfer {
-                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track_id: Some("0123456789abcdef".to_owned()),
                 track: None,
                 position_ms: None,
             },
@@ -1221,7 +1219,7 @@ mod tests {
         );
         assert_eq!(
             player.transferred,
-            Some((Some("dQw4w9WgXcQ".to_owned()), None, None))
+            Some((Some("0123456789abcdef".to_owned()), None, None))
         );
     }
 
@@ -1237,7 +1235,7 @@ mod tests {
         // position: the receiving track starts where it always did.
         apply(
             &Command::Transfer {
-                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track_id: Some("0123456789abcdef".to_owned()),
                 track: None,
                 position_ms: None,
             },
@@ -1248,7 +1246,7 @@ mod tests {
 
         apply(
             &Command::Transfer {
-                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track_id: Some("0123456789abcdef".to_owned()),
                 track: None,
                 position_ms: Some(61_300),
             },
@@ -1257,7 +1255,7 @@ mod tests {
         assert_eq!(player.position, 61_300);
         assert_eq!(
             player.transferred,
-            Some((Some("dQw4w9WgXcQ".to_owned()), None, Some(61_300)))
+            Some((Some("0123456789abcdef".to_owned()), None, Some(61_300)))
         );
 
         // The handoff position is bounded like every other wire position.
@@ -1275,7 +1273,7 @@ mod tests {
     #[test]
     fn transfer_commands_carry_the_source_track_summary() {
         let summary = TransferTrack {
-            id: "dQw4w9WgXcQ".to_owned(),
+            id: "0123456789abcdef".to_owned(),
             title: "Source Song".to_owned(),
             artist: "One · Two".to_owned(),
             duration_ms: Some(212_000),
@@ -1284,18 +1282,18 @@ mod tests {
             "active": false,
             "commands": [
                 {"seq": 1, "action": "transfer", "value": null,
-                 "trackId": "dQw4w9WgXcQ", "positionMs": 12_500,
-                 "track": {"id": "dQw4w9WgXcQ", "title": "Source Song",
+                 "trackId": "0123456789abcdef", "positionMs": 12_500,
+                 "track": {"id": "0123456789abcdef", "title": "Source Song",
                            "artist": "One · Two", "durationMs": 212_000}},
                 // A malformed summary is ignored; the command still parses.
                 {"seq": 2, "action": "transfer", "value": null,
-                 "trackId": "dQw4w9WgXcQ",
+                 "trackId": "0123456789abcdef",
                  "track": {"id": "short", "title": "Nope", "artist": "Nope"}},
                 {"seq": 3, "action": "transfer", "value": null,
-                 "trackId": "dQw4w9WgXcQ",
-                 "track": {"id": "dQw4w9WgXcQ", "title": "", "artist": "One"}},
+                 "trackId": "0123456789abcdef",
+                 "track": {"id": "0123456789abcdef", "title": "", "artist": "One"}},
                 {"seq": 4, "action": "transfer", "value": null,
-                 "trackId": "dQw4w9WgXcQ", "track": "not-an-object"},
+                 "trackId": "0123456789abcdef", "track": "not-an-object"},
             ],
         });
         let heartbeat = parse_heartbeat(&value).expect("heartbeat");
@@ -1303,22 +1301,22 @@ mod tests {
             heartbeat.commands,
             vec![
                 (1, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track_id: Some("0123456789abcdef".to_owned()),
                     track: Some(summary.clone()),
                     position_ms: Some(12_500),
                 }),
                 (2, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track_id: Some("0123456789abcdef".to_owned()),
                     track: None,
                     position_ms: None,
                 }),
                 (3, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track_id: Some("0123456789abcdef".to_owned()),
                     track: None,
                     position_ms: None,
                 }),
                 (4, Command::Transfer {
-                    track_id: Some("dQw4w9WgXcQ".to_owned()),
+                    track_id: Some("0123456789abcdef".to_owned()),
                     track: None,
                     position_ms: None,
                 }),
@@ -1328,17 +1326,16 @@ mod tests {
         // The summary becomes a playable track without inventing metadata
         // beyond what the source reported (its duration, in particular).
         let track = summary.to_track();
-        assert_eq!(track.id, "dQw4w9WgXcQ");
+        assert_eq!(track.id, "0123456789abcdef");
         assert_eq!(track.name, "Source Song");
         assert_eq!(track.artist_line(), "One · Two");
-        assert_eq!(track.uri, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
         assert_eq!(track.duration_ms, 212_000);
         assert!(track.validate().is_ok());
 
         let mut player = FakeTransport::default();
         apply(
             &Command::Transfer {
-                track_id: Some("dQw4w9WgXcQ".to_owned()),
+                track_id: Some("0123456789abcdef".to_owned()),
                 track: Some(summary.clone()),
                 position_ms: Some(9_000),
             },
@@ -1346,7 +1343,7 @@ mod tests {
         );
         assert_eq!(
             player.transferred,
-            Some((Some("dQw4w9WgXcQ".to_owned()), Some(summary), Some(9_000)))
+            Some((Some("0123456789abcdef".to_owned()), Some(summary), Some(9_000)))
         );
     }
 
@@ -1356,8 +1353,8 @@ mod tests {
             "active": false,
             "commands": [
                 {"seq": 1, "action": "play_track", "value": null,
-                 "tracks": [{"id": "dQw4w9WgXcQ", "title": "One", "artist": "A"},
-                            {"id": "aqz-KE-bpKQ", "title": "Two", "artist": "B",
+                 "tracks": [{"id": "0123456789abcdef", "title": "One", "artist": "A"},
+                            {"id": "fedcba9876543210", "title": "Two", "artist": "B",
                              "durationMs": 60_000}],
                  "index": 1, "positionMs": 4_000},
                 // A track with a bad id drops the command, not the heartbeat.
@@ -1366,7 +1363,7 @@ mod tests {
                  "index": 0},
                 // The index must name a track.
                 {"seq": 3, "action": "play_track", "value": null,
-                 "tracks": [{"id": "dQw4w9WgXcQ", "title": "One", "artist": "A"}],
+                 "tracks": [{"id": "0123456789abcdef", "title": "One", "artist": "A"}],
                  "index": 3},
             ],
         });
@@ -1395,14 +1392,14 @@ mod tests {
 
     #[test]
     fn play_track_bodies_carry_the_duration_for_mirrors() {
-        let body = play_track_body("desktop-one", &[track("dQw4w9WgXcQ", "One")], 0, None)
+        let body = play_track_body("desktop-one", &[track("0123456789abcdef", "One")], 0, None)
             .expect("play_track body");
         assert_eq!(
             body,
             json!({
                 "action": "play_track",
                 "target": "desktop-one",
-                "tracks": [{"id": "dQw4w9WgXcQ", "title": "One",
+                "tracks": [{"id": "0123456789abcdef", "title": "One",
                             "artist": "Test Artist", "durationMs": 180_000}],
                 "index": 0,
                 "positionMs": null,
@@ -1427,7 +1424,7 @@ mod tests {
                 name: "iPhone".to_owned(),
                 kind: "iphone".to_owned(),
                 track: Some(TransferTrack {
-                    id: "dQw4w9WgXcQ".to_owned(),
+                    id: "0123456789abcdef".to_owned(),
                     title: "Source Song".to_owned(),
                     artist: "One".to_owned(),
                     duration_ms: Some(212_000),

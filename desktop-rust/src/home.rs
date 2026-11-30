@@ -58,7 +58,6 @@ mod tests {
     fn track(id: &str, album: &str, artist: &str) -> Track {
         Track {
             id: id.into(),
-            uri: format!("https://music.youtube.com/watch?v={id}"),
             name: format!("Song {id}"),
             artists: vec![artist.into()],
             album: album.into(),

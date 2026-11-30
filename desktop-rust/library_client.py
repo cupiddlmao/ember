@@ -17,13 +17,26 @@ from pathlib import Path
 MAX_BYTES = 10 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 MAX_RECOMMENDATIONS = 15
-# Suggestions are resolved server-side with Last.fm and a YouTube search per
-# seed, so they get a longer budget than an ordinary library read while still
-# fitting inside the bridge's 35-second library job.
+MAX_AUDIO_BYTES = 512 * 1024 * 1024
+AUDIO_SUFFIXES = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/webm": ".webm",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+}
+# Suggestions are resolved server-side with Last.fm and a local-catalog match
+# per seed, so they get a longer budget than an ordinary library read while
+# still fitting inside the bridge's 35-second library job.
 RECOMMENDATIONS_TIMEOUT = 25
-TRACK_ID = re.compile(r"[A-Za-z0-9_-]{11}", re.ASCII)
-ARTWORK_HOSTS = {"i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"}
-ARTWORK_HOSTS.update(f"lh{index}.googleusercontent.com" for index in range(3, 7))
+TRACK_ID = re.compile(r"[0-9a-f]{16}", re.ASCII)
 
 
 def root():
@@ -102,6 +115,26 @@ def connection():
     return address, key
 
 
+def music_root():
+    """The music library folder: connection.json's musicRoot, or the env.
+
+    The folder is the same one the API catalog scans - a mounted drive or a
+    network share - and holds the actual files the desktop plays.
+    """
+    configured = ""
+    try:
+        configured = str(read_json(root() / "connection.json", 16384).get("musicRoot") or "").strip()
+    except (OSError, ValueError):
+        pass
+    configured = configured or os.environ.get("EMBER_MUSIC_ROOT", "").strip()
+    path = Path(configured) if configured else None
+    if path is None or not path.is_dir():
+        raise ValueError(
+            "Set musicRoot in the Ember connection settings to the music library folder."
+        )
+    return path
+
+
 class Rejected(Exception):
     def __init__(self, status, code="", message=""):
         self.status = status
@@ -162,6 +195,91 @@ def request(server, key, method, suffix="", body=None):
     return payload
 
 
+def local_track_id(value):
+    if not isinstance(value, str) or not TRACK_ID.fullmatch(value):
+        raise ValueError("Invalid local track identifier.")
+    return value
+
+
+def catalog_tracks(query=None):
+    """Rows from the server's local catalog, optionally filtered by text."""
+    server, key = connection()
+    path = "/v1/local/tracks"
+    if query:
+        path += "?q=" + urllib.parse.quote(query, safe="")
+    _, payload = request_json(server, key, "GET", path, timeout=20)
+    rows = payload.get("tracks") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("The local library returned invalid data.")
+    return rows
+
+
+def audio_url(track_id):
+    """The authenticated stream URL for one catalog track."""
+    track_id = local_track_id(track_id)
+    server, _ = connection()
+    return f"{server}/v1/tracks/{track_id}/audio"
+
+
+def audio_suffix(content_type):
+    return AUDIO_SUFFIXES.get(str(content_type or "").split(";", 1)[0].strip().lower(), ".audio")
+
+
+def download_audio(track, folder):
+    """Fetch one track's file into ``folder`` without following redirects.
+
+    The access key is only ever sent to the configured server. The body is
+    bounded while streaming so a bad response cannot fill the disk.
+    """
+    track_id = local_track_id((track or {}).get("id"))
+    server, key = connection()
+    request = urllib.request.Request(
+        f"{server}/v1/tracks/{track_id}/audio",
+        headers={"Authorization": "Bearer " + key, "Accept": "audio/*"},
+        method="GET",
+    )
+    path = Path(folder) / "audio"
+    fd = None
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response:
+            length = response.headers.get("Content-Length")
+            try:
+                declared = int(length) if length is not None else 0
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > MAX_AUDIO_BYTES:
+                raise ValueError("This audio file is too large for the desktop cache.")
+            path = Path(folder) / ("audio" + audio_suffix(response.headers.get_content_type()))
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            total = 0
+            with os.fdopen(fd, "wb") as output:
+                fd = None
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_AUDIO_BYTES:
+                        raise ValueError("This audio file is too large for the desktop cache.")
+                    output.write(chunk)
+            if total == 0:
+                raise RuntimeError("The local library returned an empty audio file.")
+        return track, path
+    except urllib.error.HTTPError as error:
+        error.close()
+        path.unlink(missing_ok=True)
+        raise RuntimeError("The local library could not provide this audio.") from None
+    except urllib.error.URLError:
+        path.unlink(missing_ok=True)
+        raise RuntimeError("The local library is unavailable. Check the connection and retry.") from None
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def lastfm(command):
     if not isinstance(command, dict):
         raise ValueError("Invalid Last.fm command.")
@@ -181,8 +299,8 @@ def lastfm(command):
     return payload
 
 
-def valid_artwork(value):
-    """Only the thumbnail hosts the server may store, or nothing."""
+def valid_artwork(value, track_id):
+    """This track's own HTTPS artwork URL on the server, or nothing."""
     if not isinstance(value, str) or len(value) > 2048 or any(
         character.isspace() or ord(character) < 32 for character in value
     ):
@@ -193,7 +311,7 @@ def valid_artwork(value):
         or parsed.username is not None
         or parsed.password is not None
         or parsed.port is not None
-        or (parsed.hostname or "").lower() not in ARTWORK_HOSTS
+        or parsed.path != f"/v1/tracks/{track_id}/artwork"
     ):
         return None
     return value
@@ -222,8 +340,8 @@ def recommendation_track(value):
         "artist": artist.strip(),
         "album": "",
         "durationMs": duration,
-        "artworkUrl": valid_artwork(value.get("artworkUrl")),
-        "source": "youtube",
+        "artworkUrl": valid_artwork(value.get("artworkUrl"), track_id),
+        "source": "local",
     }
 
 

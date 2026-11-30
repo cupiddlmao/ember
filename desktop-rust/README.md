@@ -12,7 +12,7 @@ the desktop migration:
   small covers and a clear selected state
 - a Home overview with square shared-playlist cards and the current session's
   unique recordings found or selected during this run
-- public YouTube Music search with artwork result rows and queue menus
+- local-catalog search with artwork result rows and queue menus
 - a native queue with duplicate occurrences and stable queue-entry IDs
 - artwork thumbnails loaded asynchronously with bounded network, memory and
   decode limits
@@ -20,13 +20,13 @@ the desktop migration:
 - desktop media controls through `org.mpris.MediaPlayer2`, covering play/pause,
   next/previous, seek, track metadata and playback position
 - CSV import: Library ▸ Import from CSV runs an approved Spotify CSV match
-  report through `tools/import_ember_playlist.py` — preview first, then save — with
+  report through `tools/import_local_playlists.py` — preview first, then save — with
   the script's own idempotent retries and saved receipts intact
 
-This is the Ember desktop app. It uses the checkout's Python music core through
-a bounded bridge for public YouTube Music search and resolution, and the Ember
-backend for shared playlists, Last.fm reporting and song radio. Account sync is
-not implemented.
+This is the Ember desktop app. It uses the checkout's Python bridge through a
+bounded JSON protocol for local-catalog search and authenticated audio, and the
+Ember backend for shared playlists, Last.fm reporting and song radio. Provider
+account sync is not implemented.
 
 ## Requirements
 
@@ -36,20 +36,13 @@ not implemented.
   transient notices announce through `gtk_accessible_announce`
 - GStreamer **1.24+** development/runtime packages (developed with 1.28.8),
   including `playbin`, `uridecodebin`, `souphttpsrc`, `autoaudiosink`, and
-  codecs needed by the selected YouTube stream
+  codecs needed by the local library's files (FLAC, MP3, AAC/M4A, Ogg/Opus and WAV)
 - libsoup **3** development/runtime packages (developed with 3.8.1)
 - the checkout's Python environment. Run `bash run.sh` from the checkout; it
-  creates `.venv`, installs `ytmusicapi`/`yt-dlp`, builds this app and launches
-  it. yt-dlp may use Node.js for YouTube JavaScript processing.
-- optional, for recordings YouTube gates behind sign-in: a Netscape
-  `cookies.txt` exported from a browser signed in to the YouTube account, at
-  `~/.config/ember/cookies.txt` or wherever `EMBER_YOUTUBE_COOKIES` points.
-  Without it those recordings resolve to a refusal rather than audio.
-  `desktop-env.sh` exports the variable for `run.sh` and for the installed
-  launcher, so both read the same file and neither can be configured without
-  the other.
-- outbound access to YouTube, the approved YouTube artwork hosts and LRCLIB.
-  No LRCLIB key or account is needed.
+  creates `.venv`, installs the mobile backend's Python dependencies and builds
+  this app.
+- network access to the configured Ember server for the local catalog, artwork
+  and audio, and to LRCLIB for lyrics. No LRCLIB key or account is needed.
 
 On Debian/Ubuntu-style systems the native packages are typically
 `libgtk-4-dev`, `libgstreamer1.0-dev`, `gstreamer1.0-plugins-base`,
@@ -69,7 +62,7 @@ cargo build --release
 `desktop-rust/Cargo.lock`.
 
 The app discovers the checkout by walking ancestors of the executable (and the
-source directory for development) until it finds `core/music.py`, `.venv/bin/python`
+source directory for development) until it finds `mobile/backend/lyrics_service.py`, `.venv/bin/python`
 and `desktop-rust/bridge.py`. The launch working directory is not assumed. To
 run a binary from another location:
 
@@ -125,13 +118,13 @@ list, matching search-row activation semantics.
 ## Artwork
 
 The bridge copies an optional artwork URL from existing track metadata. Both
-`bridge.py` and the Rust model require HTTPS, no credentials or port, and one of
-the canonical YouTube image hosts (`i.ytimg.com`, `img.youtube.com`,
-`lh3`–`lh6.googleusercontent.com`, `yt3.ggpht.com`,
-`yt3.googleusercontent.com`).
+`bridge.py` and the Rust model accept only the Ember server's
+`/v1/tracks/<id>/artwork` (or `/ember/v1/...`) route for that exact track, over
+HTTPS; loopback development servers may use HTTP. Credentials, queries and
+fragments are refused.
 
 Transport uses the installed libsoup 3 stack asynchronously on the GTK main
-loop. Redirects are disabled so a response cannot leave the approved hosts.
+loop. Redirects are disabled so a response cannot leave the configured server.
 Each request has a 15-second timeout, at most two requests run at once, bodies
 are read in 32 KiB chunks and are rejected above 2 MiB, and PNG/JPEG/WebP decoding runs off the UI thread with a 1024 px dimension
 limit and a 16 MiB decoder allocation budget. At most two requests, including
@@ -195,7 +188,7 @@ advances, and honor the GTK reduce-animation setting for scrolling.
 
 ## Temporary Python bridge
 
-The prototype does not reimplement YouTube extraction. It starts:
+The prototype does not reimplement the local catalog. It starts:
 
 ```text
 <checkout>/.venv/bin/python <checkout>/desktop-rust/bridge.py --root <checkout>
@@ -211,17 +204,16 @@ background cache jobs have a separate 180-second deadline; CSV imports have a
 discarded so raw subprocess diagnostics and credentials cannot reach the UI or
 logs. Errors are structured and sanitized before display.
 
-The bridge imports the checkout's existing `music.search()` and
-`music.resolve()`. It copies a validated optional artwork URL through search
-and resolve so the row, Home card and player thumbnail agree. Lyrics use the
-existing `mobile.backend.lyrics_service.LyricsService` LRCLIB implementation
-and are bounded again by the bridge: at most 800 lines, 500 characters per
-line, and integer millisecond timestamps within 24 hours. It does not read or
-migrate login/account configuration. The one credential it can present is the
-exported YouTube cookies file above, passed to yt-dlp as `cookiefile`; it is
-never read into the UI, the cache or the logs. Temporary stream URLs are kept
-in memory only, passed to GStreamer's `playbin`, and redacted from debug
-output. They are never displayed or stored.
+The bridge searches the authenticated `GET /v1/local/tracks` catalog and maps
+rows to the desktop shape. Resolve returns a cached `file://` recording when one
+exists, otherwise the server's authenticated `/v1/tracks/<id>/audio` URL. The
+Rust player adds the existing Ember bearer key to that HTTP source in
+`source-setup`, so the key is never placed in a URL, displayed or logged. Lyrics
+use the existing `mobile.backend.lyrics_service.LyricsService` LRCLIB
+implementation and are bounded again by the bridge: at most 800 lines, 500
+characters per line, and integer millisecond timestamps within 24 hours. It
+does not read or migrate provider login configuration. Stream URLs and the
+access key stay in memory only and are redacted from debug output.
 
 Search, resolve, lyrics, caching and shared playlists each have their own worker and one pending job.
 Replacing a request cancels that lane's active Python process group and ignores
@@ -233,7 +225,7 @@ artwork fetches and stops GStreamer.
 ```bash
 cd desktop-rust
 cargo test --locked
-python3 -m unittest -v test_bridge.py
+python3 -m unittest -v test_bridge.py test_cache.py
 ```
 
 ### Sized captures
@@ -323,15 +315,15 @@ app can move leaves the UI pixel-identical. See *Captures* in
 would cost.
 
 Track three-dot menus in search and shared playlists include **Song radio**.
-Last.fm chooses up to12 related tracks on the configured Ember backend; YouTube
-Music supplies matched recordings. The native client uses the server address/key
+Last.fm chooses up to 12 related tracks on the configured Ember backend; the
+local catalog supplies matched recordings. The native client uses the server address/key
 from Ember Settings, places the selected song first, deduplicates recommendations,
 and starts the new queue only after a nonempty successful response. No personal
 Last.fm login is required, but the backend needs its API credentials and the new
 `radio` action documented in [LASTFM.md](../mobile/backend/LASTFM.md).
 Failed/empty recommendations leave the queue intact. Search, playback changes,
 pause, stop or closing the app cancel pending radio responses. The mix is finite;
-it does not automatically fetch more recommendations or fall back to YouTube mixes.
+it does not automatically fetch more recommendations or fall back to provider mixes.
 
 Home artwork uses a native height-for-width widget so covers fill the card and
 remain square through initial display and resizing. The display-only regression
@@ -348,8 +340,9 @@ Settings. Automatic caching is on by default; it can be disabled there, and
 Clear audio cache removes cached songs without touching Python desktop downloads.
 
 Playback checks a private Rust-specific disk cache before resolving a network
-stream. On a miss, playback streams immediately and a separate, cancellable
-worker downloads a copy using the existing Python AudioStore. Replaying a
+stream. On a miss, playback streams the authenticated local file immediately
+and a separate, cancellable worker downloads a copy through the existing Python
+AudioStore. Replaying a
 completed cached song uses a local file, including when the network is down.
 Least-recently-used eviction keeps completed audio within 2 GiB. Audio stays in
 files rather than being loaded wholesale into RAM. The cache lives under
@@ -384,8 +377,8 @@ delete live in the selected playlist page's overflow menu; deletion requires
 confirmation and affects all devices. Song reorder, remove and queue actions are
 in each row's overflow menu. Add to playlist is available in search-result menus
 and from the player bar's add button, showing the song title/artist and compact
-playlist rows with an explicit Close action. Playback continues to use the
-desktop's own resolution, GStreamer and audio cache. Large playlists initially display
+playlist rows with an explicit Close action. Playback uses the local catalog's
+audio route, GStreamer and the audio cache. Large playlists initially display
 100 rows and append the next batch near the bottom as you scroll, without paging
 buttons or replacing previous rows. Visited rows remain until the page refreshes.
 Playback uses the full ordered list, sharing one track vector
@@ -419,8 +412,8 @@ cargo test --locked --manifest-path desktop-rust/Cargo.toml \
 
 These exercise a temporary local backend, metadata contracts and dialog release,
 not the deployed laptop library. The display-only dialog test must run in its own
-process under a native GTK session. Approved CSV match reports can be imported
-with the `tools/import_ember_playlist.py` tool; see [transfer docs](../docs/transfer.md).
+process under a native GTK session. Approved Spotify CSVs can be imported with `tools/import_local_playlists.py`;
+the dialog matches them against the local catalog before saving.
 
 The grey Shuffle action beside playlist Play starts the full playlist in a random
 queue order, preserving duplicate occurrences and leaving the saved order unchanged.

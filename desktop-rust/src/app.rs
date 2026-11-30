@@ -658,7 +658,7 @@ fn build_sidebar() -> SidebarParts {
     search_entry.set_hexpand(true);
     search_entry.set_width_chars(10);
     search_entry.add_css_class("sidebar-entry");
-    search_entry.set_tooltip_text(Some("Search the public YouTube Music catalog"));
+    search_entry.set_tooltip_text(Some("Search the local music library"));
     search_row.append(&search_button);
     search_row.append(&search_entry);
     container.append(&search_row);
@@ -1780,8 +1780,8 @@ impl AppUi {
             Ok(seq) => {
                 self.search_seq = seq;
                 self.navigate("search");
-                self.clear_results("Searching YouTube Music…");
-                self.set_loading_status("Searching YouTube Music…");
+                self.clear_results("Searching the local library…");
+                self.set_loading_status("Searching the local library…");
             }
             Err(error) => self.set_status(error.message(), true),
         }
@@ -2127,7 +2127,9 @@ impl AppUi {
             return;
         };
         self.player = None;
-        let player = match Player::new(self.player_tx.clone()) {
+        let (_, key) = crate::library::connection_fields();
+        let authorization = (!key.is_empty()).then(|| format!("Bearer {key}"));
+        let player = match Player::new(self.player_tx.clone(), authorization) {
             Ok(player) => player,
             Err(message) => {
                 self.fail_playback(&message);
@@ -2579,13 +2581,14 @@ impl AppUi {
             PlayerEventKind::Eos => self.handle_eos(),
             PlayerEventKind::Error => {
                 if self.playback.stream_loaded() || self.playback.is_preparing() {
-                    // A local copy that will not play is a GStreamer problem. A stream
-                    // URL that never started is YouTube refusing the request, and
-                    // naming the plugins there points at the wrong machine.
+                    // A local copy that will not play is a GStreamer problem. A
+                    // network stream that never started means the Ember server
+                    // refused it or could not be reached, so naming the plugins
+                    // there would point at the wrong machine.
                     self.fail_playback(if self.cached_playback.is_some() {
                         "Playback failed. Check the GStreamer base/good/soup plugins and try another recording."
                     } else {
-                        "Playback failed. YouTube would not serve this recording; try another one."
+                        "Playback failed. The Ember server could not provide this recording; check the connection and try again."
                     });
                 }
             }
@@ -5123,8 +5126,7 @@ mod layout_tests {
         let window = gtk4::Window::builder().child(&root).build();
         window.set_size_request(780, 580);
         let track = Track {
-            id: "dm4tkSNKfFI".into(),
-            uri: "https://music.youtube.com/watch?v=dm4tkSNKfFI".into(),
+            id: "0123456789abcdef".into(),
             name: "A long recording title for allocation verification".into(),
             artists: vec!["Test artist".into()],
             album: String::new(),

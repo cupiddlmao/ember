@@ -228,7 +228,6 @@ mod tests {
     fn track(id: &str, name: &str) -> Track {
         Track {
             id: id.to_owned(),
-            uri: format!("https://music.youtube.com/watch?v={id}"),
             name: name.to_owned(),
             artists: vec!["Artist".to_owned()],
             album: String::new(),
