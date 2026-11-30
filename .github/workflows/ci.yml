@@ -210,6 +210,14 @@ jobs:
             -o /tmp/ember-model-check
           /tmp/ember-model-check
 
+      - name: Check playback sync protocol core
+        run: |
+          swiftc -parse-as-library \
+            mobile/ios/EmberMobile/Services/PlaybackSyncService.swift \
+            mobile/ios/tests/PlaybackSyncCheck.swift \
+            -o /tmp/ember-playback-sync-check
+          /tmp/ember-playback-sync-check
+
       - name: Check lyric timing offset direction, bounds, and seeking
         run: |
           swiftc -parse-as-library \
