@@ -1846,6 +1846,14 @@ impl AppUi {
                 };
                 crate::library::LibraryPane::store_search_result(&self.library, result);
             }
+            JobKind::StoreMatch => {
+                let result = match job.result {
+                    Ok(BridgePayload::StoreMatch(data)) => Ok(data),
+                    Err(error) => Err(error.message().to_owned()),
+                    Ok(_) => Err("Matching did not return a result.".to_owned()),
+                };
+                crate::library::LibraryPane::store_fill_result(&self.library, result);
+            }
             JobKind::StoreDownload => {
                 match job.result {
                     Ok(BridgePayload::StoreDownload(receipt)) => {
@@ -4813,6 +4821,24 @@ fn install_callbacks(
                             ui.store_total = ui.store_queue.len();
                             ui.store_receipt = crate::store::StoreReceipt::default();
                             ui.store_run_next();
+                        }
+                        Some("fill") => {
+                            let items = command
+                                .get("items")
+                                .and_then(serde_json::Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            match ui
+                                .bridge
+                                .as_ref()
+                                .map(|bridge| bridge.submit_store_match(serde_json::Value::Array(items)))
+                            {
+                                Some(Ok(_)) => {}
+                                _ => crate::library::LibraryPane::store_fill_result(
+                                    &ui.library,
+                                    Err("Music bridge unavailable.".into()),
+                                ),
+                            }
                         }
                         _ => {}
                     }
