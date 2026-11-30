@@ -314,11 +314,3 @@ class LibraryBackupTests(unittest.TestCase):
             backup_sqlite_databases(root, destination)
 
 
-class LibraryConfigurationTests(unittest.TestCase):
-    def test_library_must_be_outside_audio_cache(self):
-        from mobile.backend.config import ConfigurationError, Settings
-        with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory) / "cache"
-            for library in (cache, cache / "library"):
-                with self.assertRaises(ConfigurationError):
-                    Settings(token="test", cache_dir=cache, library_dir=library)

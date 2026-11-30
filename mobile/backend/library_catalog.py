@@ -19,7 +19,9 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 
 logger = logging.getLogger("ember.library_catalog")
@@ -60,6 +62,47 @@ _NAME_PATTERNS = (
     # "Artist - Title"
     re.compile(r"^(?P<artist>.+?)\s+-\s+(?P<title>.+)$"),
 )
+
+# Matching a CSV row or a radio suggestion to a file: qualifiers never
+# cross-match (a remix is not an original), and durations must agree.
+QUALIFIERS = ("remix", "cover", "live", "karaoke", "instrumental", "sped", "slowed", "demo")
+SPLIT_ARTISTS = re.compile(r"[;,/]| featuring | feat\. | with | & | and ")
+MIN_MATCH_SCORE = 0.80
+MAX_DURATION_SKEW_MS = 10_000
+
+
+def clean_text(value: str) -> str:
+    """Comparison form: ASCII-folded, punctuation-folded, lowercase."""
+    return re.sub(
+        r"[^a-z0-9]+", " ",
+        unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode().lower(),
+    ).strip()
+
+
+def row_score(row: dict, entry: "TrackEntry") -> float:
+    """0 means 'not the same recording'; higher is a closer match."""
+    title, candidate = clean_text(row.get("title") or ""), clean_text(entry.title)
+    for word in QUALIFIERS:
+        if (word in title.split()) != (word in candidate.split()):
+            return 0.0
+    wanted = [clean_text(n) for n in SPLIT_ARTISTS.split(row.get("artist") or "") if n.strip()]
+    held = [clean_text(n) for n in SPLIT_ARTISTS.split(entry.artist or "") if n.strip()]
+    if not wanted or not held:
+        return 0.0
+    title_score = SequenceMatcher(None, title, candidate).ratio()
+    artist_score = max(
+        SequenceMatcher(None, one, other).ratio() for one in wanted for other in held
+    )
+    if title_score < MIN_MATCH_SCORE or artist_score < MIN_MATCH_SCORE:
+        return 0.0
+    try:
+        wanted_duration = int(row.get("duration_ms") or row.get("durationMs") or 0)
+    except (TypeError, ValueError):
+        wanted_duration = 0
+    if wanted_duration and entry.duration_ms:
+        if abs(wanted_duration - entry.duration_ms) > MAX_DURATION_SKEW_MS:
+            return 0.0
+    return round((title_score + artist_score) / 2, 3)
 
 
 @dataclass(frozen=True)
@@ -289,6 +332,20 @@ class LibraryCatalog:
             or needle in entry.artist.lower()
             or needle in entry.album.lower()
         ][:limit]
+
+    def match(self, row: dict) -> TrackEntry | None:
+        """The best entry for a {title, artist} row, or None when nothing is close.
+
+        Used to resolve a radio suggestion or a CSV row against the files the
+        library actually holds; it never invents a recording.
+        """
+        ranked = sorted(
+            ((row_score(row, entry), entry) for entry in self.all()),
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+        best, entry = ranked[0] if ranked else (0.0, None)
+        return entry if best > 0 else None
 
     def audio_path(self, track_id_: str) -> Path | None:
         """The entry's file, resolved and confined to the root.

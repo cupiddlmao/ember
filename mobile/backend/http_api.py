@@ -18,27 +18,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .audio_cache import AudioCache
 from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog
 from .config import Settings
 from .lastfm_service import LastFM
-from .library_store import LibraryError, LibraryStore, track_metadata
+from .library_store import LibraryError, LibraryStore
 from .lyrics_service import LyricsError, LyricsService
-from .music_service import (
-    SIGNIN_MISSING,
-    SIGNIN_NOT_CONFIGURED,
-    MusicService,
-    SignInBrokenError,
-    UpstreamError,
-    youtube_signin_state,
-)
 from .playback_service import (
     MAX_PLAYBACK_BODY,
     MAX_PLAY_TRACK_BODY,
     MAX_WAIT_SECONDS,
     PlaybackCoordinator,
 )
-from .playlist_service import PlaylistInputError, PlaylistService
 
 VERSION = "0.6.0"
 
@@ -62,7 +52,6 @@ AUDIO_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/audio$", re.ASCII)
 ARTWORK_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
 LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
 LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
-PLAYLIST_ROUTE = re.compile(r"^/v1/playlists/([\w-]{10,200})$", re.ASCII)
 LYRICS_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/lyrics$", re.ASCII)
 
 LIBRARY_ROOT = "/v1/library/playlists"
@@ -72,49 +61,24 @@ LIBRARY_RECOMMENDATIONS_ROUTE = re.compile(
 )
 MAX_LIBRARY_BODY = 8 * 1024 * 1024
 # One Last.fm query per seed, five at a time, and at most fifteen suggestions in
-# the reply. MusicService.radio resolves twelve of those per call, so the reply
-# is bounded by whichever ceiling is lower.
+# the reply, each resolved against the files the library holds.
 MAX_PLAYLIST_SEEDS = 5
 MAX_PLAYLIST_RECOMMENDATIONS = 15
 
 logger = logging.getLogger("ember.api")
 logger.addHandler(logging.NullHandler())
-
-# Health is polled, so the cookie file is read at most once a minute per
 # identity. The key includes mtime/size/inode, so replacing the export is seen
 # immediately; the TTL only avoids re-reading an unchanged file.
-SIGNIN_CACHE_TTL = 60.0
-_signin_cache: dict[tuple, tuple[float, str]] = {}
-_signin_cache_lock = threading.Lock()
-
-
-def _cached_signin_state() -> str:
-    """The saved-cookie state for /v1/health, derived from a local file only.
-
-    A usable file proves the cookies are present and unexpired, not that
-    YouTube still accepts them; proving that would need a network probe on
-    every poll, which a health check must not do.
-    """
-    configured = os.environ.get("EMBER_YOUTUBE_COOKIES", "").strip()
-    if not configured:
-        return SIGNIN_NOT_CONFIGURED
-    try:
-        info = os.stat(configured)
-    except OSError:
-        return SIGNIN_MISSING
-    key = (configured, info.st_mtime_ns, info.st_size, info.st_ino)
-    now = time.monotonic()
-    with _signin_cache_lock:
-        cached = _signin_cache.get(key)
-        if cached is not None and now - cached[0] < SIGNIN_CACHE_TTL:
-            return cached[1]
-    state = youtube_signin_state(configured)
-    with _signin_cache_lock:
-        # Only repeated file swaps grow this map; keep the newest handful.
-        if len(_signin_cache) >= 8:
-            _signin_cache.clear()
-        _signin_cache[key] = (now, state)
-    return state
+def track_row(entry, base: str) -> dict:
+    """The client-facing track shape for one catalog entry."""
+    return {
+        "id": entry.id,
+        "title": entry.title,
+        "artist": entry.artist,
+        "album": entry.album,
+        "durationMs": entry.duration_ms,
+        "artworkUrl": f"{base}/v1/tracks/{entry.id}/artwork" if entry.has_art else None,
+    }
 
 
 def _reject_json_constant(_value):
@@ -196,35 +160,6 @@ def playlist_recommendation_candidates(results, entries) -> list[dict]:
     return candidates
 
 
-def recommendation_track(track) -> dict | None:
-    """One resolved recording, projected onto the fields a suggestion carries.
-
-    The library store's own track validator decides what is playable; artwork
-    on an unapproved host is dropped rather than hiding the whole song.
-    """
-    if not isinstance(track, dict):
-        return None
-    candidate = {
-        key: track.get(key)
-        for key in ("id", "title", "artist", "album", "durationMs", "artworkUrl", "source")
-        if key in track
-    }
-    try:
-        clean = track_metadata(candidate)
-    except LibraryError:
-        try:
-            clean = track_metadata({key: value for key, value in candidate.items() if key != "artworkUrl"})
-        except LibraryError:
-            return None
-    return {
-        "id": clean["id"],
-        "title": clean["title"],
-        "artist": clean["artist"],
-        "durationMs": clean["durationMs"],
-        "artworkUrl": clean["artworkUrl"],
-    }
-
-
 class RateLimiter:
     """A small per-client sliding-window limiter for one-user deployments."""
 
@@ -258,17 +193,13 @@ class EmberServer(ThreadingHTTPServer):
         self,
         address,
         settings: Settings,
-        service,
         limiter: RateLimiter | None = None,
-        playlists=None,
         lyrics=None,
         library=None,
         playback=None,
         local=None,
     ):
         self.settings = settings
-        self.service = service
-        self.playlists = playlists or PlaylistService()
         self.lyrics = lyrics or LyricsService()
         self.library = library if library is not None else LibraryStore(settings.library_dir)
         # Playback is a live session, so it is intentionally in memory only.
@@ -439,7 +370,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                         return HTTPStatus.SERVICE_UNAVAILABLE
                     try:
                         recommendations = self.server.lastfm.recommendations(body)
-                        result = {"tracks": self.server.service.radio(recommendations)}
+                        base = self._request_base()
+                        tracks, seen = [], set()
+                        for suggestion in recommendations:
+                            entry = self.server.local.match(suggestion) if self.server.local else None
+                            if entry is None or entry.id in seen:
+                                continue
+                            seen.add(entry.id)
+                            tracks.append(track_row(entry, base))
+                        result = {"tracks": tracks}
                     finally:
                         self.server.jobs.release()
                 else:
@@ -475,20 +414,13 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "version": VERSION,
                     "commit": build_commit(),
-                    "youtube_signin": _cached_signin_state(),
+                    "library_tracks": len(self.server.local.all()) if self.server.local else 0,
                 },
             )
             return HTTPStatus.OK
 
         if route_path == "/v1/search":
             return self._search(parsed)
-
-        if route_path == "/v1/playlists/preview":
-            return self._playlist_preview(parsed)
-
-        playlist = PLAYLIST_ROUTE.fullmatch(route_path)
-        if playlist:
-            return self._playlist_page(playlist.group(1), parsed)
 
         audio = AUDIO_ROUTE.fullmatch(route_path)
         if audio:
@@ -608,15 +540,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             if failure is not None and not any(results):
                 raise failure
             candidates = playlist_recommendation_candidates(results, entries)
+            base = self._request_base()
             tracks, seen_ids = [], set()
-            # Same resolution path as the Last.fm radio action, which itself
-            # resolves at most twelve suggestions per call.
-            for track in self.server.service.radio(candidates):
-                projected = recommendation_track(track)
-                if projected is None or projected["id"] in seen_ids:
+            for suggestion in candidates:
+                entry = self.server.local.match(suggestion) if self.server.local else None
+                if entry is None or entry.id in seen_ids:
                     continue
-                seen_ids.add(projected["id"])
-                tracks.append(projected)
+                seen_ids.add(entry.id)
+                tracks.append(track_row(entry, base))
                 if len(tracks) >= MAX_PLAYLIST_RECOMMENDATIONS:
                     break
         except LibraryError as error:
@@ -736,131 +667,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             return HTTPStatus.BAD_REQUEST
         limit = max(1, min(self.server.settings.max_search_limit, limit))
 
-        if not self._begin_job():
-            return HTTPStatus.SERVICE_UNAVAILABLE
-        try:
-            tracks = self.server.service.search(query, limit)
-        except UpstreamError as error:
-            self._send_error(HTTPStatus.BAD_GATEWAY, "upstream_error", str(error))
-            return HTTPStatus.BAD_GATEWAY
-        except Exception as error:
-            logger.error("Search failed (%s)", type(error).__name__)
-            self._send_error(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "The server could not search right now.",
-            )
-            return HTTPStatus.INTERNAL_SERVER_ERROR
-        finally:
-            self.server.jobs.release()
-
-        self._send_json(HTTPStatus.OK, {"tracks": tracks})
-        return HTTPStatus.OK
-
-    def _playlist_preview(self, parsed) -> int:
-        if len(parsed.query) > MAX_PLAYLIST_RAW_QUERY_CHARS:
-            self._send_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_playlist",
-                "The playlist request is too large.",
-            )
-            return HTTPStatus.BAD_REQUEST
-        values = parse_qs(parsed.query, keep_blank_values=True)
-        playlist_url = (values.get("url") or [""])[0].strip()
-        raw_limit = (values.get("limit") or ["50"])[0]
-        try:
-            limit = max(1, min(100, int(raw_limit)))
-        except (TypeError, ValueError):
-            self._send_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_limit",
-                "The playlist page size must be a whole number.",
-            )
-            return HTTPStatus.BAD_REQUEST
-
-        if not self._begin_job():
-            return HTTPStatus.SERVICE_UNAVAILABLE
-        try:
-            page = self.server.playlists.preview(playlist_url, limit)
-        except PlaylistInputError as error:
-            self._send_error(HTTPStatus.BAD_REQUEST, "invalid_playlist", str(error))
-            return HTTPStatus.BAD_REQUEST
-        except UpstreamError as error:
-            self._send_error(HTTPStatus.BAD_GATEWAY, "upstream_error", str(error))
-            return HTTPStatus.BAD_GATEWAY
-        except Exception as error:
-            logger.error("Playlist preview failed (%s)", type(error).__name__)
-            self._send_error(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "The server could not load that playlist.",
-            )
-            return HTTPStatus.INTERNAL_SERVER_ERROR
-        finally:
-            self.server.jobs.release()
-
-        self._send_json(HTTPStatus.OK, page)
-        return HTTPStatus.OK
-
-    def _playlist_page(self, playlist_id: str, parsed) -> int:
-        if len(parsed.query) > MAX_PLAYLIST_RAW_QUERY_CHARS:
-            self._send_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_playlist",
-                "The playlist request is too large.",
-            )
-            return HTTPStatus.BAD_REQUEST
-        values = parse_qs(parsed.query, keep_blank_values=True)
-        raw_offset = (values.get("offset") or ["0"])[0]
-        raw_limit = (values.get("limit") or ["50"])[0]
-        query = (values.get("q") or [""])[0].strip()
-        try:
-            offset = int(raw_offset)
-            limit = int(raw_limit)
-        except (TypeError, ValueError):
-            self._send_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_pagination",
-                "Playlist pagination values must be whole numbers.",
-            )
-            return HTTPStatus.BAD_REQUEST
-        if offset < 0 or limit < 1:
-            self._send_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_pagination",
-                "Playlist pagination values are out of range.",
-            )
-            return HTTPStatus.BAD_REQUEST
-        if len(query) > MAX_QUERY_CHARS:
-            self._send_error(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_query",
-                "Playlist searches are limited to 200 characters.",
-            )
-            return HTTPStatus.BAD_REQUEST
-
-        if not self._begin_job():
-            return HTTPStatus.SERVICE_UNAVAILABLE
-        try:
-            page = self.server.playlists.page(playlist_id, offset, limit, query)
-        except PlaylistInputError as error:
-            self._send_error(HTTPStatus.BAD_REQUEST, "invalid_playlist", str(error))
-            return HTTPStatus.BAD_REQUEST
-        except UpstreamError as error:
-            self._send_error(HTTPStatus.BAD_GATEWAY, "upstream_error", str(error))
-            return HTTPStatus.BAD_GATEWAY
-        except Exception as error:
-            logger.error("Playlist page failed (%s)", type(error).__name__)
-            self._send_error(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "The server could not load that playlist.",
-            )
-            return HTTPStatus.INTERNAL_SERVER_ERROR
-        finally:
-            self.server.jobs.release()
-
-        self._send_json(HTTPStatus.OK, page)
+        failed = self._local_guard()
+        if failed is not None:
+            return failed
+        rows = [
+            track_row(entry, self._request_base())
+            for entry in self.server.local.search(query, limit)
+        ]
+        self._send_json(HTTPStatus.OK, {"tracks": rows})
         return HTTPStatus.OK
 
     def _track_lyrics(self, track_id: str, parsed) -> int:
@@ -936,6 +750,22 @@ class ApiHandler(BaseHTTPRequestHandler):
         return HTTPStatus.OK
 
     # -- local music library ----------------------------------------------
+
+    def _request_base(self) -> str:
+        """This server's own address, for minting artwork URLs.
+
+        The Host header names the address the client already reached us on;
+        loopback keeps plain HTTP, everything else is the HTTPS deployment.
+        """
+        host = (self.headers.get("Host") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9.\-]+(:[0-9]{1,5})?|\[[0-9a-fA-F:]+\](:[0-9]{1,5})?", host):
+            host = "localhost"
+        scheme = (
+            "http"
+            if host.split(":")[0].strip("[]") in {"localhost", "127.0.0.1", "::1"}
+            else "https"
+        )
+        return f"{scheme}://{host}"
 
     def _local_guard(self) -> int | None:
         """503 when no music root is configured."""
@@ -1120,28 +950,17 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 def create_server(
     settings: Settings,
-    service=None,
     address=None,
     limiter=None,
-    playlists=None,
     lyrics=None,
     library=None,
     playback=None,
     local_library=None,
 ) -> EmberServer:
-    if service is None:
-        cache = AudioCache(
-            settings.cache_dir,
-            settings.cache_max_bytes,
-            max_entry_bytes=settings.max_audio_bytes,
-        )
-        service = MusicService(cache, settings.max_audio_bytes)
     return EmberServer(
         address or (settings.host, settings.port),
         settings,
-        service,
         limiter=limiter,
-        playlists=playlists,
         lyrics=lyrics,
         library=library,
         playback=playback,

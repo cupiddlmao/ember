@@ -12,14 +12,13 @@ from mobile.backend.config import Settings
 from mobile.backend.http_api import create_server
 from mobile.backend.lastfm_service import LastFM
 from mobile.backend.library_store import LibraryError
-from mobile.backend.music_service import MusicService
 
 
 class LastFMTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.settings = Settings(token="test-only-token-long-enough", library_dir=Path(self.temp.name) / "library",
-                                 cache_dir=Path(self.temp.name) / "cache", lastfm_api_key="test-key", lastfm_api_secret="test-secret")
+                                 lastfm_api_key="test-key", lastfm_api_secret="test-secret")
         self.calls = []
         def call(method, **params):
             self.calls.append((method, params))
@@ -270,26 +269,10 @@ class LastFMTests(unittest.TestCase):
         with self.assertRaises(LibraryError):
             self.service.recommendations({"title": "Seed", "artist": "Artist"})
 
-    def test_radio_matches_identity_skips_wrong_versions_and_deduplicates(self):
-        catalog = MagicMock()
-        catalog.search.return_value = [
-            None,
-            {"videoId": "invalid", "title": "Song"},
-            {"videoId": "aaaaaaaaaaa", "title": "Song (Live)", "artists": [{"name": "Artist"}]},
-            {"videoId": "bbbbbbbbbbb", "title": "Song", "artists": [{"name": "Wrong Artist"}]},
-            {"videoId": "ccccccccccc", "title": "Song", "artists": [{"name": "Artist"}], "duration": "3:00"},
-        ]
-        service = MusicService(None, 1000)
-        with patch("core.music.YTMusic", return_value=catalog):
-            tracks = service.radio([{"title": "Song", "artist": "Artist"}] * 2)
-            self.assertEqual([t["id"] for t in tracks], ["ccccccccccc"])
-            catalog.search.side_effect = TimeoutError()
-            self.assertEqual(service.radio([{"title": "Song", "artist": "Artist"}]), [])
-
     def test_radio_http_uses_lastfm_and_keeps_credentials_private(self):
-        music_service = MagicMock()
-        music_service.radio.return_value = []
-        server = create_server(self.settings, service=music_service, address=("127.0.0.1", 0))
+        catalog = MagicMock()
+        catalog.match.return_value = None
+        server = create_server(self.settings, local_library=catalog, address=("127.0.0.1", 0))
         server.lastfm.call = lambda method, **params: {"similartracks": {"track": [{"name": "Song", "artist": {"name": "Artist"}}]}}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -304,12 +287,12 @@ class LastFMTests(unittest.TestCase):
                 raw = response.read().decode()
                 self.assertNotIn("test-secret", raw)
                 conn.close()
-            music_service.radio.assert_called_once_with([{"title":"Song", "artist":"Artist"}])
+            catalog.match.assert_called_once_with({"title": "Song", "artist": "Artist"})
         finally:
             server.shutdown(); server.server_close(); thread.join()
 
     def test_http_auth_and_bounded_body(self):
-        server = create_server(self.settings, service=object(), address=("127.0.0.1", 0))
+        server = create_server(self.settings, address=("127.0.0.1", 0))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

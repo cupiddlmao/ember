@@ -16,12 +16,9 @@ import argparse
 import csv
 import hashlib
 import json
-import re
 import sys
-import unicodedata
 import uuid
 from collections import Counter
-from difflib import SequenceMatcher
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,20 +27,8 @@ for _entry in (str(REPO_ROOT), str(REPO_ROOT / "mobile")):
         sys.path.insert(0, _entry)
 
 import library_client as client  # noqa: E402  (path setup must happen first)
-from backend.library_catalog import LibraryCatalog  # noqa: E402
+from backend.library_catalog import LibraryCatalog, clean_text, row_score  # noqa: E402
 from backend.library_store import entries_metadata  # noqa: E402
-
-QUALIFIERS = ("remix", "cover", "live", "karaoke", "instrumental", "sped", "slowed", "demo")
-SPLIT_ARTISTS = re.compile(r"[;,/]| featuring | feat\. | with | & | and ")
-MAX_DURATION_SKEW_MS = 10_000
-MIN_SCORE = 0.80
-
-
-def clean(value: str) -> str:
-    return re.sub(
-        r"[^a-z0-9]+", " ",
-        unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode().lower(),
-    ).strip()
 
 
 def read_tracks(path: Path) -> list[dict]:
@@ -51,7 +36,7 @@ def read_tracks(path: Path) -> list[dict]:
         reader = csv.DictReader(source)
         tracks = []
         for row in reader:
-            fields = {clean(key): value for key, value in row.items() if key}
+            fields = {clean_text(key): value for key, value in row.items() if key}
             title = fields.get("track name") or fields.get("name") or fields.get("title")
             artist = (
                 fields.get("artist name s") or fields.get("artist name")
@@ -65,43 +50,13 @@ def read_tracks(path: Path) -> list[dict]:
         return tracks
 
 
-def artist_names(value: str) -> list[str]:
-    return [clean(name) for name in SPLIT_ARTISTS.split(value or "") if name.strip()]
-
-
-def score(row: dict, entry) -> float:
-    """0 means 'not the same recording'; higher is a closer match."""
-    title, candidate = clean(row["title"]), clean(entry.title)
-    for word in QUALIFIERS:
-        if (word in title.split()) != (word in candidate.split()):
-            return 0.0
-    wanted = artist_names(row["artist"])
-    held = artist_names(entry.artist)
-    if not wanted or not held:
-        return 0.0
-    title_score = SequenceMatcher(None, title, candidate).ratio()
-    artist_score = max(
-        SequenceMatcher(None, one, other).ratio() for one in wanted for other in held
-    )
-    if title_score < MIN_SCORE or artist_score < MIN_SCORE:
-        return 0.0
-    try:
-        wanted_duration = int(row.get("duration_ms") or 0)
-    except (TypeError, ValueError):
-        wanted_duration = 0
-    if wanted_duration and entry.duration_ms:
-        if abs(wanted_duration - entry.duration_ms) > MAX_DURATION_SKEW_MS:
-            return 0.0
-    return round((title_score + artist_score) / 2, 3)
-
-
 def match_rows(tracks: list[dict], catalog: LibraryCatalog):
     """Best catalog file per CSV row: (matched, misses)."""
     catalog_rows = catalog.all()
     matched, misses = [], []
     for index, row in enumerate(tracks):
         ranked = sorted(
-            ((score(row, entry), entry) for entry in catalog_rows),
+            ((row_score(row, entry), entry) for entry in catalog_rows),
             key=lambda pair: pair[0],
             reverse=True,
         )

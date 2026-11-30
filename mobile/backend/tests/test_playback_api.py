@@ -655,19 +655,14 @@ class PlaybackApiTests(unittest.TestCase):
         root = Path(self.temporary.name)
         settings = Settings(
             token=TOKEN,
-            cache_dir=root / "cache",
             library_dir=root / "library",
-            cache_max_bytes=8 * 1024 * 1024,
-            max_audio_bytes=4 * 1024 * 1024,
             rate_limit_per_minute=1000,
         )
         self.clock = FakeClock()
         self.coordinator = PlaybackCoordinator(clock=self.clock)
         self.server = create_server(
             settings,
-            service=object(),
             address=("127.0.0.1", 0),
-            playlists=object(),
             lyrics=object(),
             library=FakeLibrary(),
             playback=self.coordinator,
