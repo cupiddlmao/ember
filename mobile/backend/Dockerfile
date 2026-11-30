@@ -6,8 +6,11 @@ FROM python:3.12-slim-bookworm
 ARG EMBER_GIT_COMMIT=unknown
 LABEL org.opencontainers.image.revision=$EMBER_GIT_COMMIT
 
+# ffmpeg is not serving audio: it runs loudnorm's analysis pass when a
+# recording is imported, so every download arrives normalized without a
+# separate scan of the collection.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libatomic1 \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
