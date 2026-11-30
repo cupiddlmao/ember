@@ -525,29 +525,94 @@ def store_hit(row: object, kind: str) -> dict | None:
     }
 
 
+def store_norm(value: str) -> str:
+    """Case- and punctuation-insensitive form used to compare names."""
+    return "".join(ch for ch in value.casefold() if ch.isalnum())
+
+
+def artist_matches(row_artist: str, hit_artist: str) -> bool:
+    """True when one of the row's artists plausibly is the hit's artist.
+
+    Collaborative rows carry comma-separated names; any part counts.
+    """
+    hit = store_norm(hit_artist)
+    if not hit:
+        return False
+    return any(
+        len(part) >= 3 and (part in hit or hit in part)
+        for part in (store_norm(name) for name in row_artist.split(","))
+    )
+
+
+def deezer_rows(path: str, query: str, limit: int, timeout: int = 5) -> list:
+    """One bounded catalog call; a source error fails the whole request."""
+    url = f"{store_api()}{path}?" + urllib.parse.urlencode({"q": query, "limit": limit})
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(1024 * 1024 + 1)
+    except (urllib.error.URLError, OSError):
+        raise RuntimeError(
+            "The music catalog is unreachable. Check the connection and retry."
+        ) from None
+    if len(raw) > 1024 * 1024:
+        raise RuntimeError("The music catalog returned too much data.")
+    try:
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        raise RuntimeError("The music catalog returned invalid data.") from None
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise RuntimeError("The music catalog returned invalid data.")
+    return rows
+
+
+def store_best_hit(item: dict) -> dict | None:
+    """The one catalog hit that plausibly is this recording, or None.
+
+    Only hits whose artist matches the row's artist are candidates, so an
+    ambiguous song title can never download the wrong recording.
+    """
+    query = f"{item['artist']} {item['title']}"
+    candidates = [
+        hit
+        for row in deezer_rows("/search", query, 5)
+        if (hit := store_hit(row, "track")) is not None
+    ]
+    matching = [hit for hit in candidates if artist_matches(item["artist"], hit["artist"])]
+    if not matching:
+        return None
+    title = store_norm(item["title"])
+    exact = [hit for hit in matching if store_norm(hit["title"]) == title]
+    return (exact or matching)[0]
+
+
+def store_match(command: dict) -> dict:
+    """Best catalog guess for each missing recording, one search per row."""
+    items = command.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_STORE_ITEMS:
+        raise ValueError(f"Send 1-{MAX_STORE_ITEMS} songs to match.")
+    matches = []
+    for index, value in enumerate(items):
+        if not isinstance(value, dict):
+            raise ValueError(f"Item {index} is not a recording.")
+        title = value.get("title")
+        artist = value.get("artist")
+        if not isinstance(title, str) or not isinstance(artist, str):
+            raise ValueError(f"Item {index} needs a title and an artist.")
+        row = {
+            "title": text_value(title, f"Item {index} title", 300),
+            "artist": text_value(artist, f"Item {index} artist", 300),
+        }
+        matches.append({"item": row, "hit": store_best_hit(row)})
+    return {"matches": matches}
+
+
 def store_search(query: str) -> dict:
     """Deezer catalog hits for one query: songs first, then albums."""
     hits = []
     for path, kind, limit in (("/search", "track", MAX_STORE_HITS), ("/search/album", "album", 8)):
-        url = f"{store_api()}{path}?" + urllib.parse.urlencode({"q": query, "limit": limit})
-        request = urllib.request.Request(url, headers={"Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                raw = response.read(1024 * 1024 + 1)
-        except (urllib.error.URLError, OSError):
-            raise RuntimeError(
-                "The music catalog is unreachable. Check the connection and retry."
-            ) from None
-        if len(raw) > 1024 * 1024:
-            raise RuntimeError("The music catalog returned too much data.")
-        try:
-            payload = json.loads(raw)
-        except (UnicodeDecodeError, ValueError):
-            raise RuntimeError("The music catalog returned invalid data.") from None
-        rows = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            raise RuntimeError("The music catalog returned invalid data.")
-        for row in rows:
+        for row in deezer_rows(path, query, limit, timeout=15):
             hit = store_hit(row, kind)
             if hit is not None:
                 hits.append(hit)
@@ -664,6 +729,13 @@ def store_action(command: object, real_stdout) -> None:
     if operation == "download":
         try:
             payload = store_download(command)
+        except ValueError as error:
+            raise RequestError(str(error)) from None
+        emit(real_stdout, {"ok": True, "data": payload})
+        return
+    if operation == "match":
+        try:
+            payload = store_match(command)
         except ValueError as error:
             raise RequestError(str(error)) from None
         emit(real_stdout, {"ok": True, "data": payload})

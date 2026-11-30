@@ -85,6 +85,7 @@ pub enum JobKind {
     CsvImport,
     StoreSearch,
     StoreDownload,
+    StoreMatch,
 }
 
 #[derive(Debug)]
@@ -102,6 +103,7 @@ pub enum BridgePayload {
     },
     StoreSearch(crate::store::StoreSearchData),
     StoreDownload(crate::store::StoreReceipt),
+    StoreMatch(crate::store::StoreMatchData),
 }
 
 #[derive(Debug)]
@@ -679,6 +681,7 @@ impl Worker {
             JobKind::CsvImport => "ember-bridge-csv-import",
             JobKind::StoreSearch => "ember-bridge-store-search",
             JobKind::StoreDownload => "ember-bridge-store-download",
+            JobKind::StoreMatch => "ember-bridge-store-match",
         };
         thread::Builder::new()
             .name(name.to_owned())
@@ -754,6 +757,10 @@ fn worker_loop(
                         // One downloaded recording: streamrip runs, then the
                         // file uploads to the shared library.
                         Duration::from_secs(600)
+                    } else if kind == JobKind::StoreMatch {
+                        // Matching a playlist's missing songs searches the
+                        // catalog once per song.
+                        Duration::from_secs(120)
                     } else {
                         BRIDGE_TIMEOUT
                     },
@@ -852,6 +859,16 @@ fn worker_loop(
                     .map_err(|_| BridgeError::invalid_response())
                     .map(BridgePayload::StoreDownload)
                 }),
+                JobKind::StoreMatch => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    crate::store::StoreMatchData::parse(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())
+                    .map(BridgePayload::StoreMatch)
+                }),
             });
 
         let _ = tx.send(JobResult {
@@ -873,6 +890,7 @@ pub struct BridgeService {
     csv_import: WorkerControl,
     store_search: WorkerControl,
     store_download: WorkerControl,
+    store_match: WorkerControl,
     shutdown: Arc<AtomicBool>,
     next_sequence: AtomicU64,
 }
@@ -1023,9 +1041,9 @@ impl BridgeService {
             }
         };
         let store_download = match Worker::spawn(
-            config,
+            config.clone(),
             JobKind::StoreDownload,
-            tx,
+            tx.clone(),
             Arc::clone(&shutdown),
         ) {
             Ok(worker) => worker,
@@ -1043,6 +1061,23 @@ impl BridgeService {
                 return Err(error);
             }
         };
+        let store_match = match Worker::spawn(config, JobKind::StoreMatch, tx, Arc::clone(&shutdown)) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                lastfm.cancel();
+                csv_import.cancel();
+                store_search.cancel();
+                store_download.cancel();
+                return Err(error);
+            }
+        };
         Ok(Self {
             search,
             resolve,
@@ -1054,6 +1089,7 @@ impl BridgeService {
             csv_import,
             store_search,
             store_download,
+            store_match,
             shutdown,
             next_sequence: AtomicU64::new(0),
         })
@@ -1192,6 +1228,19 @@ impl BridgeService {
         Ok(seq)
     }
 
+    /// Find the catalog's best guess for each missing playlist row.
+    pub fn submit_store_match(&self, items: Value) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.store_match.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Store(serde_json::json!({"op": "match", "items": items})),
+        });
+        Ok(seq)
+    }
+
     pub fn cache_track(&self, track: &Track) {
         if !self.shutdown.load(Ordering::SeqCst) && crate::cache::enabled() {
             self.cache.submit(QueuedJob {
@@ -1235,6 +1284,7 @@ impl BridgeService {
         self.lastfm.cancel();
         self.store_search.cancel();
         self.store_download.cancel();
+        self.store_match.cancel();
     }
 
     fn next(&self) -> u64 {
