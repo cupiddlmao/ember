@@ -30,6 +30,8 @@ class Settings:
     port: int = 8080
     library_dir: Path = Path("/var/lib/ember/library")
     cache_dir: Path = Path("/var/lib/ember/cache")
+    # The local music collection. Unset disables the /v1/local routes.
+    music_root: Path | None = None
     cache_max_bytes: int = 2 * 1024 ** 3
     lastfm_api_key: str = field(default="", repr=False)
     lastfm_api_secret: str = field(default="", repr=False)
@@ -58,6 +60,11 @@ class Settings:
             port=_positive_int("EMBER_PORT", 8080),
             library_dir=Path(os.environ.get("EMBER_LIBRARY_DIR", "/var/lib/ember/library")),
             cache_dir=Path(os.environ.get("EMBER_CACHE_DIR", "/var/lib/ember/cache")),
+            music_root=(
+                Path(os.environ["EMBER_MUSIC_ROOT"])
+                if os.environ.get("EMBER_MUSIC_ROOT", "").strip()
+                else None
+            ),
             lastfm_api_key=os.environ.get("LASTFM_API_KEY", "").strip(),
             lastfm_api_secret=os.environ.get("LASTFM_API_SECRET", "").strip(),
             cache_max_bytes=_positive_int("EMBER_CACHE_MAX_MB", 2048) * 1024 * 1024,

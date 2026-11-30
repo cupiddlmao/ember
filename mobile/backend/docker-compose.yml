@@ -24,6 +24,8 @@ services:
       EMBER_CACHE_MAX_MB: ${EMBER_CACHE_MAX_MB:-2048}
       EMBER_MAX_AUDIO_MB: ${EMBER_MAX_AUDIO_MB:-48}
       EMBER_TRUSTED_PROXIES: ${EMBER_TRUSTED_PROXIES:-}
+      # The local music collection mounted below; /music when unset.
+      EMBER_MUSIC_ROOT: ${EMBER_MUSIC_ROOT:-/music}
       # Optional cookies.txt exported from a signed-in YouTube account, so
       # age-restricted or sign-in-gated recordings can still be fetched.
       EMBER_YOUTUBE_COOKIES: ${EMBER_YOUTUBE_COOKIES:-}
@@ -32,6 +34,9 @@ services:
     volumes:
       - audio-cache:/var/lib/ember/cache
       - playlist-library:/var/lib/ember/library
+      # The collection, read-only. EMBER_MUSIC_HOST_PATH is where the library
+      # lives on the machine running the backend (a mounted drive or share).
+      - ${EMBER_MUSIC_HOST_PATH:-/srv/ember/music}:/music:ro
       # Mounted by docker-compose.override.yml when sign-in cookies are in use;
       # see docker-compose.override.example.yml.
     healthcheck:

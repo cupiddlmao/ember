@@ -1,0 +1,313 @@
+"""The local music library: one directory of audio files, cataloged and served.
+
+YouTube Music is going away; the collection lives on disk. This module walks
+the root once, reads each file's embedded tags (with a filename fallback for
+untagged downloads), and hands the HTTP layer a catalog plus safe file access.
+
+Track ids are content-derived — a hash of the file's size and its first and
+last 64 KiB — so renaming or re-filing a track keeps its identity and the
+playlists that reference it. The id is 16 lowercase hex characters.
+
+The catalog is replaced wholesale on each scan and read without locks after
+that: readers see either the old mapping or the new one, never a half-scan.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger("ember.library_catalog")
+
+AUDIO_EXTENSIONS = {
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".wav": "audio/wav",
+    ".aiff": "audio/aiff",
+    ".wma": "audio/x-ms-wma",
+    ".ape": "audio/x-ape",
+    ".wv": "audio/x-wavpack",
+}
+
+# Directory names that are never music, whatever their contents.
+SKIPPED_DIRS = {"lost+found", "__pycache__"}
+
+_HASH_WINDOW = 64 * 1024
+
+# Filename fallbacks for files without usable tags. The collection arrives
+# both from stores (usually well tagged) and from soulseek (often not), and
+# the observed naming is track-numbered with artist/title in the name.
+_NAME_PATTERNS = (
+    # "01. Artist - Title"
+    re.compile(r"^(?P<no>\d+)\.\s*(?P<artist>.+?)\s+-\s+(?P<title>.+)$"),
+    # "01-01 - Title" (disc-track, no artist)
+    re.compile(r"^(?P<no>\d+)\s*-\s*\d+\s+-\s+(?P<title>.+)$"),
+    # "01 - Title"
+    re.compile(r"^(?P<no>\d+)\s+-\s+(?P<title>.+)$"),
+    # "01-slug-title"
+    re.compile(r"^(?P<no>\d+)-(?P<title>.+)$"),
+    # "01 Title"
+    re.compile(r"^(?P<no>\d+)\s+(?P<title>.+)$"),
+    # "Artist - Title"
+    re.compile(r"^(?P<artist>.+?)\s+-\s+(?P<title>.+)$"),
+)
+
+
+@dataclass(frozen=True)
+class TrackEntry:
+    id: str
+    title: str
+    artist: str
+    album: str
+    track_no: int | None
+    duration_ms: int
+    size: int
+    format: str
+    has_art: bool
+    path: str  # relative to the library root
+
+    def as_dict(self, artwork_route: str | None = None) -> dict:
+        row = {
+            "id": self.id,
+            "title": self.title,
+            "artist": self.artist,
+            "album": self.album,
+            "durationMs": self.duration_ms,
+            "size": self.size,
+            "format": self.format,
+            "path": self.path,
+        }
+        if artwork_route:
+            row["artworkUrl"] = (
+                f"{artwork_route}/{self.id}/artwork" if self.has_art else None
+            )
+        return row
+
+
+def track_id(path: Path, size: int) -> str:
+    """A stable 16-hex id from the file's content edges.
+
+    Size plus the first and last window is cheap to hash and survives moves
+    and renames; full-file hashing buys nothing for a personal library.
+    """
+    digest = hashlib.blake2b(digest_size=8)
+    digest.update(str(size).encode("ascii"))
+    with path.open("rb") as handle:
+        digest.update(handle.read(_HASH_WINDOW))
+        if size > _HASH_WINDOW:
+            handle.seek(max(0, size - _HASH_WINDOW))
+            digest.update(handle.read(_HASH_WINDOW))
+    return digest.hexdigest()
+
+
+def _first(tags, key: str) -> str:
+    values = tags.get(key)
+    if isinstance(values, (list, tuple)):
+        return str(values[0]).strip() if values else ""
+    return str(values).strip() if values else ""
+
+
+def _track_number(raw: str) -> int | None:
+    match = re.match(r"\s*(\d+)", raw or "")
+    return int(match.group(1)) if match else None
+
+
+def parse_filename(stem: str) -> tuple[str, str, int | None]:
+    """(artist, title, track number) from a filename, best effort."""
+    for pattern in _NAME_PATTERNS:
+        match = pattern.match(stem)
+        if not match:
+            continue
+        groups = match.groupdict()
+        title = groups.get("title", "").strip()
+        if not title:
+            continue
+        artist = groups.get("artist", "").strip()
+        number = _track_number(groups.get("no") or "")
+        return artist, title, number
+    return "", stem.strip(), None
+
+
+def read_tags(path: Path):
+    """(tags, duration_ms, has_art) for one file; never raises for junk."""
+    try:
+        import mutagen
+
+        audio = mutagen.File(path, easy=True)
+        if audio is None:
+            return {}, 0, False
+        tags = audio.tags or {}
+        duration_ms = int(
+            round(float(getattr(audio.info, "length", 0) or 0) * 1000)
+        )
+        return tags, duration_ms, extract_artwork(path) is not None
+    except Exception as error:  # unreadable or corrupt file: fall back
+        logger.warning("Tag read failed for %s (%s)", path.name, type(error).__name__)
+        return {}, 0, False
+
+
+def extract_artwork(path: Path):
+    """(mime, bytes) of the first embedded picture, or None."""
+    try:
+        import mutagen.flac
+        import mutagen.mp3
+        import mutagen.mp4
+
+        suffix = path.suffix.lower()
+        if suffix in (".flac", ".ogg", ".opus"):
+            if suffix == ".flac":
+                pictures = mutagen.flac.FLAC(path).pictures
+            else:
+                import mutagen.oggopus
+                import mutagen.oggvorbis
+
+                opener = mutagen.oggopus if suffix == ".opus" else mutagen.oggvorbis
+                comments = opener.Open(path).tags or {}
+                pictures = []
+                for raw in comments.get("metadata_block_picture", []):
+                    try:
+                        pictures.append(mutagen.flac.Picture(base64.b64decode(raw)))
+                    except Exception:
+                        continue
+            if pictures:
+                return pictures[0].mime or "image/png", bytes(pictures[0].data)
+        elif suffix == ".mp3":
+            for tag in mutagen.mp3.MP3(path).tags.getall("APIC"):
+                return tag.mime or "image/jpeg", bytes(tag.data)
+        elif suffix in (".m4a", ".aac"):
+            covers = mutagen.mp4.MP4(path).tags.get("covr") or []
+            if covers:
+                mime = (
+                    "image/png"
+                    if covers[0].imageformat == mutagen.mp4.MP4Cover.FORMAT_PNG
+                    else "image/jpeg"
+                )
+                return mime, bytes(covers[0])
+    except Exception as error:
+        logger.debug("No artwork read for %s (%s)", path.name, type(error).__name__)
+    return None
+
+
+class LibraryCatalog:
+    """The scanned library: immutable between refreshes, safe to read from
+    request threads."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self._lock = threading.Lock()
+        self._tracks: dict[str, TrackEntry] = {}
+        self._scanned_at: float | None = None
+
+    @property
+    def scanned_at(self) -> float | None:
+        return self._scanned_at
+
+    def refresh(self) -> int:
+        found = self._scan()
+        with self._lock:
+            self._tracks = found
+            self._scanned_at = time.time()
+        return len(found)
+
+    def _scan(self) -> dict[str, TrackEntry]:
+        found: dict[str, TrackEntry] = {}
+        if not self.root.is_dir():
+            logger.warning("Music root %s is not a directory", self.root)
+            return found
+        for path in sorted(self.root.rglob("*")):
+            try:
+                if path.is_dir():
+                    continue
+                relative = path.relative_to(self.root)
+                if any(
+                    part.startswith(".") or part in SKIPPED_DIRS
+                    for part in relative.parts
+                ):
+                    continue
+                if path.suffix.lower() not in AUDIO_EXTENSIONS:
+                    continue
+                size = path.stat().st_size
+                entry_id = track_id(path, size)
+                if entry_id in found:
+                    continue
+                tags, duration_ms, art = read_tags(path)
+                artist, fallback_title, fallback_no = parse_filename(path.stem)
+                title = _first(tags, "title") or fallback_title or path.stem
+                artist = _first(tags, "artist") or artist or "Unknown Artist"
+                album = _first(tags, "album")
+                number = _track_number(_first(tags, "tracknumber")) or fallback_no
+                found[entry_id] = TrackEntry(
+                    id=entry_id,
+                    title=title[:300],
+                    artist=artist[:300],
+                    album=album[:300],
+                    track_no=number,
+                    duration_ms=duration_ms,
+                    size=size,
+                    format=AUDIO_EXTENSIONS[path.suffix.lower()],
+                    has_art=art,
+                    path=str(relative),
+                )
+            except OSError as error:
+                logger.warning("Skipping unreadable %s (%s)", path, type(error).__name__)
+        return found
+
+    def all(self) -> list[TrackEntry]:
+        with self._lock:
+            rows = list(self._tracks.values())
+        return sorted(
+            rows,
+            key=lambda entry: (
+                entry.artist.lower(),
+                entry.album.lower(),
+                entry.track_no or 0,
+                entry.title.lower(),
+            ),
+        )
+
+    def get(self, track_id_: str) -> TrackEntry | None:
+        with self._lock:
+            return self._tracks.get(track_id_)
+
+    def search(self, query: str, limit: int = 50) -> list[TrackEntry]:
+        needle = query.strip().lower()
+        if not needle:
+            return []
+        return [
+            entry
+            for entry in self.all()
+            if needle in entry.title.lower()
+            or needle in entry.artist.lower()
+            or needle in entry.album.lower()
+        ][:limit]
+
+    def audio_path(self, track_id_: str) -> Path | None:
+        """The entry's file, resolved and confined to the root.
+
+        A library can contain symlinks; serving one that points outside the
+        root would turn the API into a file reader, so anything that resolves
+        out of the root is refused.
+        """
+        entry = self.get(track_id_)
+        if entry is None:
+            return None
+        resolved = (self.root / entry.path).resolve()
+        try:
+            resolved.relative_to(self.root.resolve())
+        except ValueError:
+            logger.warning("Refusing %s: resolves outside the library root", entry.path)
+            return None
+        return resolved if resolved.is_file() else None
+
+    def artwork(self, track_id_: str):
+        path = self.audio_path(track_id_)
+        return extract_artwork(path) if path else None
