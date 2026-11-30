@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .audio_cache import AudioCache
+from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog
 from .config import Settings
 from .lastfm_service import LastFM
 from .library_store import LibraryError, LibraryStore, track_metadata
@@ -58,6 +59,10 @@ MAX_QUERY_CHARS = 200
 MAX_RAW_QUERY_CHARS = 512
 MAX_PLAYLIST_RAW_QUERY_CHARS = 8192
 AUDIO_ROUTE = re.compile(r"^/v1/tracks/([\w-]{11})/audio$", re.ASCII)
+LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
+LOCAL_AUDIO_ROUTE = re.compile(r"^/v1/local/tracks/([0-9a-f]{16})/audio$", re.ASCII)
+LOCAL_ARTWORK_ROUTE = re.compile(r"^/v1/local/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
+LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
 PLAYLIST_ROUTE = re.compile(r"^/v1/playlists/([\w-]{10,200})$", re.ASCII)
 LYRICS_ROUTE = re.compile(r"^/v1/tracks/([\w-]{11})/lyrics$", re.ASCII)
 
@@ -260,6 +265,7 @@ class EmberServer(ThreadingHTTPServer):
         lyrics=None,
         library=None,
         playback=None,
+        local=None,
     ):
         self.settings = settings
         self.service = service
@@ -268,6 +274,15 @@ class EmberServer(ThreadingHTTPServer):
         self.library = library if library is not None else LibraryStore(settings.library_dir)
         # Playback is a live session, so it is intentionally in memory only.
         self.playback = playback if playback is not None else PlaybackCoordinator()
+        # The local music collection: scanned files on disk, served read-only.
+        # None when no music root is configured; the /v1/local routes then
+        # answer 503 instead of pretending to be empty.
+        if local is not None:
+            self.local = local
+        else:
+            self.local = (
+                LibraryCatalog(settings.music_root) if settings.music_root else None
+            )
         self.lastfm = LastFM(settings)
         self.limiter = limiter or RateLimiter(settings.rate_limit_per_minute)
         # Failed sign-ins are limited on their own, so unauthenticated traffic can
@@ -302,7 +317,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # Reject/close unread bodies on auth and framing errors; never parse them as another request.
         # A GET that carries a body is closed too, so its bytes are never parsed as the next request.
         if (
-            self.command != "GET"
+            self.command not in ("GET", "HEAD")
             or self.headers.get("Transfer-Encoding") is not None
             or self.headers.get("Content-Length", "0").strip() not in ("", "0")
         ):
@@ -335,6 +350,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 round((time.monotonic() - started) * 1000),
             )
 
+    do_HEAD = do_GET
     do_POST = do_GET
     do_PUT = do_GET
     do_DELETE = do_GET
@@ -437,7 +453,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._library(library_match.group(1) if library_match else None)
         if route_path.startswith("/v1/playback/"):
             return self._playback(route_path, parsed)
-        if self.command != "GET":
+        # The local library routes check their own methods: refresh is a POST.
+        local_tracks = LOCAL_TRACKS_ROUTE.fullmatch(route_path)
+        if local_tracks:
+            return self._local_tracks(parsed)
+        local_refresh = LOCAL_REFRESH_ROUTE.fullmatch(route_path)
+        if local_refresh:
+            return self._local_refresh()
+        local_audio = LOCAL_AUDIO_ROUTE.fullmatch(route_path)
+        if local_audio:
+            return self._local_audio(local_audio.group(1))
+        local_artwork = LOCAL_ARTWORK_ROUTE.fullmatch(route_path)
+        if local_artwork:
+            return self._local_artwork(local_artwork.group(1))
+        if self.command not in ("GET", "HEAD"):
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
 
@@ -777,7 +806,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, max-age=86400")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            shutil.copyfileobj(handle, self.wfile, length=64 * 1024)
+            if self.command != "HEAD":
+                shutil.copyfileobj(handle, self.wfile, length=64 * 1024)
         return HTTPStatus.OK
 
     def _playlist_preview(self, parsed) -> int:
@@ -958,6 +988,156 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, result)
         return HTTPStatus.OK
 
+    # -- local music library ----------------------------------------------
+
+    def _local_guard(self) -> int | None:
+        """503 when no music root is configured."""
+        if self.server.local is None:
+            self._send_error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "library_unavailable",
+                "The local music library is not configured on this server.",
+            )
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        return None
+
+    def _local_tracks(self, parsed) -> int:
+        if self.command != "GET":
+            self._send_error(
+                405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"}
+            )
+            return 405
+        failed = self._local_guard()
+        if failed:
+            return failed
+        query = parse_qs(parsed.query)
+        search = (query.get("q") or [""])[0][:200]
+        rows = self.server.local.search(search) if search else self.server.local.all()
+        self._send_json(
+            200,
+            {
+                "tracks": [entry.as_dict("/v1/local/tracks") for entry in rows],
+                "count": len(rows),
+                "scannedAt": self.server.local.scanned_at,
+            },
+        )
+        return 200
+
+    def _local_refresh(self) -> int:
+        if self.command != "POST":
+            self._send_error(405, "method_not_allowed", "Use POST.", {"Allow": "POST"})
+            return 405
+        failed = self._local_guard()
+        if failed:
+            return failed
+        count = self.server.local.refresh()
+        self._send_json(
+            200, {"tracks": count, "scannedAt": self.server.local.scanned_at}
+        )
+        return 200
+
+    def _local_audio(self, track_id: str) -> int:
+        if self.command not in ("GET", "HEAD"):
+            self._send_error(
+                405,
+                "method_not_allowed",
+                "Only GET is supported for this route.",
+                {"Allow": "GET, HEAD"},
+            )
+            return 405
+        failed = self._local_guard()
+        if failed:
+            return failed
+        path = self.server.local.audio_path(track_id)
+        if path is None:
+            self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown track.")
+            return HTTPStatus.NOT_FOUND
+        size = path.stat().st_size
+        start, end, status = 0, size - 1, HTTPStatus.OK
+        range_header = self.headers.get("Range", "").strip()
+        if range_header:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+            if not match or (not match.group(1) and not match.group(2)):
+                self._send_error(
+                    HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+                    "bad_range",
+                    "That range cannot be satisfied.",
+                    {"Content-Range": f"bytes */{size}"},
+                )
+                return HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+            first, last = match.group(1), match.group(2)
+            if first:
+                start = int(first)
+                end = int(last) if last else size - 1
+            else:  # suffix range: the final N bytes
+                start = max(0, size - int(last))
+            if start > end or start >= size or size == 0:
+                self._send_error(
+                    HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE,
+                    "bad_range",
+                    "That range cannot be satisfied.",
+                    {"Content-Range": f"bytes */{size}"},
+                )
+                return HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+            status = HTTPStatus.PARTIAL_CONTENT
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header(
+            "Content-Type",
+            AUDIO_EXTENSIONS.get(path.suffix.lower(), "application/octet-stream"),
+        )
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            with path.open("rb") as handle:
+                handle.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        return status
+
+    def _local_artwork(self, track_id: str) -> int:
+        if self.command not in ("GET", "HEAD"):
+            self._send_error(
+                405,
+                "method_not_allowed",
+                "Only GET is supported for this route.",
+                {"Allow": "GET, HEAD"},
+            )
+            return 405
+        failed = self._local_guard()
+        if failed:
+            return failed
+        art = self.server.local.artwork(track_id)
+        if art is None:
+            self._send_error(
+                HTTPStatus.NOT_FOUND, "not_found", "This track has no artwork."
+            )
+            return HTTPStatus.NOT_FOUND
+        mime, data = art
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+        return HTTPStatus.OK
+
     def _send_json(self, status: int, payload) -> None:
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1000,6 +1180,7 @@ def create_server(
     lyrics=None,
     library=None,
     playback=None,
+    local_library=None,
 ) -> EmberServer:
     if service is None:
         cache = AudioCache(
@@ -1017,4 +1198,5 @@ def create_server(
         lyrics=lyrics,
         library=library,
         playback=playback,
+        local=local_library,
     )

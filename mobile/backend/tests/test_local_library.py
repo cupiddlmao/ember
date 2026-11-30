@@ -1,0 +1,368 @@
+"""The local music library: scanning, tag fallbacks and the /v1/local routes."""
+from __future__ import annotations
+
+import http.client
+import json
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from mobile.backend.config import Settings
+from mobile.backend.http_api import create_server
+from mobile.backend.library_catalog import LibraryCatalog, parse_filename
+
+TOKEN = "test-token-that-is-long-enough-1234"
+HAVE_FFMPEG = shutil.which("ffmpeg") is not None
+
+PNG_1PX = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da63fcff9fa11e000782027e9e77f7f80000000049454e44"
+    "ae426082"
+)
+
+
+def make_audio(path: Path, title=None, artist=None, album=None, seconds: int = 1) -> None:
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+    ]
+    for key, value in (("title", title), ("artist", artist), ("album", album)):
+        if value is not None:
+            cmd += ["-metadata", f"{key}={value}"]
+    cmd.append(str(path))
+    subprocess.run(cmd, check=True)
+
+
+class FilenameFallbacks(unittest.TestCase):
+    def test_observed_naming_patterns(self):
+        self.assertEqual(
+            parse_filename("01. Abandon the Shore - You Looked Better On Myspace"),
+            ("Abandon the Shore", "You Looked Better On Myspace", 1),
+        )
+        self.assertEqual(
+            parse_filename("01-01 - Prices Switch"), ("", "Prices Switch", 1)
+        )
+        self.assertEqual(
+            parse_filename("01 - This Floating World"), ("", "This Floating World", 1)
+        )
+        self.assertEqual(
+            parse_filename("01-a-letter-sent-back-to-me"),
+            ("", "a-letter-sent-back-to-me", 1),
+        )
+        self.assertEqual(parse_filename("01 Secondhand"), ("", "Secondhand", 1))
+        self.assertEqual(
+            parse_filename("Some Artist - Some Title"),
+            ("Some Artist", "Some Title", None),
+        )
+        self.assertEqual(parse_filename("plainname"), ("", "plainname", None))
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg generates the test audio")
+class CatalogScanning(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def scan(self) -> LibraryCatalog:
+        catalog = LibraryCatalog(self.root)
+        catalog.refresh()
+        return catalog
+
+    def test_embedded_tags_win_over_the_filename(self):
+        make_audio(
+            self.root / "99. Wrong - Wrong.flac",
+            title="Real Title", artist="Real Artist", album="Real Album",
+        )
+        entry = self.scan().all()[0]
+        self.assertEqual(entry.title, "Real Title")
+        self.assertEqual(entry.artist, "Real Artist")
+        self.assertEqual(entry.album, "Real Album")
+        self.assertEqual(entry.track_no, 99)  # the filename still names the track no
+
+    def test_duration_comes_from_the_stream(self):
+        make_audio(self.root / "tone.flac", title="Tone")
+        entry = self.scan().all()[0]
+        self.assertTrue(900 <= entry.duration_ms <= 1500, entry.duration_ms)
+
+    def test_untagged_files_fall_back_to_the_filename(self):
+        make_audio(self.root / "03. Some Artist - Some Title.mp3")
+        entry = self.scan().all()[0]
+        self.assertEqual(entry.title, "Some Title")
+        self.assertEqual(entry.artist, "Some Artist")
+        self.assertEqual(entry.track_no, 3)
+
+    def test_ids_survive_renames_but_not_edits(self):
+        make_audio(self.root / "a.flac", title="A", artist="X")
+        make_audio(self.root / "b.flac", title="B", artist="X")
+        catalog = self.scan()
+        first, second = (entry.id for entry in catalog.all())
+        self.assertNotEqual(first, second)
+        (self.root / "a.flac").rename(self.root / "renamed.flac")
+        catalog.refresh()
+        self.assertEqual({entry.id for entry in catalog.all()}, {first, second})
+
+    def test_refresh_sees_additions_and_removals(self):
+        make_audio(self.root / "one.flac", title="One")
+        catalog = self.scan()
+        self.assertEqual(len(catalog.all()), 1)
+        make_audio(self.root / "two.flac", title="Two")
+        catalog.refresh()
+        self.assertEqual(len(catalog.all()), 2)
+        (self.root / "two.flac").unlink()
+        catalog.refresh()
+        self.assertEqual([entry.title for entry in catalog.all()], ["One"])
+
+    def test_hidden_and_system_directories_are_skipped(self):
+        (self.root / "lost+found").mkdir()
+        (self.root / ".hidden").mkdir()
+        make_audio(self.root / "lost+found" / "junk.flac")
+        make_audio(self.root / ".hidden" / "secret.flac")
+        make_audio(self.root / "keep.flac", title="Keep")
+        self.assertEqual([entry.title for entry in self.scan().all()], ["Keep"])
+
+    def test_a_symlink_out_of_the_root_is_cataloged_but_never_served(self):
+        make_audio(self.root / "real.flac", title="Real")
+        (self.root / "escape.flac").symlink_to(Path("/etc/passwd"))
+        catalog = self.scan()
+        self.assertEqual(len(catalog.all()), 2)
+        for entry in catalog.all():
+            served = catalog.audio_path(entry.id)
+            if entry.title == "escape":
+                self.assertIsNone(served)
+            else:
+                self.assertIsNotNone(served)
+
+    def test_embedded_artwork_is_found(self):
+        import mutagen.flac
+
+        make_audio(self.root / "art.flac", title="Art")
+        flac = mutagen.flac.FLAC(self.root / "art.flac")
+        picture = mutagen.flac.Picture()
+        picture.type = 3
+        picture.mime = "image/png"
+        picture.data = PNG_1PX
+        flac.add_picture(picture)
+        flac.save()
+        catalog = self.scan()
+        entry = catalog.all()[0]
+        self.assertTrue(entry.has_art)
+        mime, data = catalog.artwork(entry.id)
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(data, PNG_1PX)
+
+    def test_search_matches_title_artist_and_album(self):
+        make_audio(self.root / "1.flac", title="Autumn", artist="At A Loss")
+        make_audio(self.root / "2.flac", title="Ship", artist="Aspartame", album="Conservation")
+        catalog = self.scan()
+        self.assertEqual(
+            [entry.title for entry in catalog.search("autumn")], ["Autumn"]
+        )
+        self.assertEqual(
+            sorted(entry.title for entry in catalog.search("aspartame")),
+            ["Ship"],
+        )
+        self.assertEqual(
+            [entry.title for entry in catalog.search("conservation")], ["Ship"]
+        )
+        self.assertEqual(catalog.search("zzz"), [])
+
+
+class LocalLibraryRoutes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.catalog = LibraryCatalog(self.root)
+        self.server = create_server(
+            Settings(
+                token=TOKEN,
+                music_root=self.root,
+                cache_dir=self.root / "cache",
+                library_dir=self.root / "library",
+            ),
+            local_library=self.catalog,
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.tmp.cleanup()
+
+    def request(self, path, token=TOKEN, method="GET", body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        merged = dict(headers or {})
+        if token is not None:
+            merged["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            body = json.dumps(body)
+            merged["Content-Type"] = "application/json"
+        try:
+            connection.request(method, path, body=body, headers=merged)
+            response = connection.getresponse()
+            return response.status, response.read(), dict(response.getheaders())
+        finally:
+            connection.close()
+
+    def test_every_local_route_requires_the_bearer_key(self):
+        for path, method, body in (
+            ("/v1/local/tracks", "GET", None),
+            ("/v1/local/refresh", "POST", None),
+            ("/v1/local/tracks/0123456789abcdef/audio", "GET", None),
+            ("/v1/local/tracks/0123456789abcdef/artwork", "GET", None),
+        ):
+            status, _, _ = self.request(path, token=None, method=method, body=body)
+            self.assertEqual(status, 401, path)
+
+    def test_lists_and_searches_the_catalog(self):
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        make_audio(self.root / "1.flac", title="Autumn", artist="At A Loss", album="Fall")
+        make_audio(self.root / "2.mp3", title="Ship", artist="Aspartame")
+        self.catalog.refresh()
+        status, body, _ = self.request("/v1/local/tracks")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["count"], 2)
+        row = next(r for r in payload["tracks"] if r["title"] == "Ship")
+        self.assertEqual(row["artist"], "Aspartame")
+        self.assertIn("durationMs", row)
+        status, body, _ = self.request("/v1/local/tracks?q=autumn")
+        self.assertEqual(json.loads(body)["count"], 1)
+
+    def test_audio_streams_whole_and_by_range(self):
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        make_audio(self.root / "song.flac", title="Song", seconds=2)
+        self.catalog.refresh()
+        track = self.catalog.all()[0]
+        data = (self.root / "song.flac").read_bytes()
+
+        status, body, headers = self.request(f"/v1/local/tracks/{track.id}/audio")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, data)
+        self.assertEqual(headers.get("Content-Type"), "audio/flac")
+        self.assertEqual(headers.get("Accept-Ranges"), "bytes")
+
+        status, body, headers = self.request(
+            f"/v1/local/tracks/{track.id}/audio",
+            headers={"Range": "bytes=0-9"},
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(body, data[:10])
+        self.assertEqual(
+            headers.get("Content-Range"), f"bytes 0-9/{len(data)}"
+        )
+
+        status, body, _ = self.request(
+            f"/v1/local/tracks/{track.id}/audio",
+            headers={"Range": "bytes=-16"},
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(body, data[-16:])
+
+        status, body, headers = self.request(
+            f"/v1/local/tracks/{track.id}/audio",
+            headers={"Range": f"bytes={len(data) + 5}-"},
+        )
+        self.assertEqual(status, 416)
+        self.assertEqual(headers.get("Content-Range"), f"bytes */{len(data)}")
+
+    def test_head_returns_no_body(self):
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        make_audio(self.root / "song.flac", title="Song")
+        self.catalog.refresh()
+        track = self.catalog.all()[0]
+        status, body, _ = self.request(
+            f"/v1/local/tracks/{track.id}/audio", method="HEAD"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+
+    def test_artwork_present_and_missing(self):
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        import mutagen.flac
+
+        make_audio(self.root / "art.flac", title="Art")
+        make_audio(self.root / "plain.flac", title="Plain")
+        flac = mutagen.flac.FLAC(self.root / "art.flac")
+        picture = mutagen.flac.Picture()
+        picture.mime = "image/png"
+        picture.data = PNG_1PX
+        flac.add_picture(picture)
+        flac.save()
+        self.catalog.refresh()
+        by_title = {entry.title: entry for entry in self.catalog.all()}
+
+        status, body, headers = self.request(
+            f"/v1/local/tracks/{by_title['Art'].id}/artwork"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "image/png")
+        self.assertEqual(body, PNG_1PX)
+
+        status, _, _ = self.request(
+            f"/v1/local/tracks/{by_title['Plain'].id}/artwork"
+        )
+        self.assertEqual(status, 404)
+
+    def test_refresh_rescans_the_root(self):
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        make_audio(self.root / "one.flac", title="One")
+        self.catalog.refresh()
+        make_audio(self.root / "two.flac", title="Two")
+        status, body, _ = self.request("/v1/local/refresh", method="POST")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["tracks"], 2)
+        status, body, _ = self.request("/v1/local/tracks")
+        self.assertEqual(json.loads(body)["count"], 2)
+
+    def test_unknown_tracks_are_404(self):
+        status, _, _ = self.request("/v1/local/tracks/0123456789abcdef/audio")
+        self.assertEqual(status, 404)
+
+
+class UnconfiguredLibraryRoutes(unittest.TestCase):
+    def test_without_a_music_root_the_routes_say_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            server = create_server(
+                Settings(
+                    token=TOKEN,
+                    cache_dir=base / "cache",
+                    library_dir=base / "library",
+                )
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                connection.request(
+                    "GET", "/v1/local/tracks",
+                    headers={"Authorization": f"Bearer {TOKEN}"},
+                )
+                response = connection.getresponse()
+                self.assertEqual(response.status, 503)
+                code = json.loads(response.read())["error"]["code"]
+                self.assertEqual(code, "library_unavailable")
+                connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -533,7 +533,10 @@ class ApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(
-            [seed[1] for seed in seeds], ["Seed 0", "Seed 2", "Seed 4", "Seed 6", "Seed 8"]
+            # Sorted: the seed queries run concurrently, so their capture
+            # order is a thread race; the spread positions are the point.
+            sorted(seed[1] for seed in seeds),
+            ["Seed 0", "Seed 2", "Seed 4", "Seed 6", "Seed 8"],
         )
         self.assertTrue(all(seed[0] == "track.getSimilar" and seed[3] == 12 for seed in seeds))
         tracks = json.loads(raw)["tracks"]
