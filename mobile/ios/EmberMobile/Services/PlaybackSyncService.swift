@@ -181,7 +181,7 @@ enum PlaybackSyncCore {
     }
 
     static func validTrackID(_ value: String) -> Bool {
-        value.count == 11 && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        value.count == 16 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     // -- heartbeat ------------------------------------------------------
