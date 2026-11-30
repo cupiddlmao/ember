@@ -155,6 +155,45 @@ class LocalTrackTests(unittest.TestCase):
         self.assertEqual(track["name"], "Awake")
         self.assertEqual(request_track(track)["artwork_url"], track["artwork_url"])
 
+    def test_gain_measurements_ride_through_the_desktop_shape(self):
+        track = track_from_row(
+            {
+                "id": TRACK["id"],
+                "title": "Awake",
+                "artist": "Tycho",
+                "durationMs": 284000,
+                "gainDb": -6.5,
+                "peak": 0.82,
+            }
+        )
+        self.assertEqual(track["gain_db"], -6.5)
+        self.assertEqual(track["peak"], 0.82)
+        # Garbage measurements are dropped rather than forwarded to Rust.
+        for bad in (float("nan"), float("inf"), 90.0, "loud", True):
+            with self.subTest(bad=bad):
+                cleaned = track_from_row(
+                    {
+                        "id": TRACK["id"],
+                        "title": "T",
+                        "artist": "A",
+                        "durationMs": 1,
+                        "gainDb": bad,
+                    }
+                )
+                self.assertNotIn("gain_db", cleaned)
+        for bad in (float("nan"), -1.0, 12.0):
+            with self.subTest(bad=bad):
+                cleaned = track_from_row(
+                    {
+                        "id": TRACK["id"],
+                        "title": "T",
+                        "artist": "A",
+                        "durationMs": 1,
+                        "peak": bad,
+                    }
+                )
+                self.assertNotIn("peak", cleaned)
+
     def test_non_local_ids_and_foreign_artwork_are_refused(self):
         for track_id in ("dm4tkSNKfFI", "0123456789ABCDEF", "", None):
             with self.subTest(track_id=track_id):

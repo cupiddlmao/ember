@@ -2215,6 +2215,7 @@ impl AppUi {
             .stream_url
             .starts_with("file:")
             .then(|| data.stream_url.clone());
+        player.set_gain_multiplier(data.track.gain_multiplier());
         player.set_volume(self.volume / 100.0);
         if let Err(message) = player.play_uri(&data.stream_url) {
             self.fail_playback(&message);
@@ -5277,6 +5278,8 @@ mod layout_tests {
             album: String::new(),
             duration_ms: 1000,
             artwork_url: None,
+            gain_db: None,
+            peak: None,
         };
         for index in 0..10 {
             let (card, _) = recent_card(&track, index, &Weak::new());
