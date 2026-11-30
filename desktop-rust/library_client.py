@@ -18,6 +18,7 @@ MAX_BYTES = 10 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 MAX_RECOMMENDATIONS = 15
 MAX_AUDIO_BYTES = 512 * 1024 * 1024
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024
 AUDIO_SUFFIXES = {
     "audio/mpeg": ".mp3",
     "audio/mp3": ".mp3",
@@ -278,6 +279,65 @@ def download_audio(track, folder):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def upload_file(server, key, name, path):
+    """Send one downloaded recording to the library's import route.
+
+    The body streams from disk under a hard cap. The reply carries the
+    catalog row; "existing" is true when identical content was already in
+    the library, in which case nothing was stored twice.
+    """
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise ValueError("The downloaded file is missing.") from None
+    if not 1 <= size <= MAX_UPLOAD_BYTES:
+        raise ValueError("This file cannot be uploaded (size).")
+    body = path.open("rb")
+    try:
+        request = urllib.request.Request(
+            server + "/v1/local/import?name=" + urllib.parse.quote(name),
+            data=body,
+            headers={
+                "Authorization": "Bearer " + key,
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(size),
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.build_opener(NoRedirect).open(request, timeout=600) as response:
+                raw = response.read(MAX_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            raw = b""
+            try:
+                raw = error.read(MAX_ERROR_BYTES + 1)
+            except OSError:
+                pass
+            finally:
+                error.close()
+            code = message = ""
+            try:
+                payload = json.loads(raw[:MAX_ERROR_BYTES])
+                detail = payload.get("error") if isinstance(payload, dict) else None
+                if isinstance(detail, dict):
+                    code = str(detail.get("code", ""))
+                    message = str(detail.get("message", ""))
+            except (UnicodeDecodeError, ValueError, TypeError):
+                pass
+            raise Rejected(error.code, code, message) from None
+        except urllib.error.URLError:
+            raise RuntimeError(
+                "The Ember server is unreachable. Check the connection and retry."
+            ) from None
+    finally:
+        body.close()
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Ember response is too large.")
+    return json.loads(raw)
 
 
 def lastfm(command):

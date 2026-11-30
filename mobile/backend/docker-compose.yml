@@ -31,6 +31,9 @@ services:
       # The collection, read-only. EMBER_MUSIC_HOST_PATH is where the library
       # lives on the machine running the backend (a mounted drive or share).
       - ${EMBER_MUSIC_HOST_PATH:-/srv/ember/music}:/music:ro
+      # Uploaded recordings land in the collection's downloads folder, the
+      # one place the server may write; everything else stays read-only.
+      - ${EMBER_MUSIC_HOST_PATH:-/srv/ember/music}/downloads:/music/downloads:rw
     healthcheck:
       test:
         - CMD

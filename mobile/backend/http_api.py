@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog
+from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog, track_id
 from .config import Settings
 from .lastfm_service import LastFM
 from .library_store import LibraryError, LibraryStore
@@ -52,6 +52,10 @@ AUDIO_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/audio$", re.ASCII)
 ARTWORK_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
 LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
 LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
+LOCAL_IMPORT_ROUTE = re.compile(r"^/v1/local/import$", re.ASCII)
+# One uploaded recording. FLACs stay well under this; the cap bounds the
+# disk before the first byte is written.
+MAX_IMPORT_BYTES = 256 * 1024 * 1024
 LYRICS_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/lyrics$", re.ASCII)
 
 LIBRARY_ROOT = "/v1/library/playlists"
@@ -67,8 +71,8 @@ MAX_PLAYLIST_RECOMMENDATIONS = 15
 
 logger = logging.getLogger("ember.api")
 logger.addHandler(logging.NullHandler())
-# identity. The key includes mtime/size/inode, so replacing the export is seen
-# immediately; the TTL only avoids re-reading an unchanged file.
+
+
 def track_row(entry, base: str) -> dict:
     """The client-facing track shape for one catalog entry."""
     return {
@@ -403,6 +407,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         local_refresh = LOCAL_REFRESH_ROUTE.fullmatch(route_path)
         if local_refresh:
             return self._local_refresh()
+        local_import = LOCAL_IMPORT_ROUTE.fullmatch(route_path)
+        if local_import:
+            return self._local_import()
         if self.command not in ("GET", "HEAD"):
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
@@ -815,6 +822,117 @@ class ApiHandler(BaseHTTPRequestHandler):
             200, {"tracks": count, "scannedAt": self.server.local.scanned_at}
         )
         return 200
+
+    def _import_name(self) -> str | None:
+        """The upload's file name: a plain name with an audio extension."""
+        query = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+        name = (query.get("name") or [""])[0]
+        if (
+            not name
+            or len(name) > 200
+            or name in (".", "..")
+            or "/" in name
+            or "\\" in name
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+            or name.startswith(".")
+            or Path(name).suffix.lower() not in AUDIO_EXTENSIONS
+        ):
+            self._send_error(
+                400,
+                "invalid_name",
+                "Use a plain file name with an audio extension.",
+            )
+            return None
+        return name
+
+    def _local_import(self) -> int:
+        """One uploaded recording lands in the collection's downloads folder.
+
+        The file is written beside the library and registered in the catalog
+        in the same step, so it is playable the moment the reply arrives.
+        Identical content already in the library is never stored twice.
+        """
+        if self.command != "POST":
+            self._send_error(405, "method_not_allowed", "Use POST.", {"Allow": "POST"})
+            return 405
+        failed = self._local_guard()
+        if failed:
+            return failed
+        name = self._import_name()
+        if name is None:
+            return 400
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+            self._send_error(
+                400, "invalid_body", "Exactly one Content-Length is required; chunked bodies are unsupported."
+            )
+            return 400
+        if not re.fullmatch(r"[0-9]+", lengths[0]):
+            self._send_error(400, "invalid_body", "Invalid Content-Length.")
+            return 400
+        size = int(lengths[0])
+        if not 1 <= size <= MAX_IMPORT_BYTES:
+            self._send_error(
+                413,
+                "too_large",
+                f"Uploads are limited to {MAX_IMPORT_BYTES // (1024 * 1024)} MiB.",
+            )
+            return 413
+        catalog = self.server.local
+        inbox = catalog.root / "downloads"
+        target = inbox / name
+        temp = inbox / f".{name}.part"
+        try:
+            inbox.mkdir(parents=True, exist_ok=True)
+            received = 0
+            with temp.open("wb") as output:
+                while received < size:
+                    chunk = self.rfile.read(min(64 * 1024, size - received))
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    received += len(chunk)
+            if received != size:
+                temp.unlink(missing_ok=True)
+                self._send_error(400, "invalid_body", "The upload ended early.")
+                return 400
+            entry_id = track_id(temp, size)
+            existing = catalog.get(entry_id)
+            if existing is not None:
+                temp.unlink(missing_ok=True)
+                self._send_json(
+                    200,
+                    {"track": track_row(existing, self._request_base()), "existing": True},
+                )
+                return 200
+            if target.exists():
+                temp.unlink(missing_ok=True)
+                self._send_error(
+                    409,
+                    "name_in_use",
+                    "A different recording already uses that file name.",
+                )
+                return 409
+            os.replace(temp, target)
+            try:
+                entry, created = catalog.add_file(target)
+            except ValueError:
+                target.unlink(missing_ok=True)
+                self._send_error(
+                    400, "invalid_audio", "The uploaded file is not playable audio."
+                )
+                return 400
+            if not created:
+                target.unlink(missing_ok=True)
+            self._send_json(
+                200,
+                {"track": track_row(entry, self._request_base()), "existing": not created},
+            )
+            return 200
+        except OSError:
+            temp.unlink(missing_ok=True)
+            self._send_error(500, "import_failed", "The upload could not be stored.")
+            return 500
 
     def _audio(self, track_id: str) -> int:
         if self.command not in ("GET", "HEAD"):

@@ -8,6 +8,7 @@ mod home;
 mod icons;
 mod lastfm;
 mod library;
+mod store;
 mod lyrics;
 mod model;
 mod motion;
