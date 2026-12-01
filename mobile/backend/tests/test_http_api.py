@@ -61,6 +61,11 @@ class FakeCatalog:
     def all(self):
         return list(self.entries)
 
+    def get(self, track_id):
+        return next(
+            (entry for entry in self.entries if entry.id == track_id), None
+        )
+
     def search(self, query, limit=50):
         self.searches.append((query, limit))
         if self.error:

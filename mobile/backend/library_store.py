@@ -100,14 +100,15 @@ def track_metadata(value):
         artwork = text(artwork, 2048)
         try:
             url = urlsplit(artwork)
-            valid = (url.scheme == "https"
-                     and url.username is None and url.password is None and url.port is None
+            valid = (url.scheme in ("http", "https")
+                     and url.username is None and url.password is None
+                     and url.query == "" and url.fragment == ""
                      and url.path == f"/v1/tracks/{track_id}/artwork"
                      and not any(ch.isspace() for ch in artwork))
         except ValueError:
             valid = False
         if not valid:
-            raise invalid("Artwork must be this track's own HTTPS artwork URL.")
+            raise invalid("Artwork must be this track's own artwork URL.")
     return {"id": track_id, "source": "local", "title": text(value.get("title"), 300),
             "artist": text(value.get("artist"), 300), "album": text(value.get("album", ""), 300, True),
             "durationMs": duration, "artworkUrl": artwork}
@@ -425,6 +426,15 @@ class LibraryStore:
                     stored = None
                 current = local_track(stored)
                 if current is not None:
+                    if catalog is not None and artwork_base:
+                        # Covers are derived from the file, never frozen into
+                        # the stored row: the row may predate an artwork fix
+                        # or a re-rip, and minted URLs carry today's address.
+                        entry = catalog.get(current["id"])
+                        if entry is not None:
+                            current["artworkUrl"] = catalog_track(
+                                entry, artwork_base
+                            )["artworkUrl"]
                     entries.append({"id": item["id"], "track": current})
                     continue
                 matched = None
