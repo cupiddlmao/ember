@@ -2944,7 +2944,7 @@ impl AppUi {
         }
         self.playback_sync.begin_heartbeat(now);
         if !crate::playback_sync::configured() {
-            self.playback_sync.finish_heartbeat(false);
+            self.playback_sync.finish_heartbeat(false, Instant::now());
             self.update_devices_button();
             return;
         }
@@ -2982,7 +2982,7 @@ impl AppUi {
             }
             match result {
                 Ok(value) => {
-                    ui.playback_sync.finish_heartbeat(true);
+                    ui.playback_sync.finish_heartbeat(true, Instant::now());
                     if let Ok(heartbeat) = crate::playback_sync::parse_heartbeat(&value) {
                         let update = ui.playback_sync.observe_heartbeat(heartbeat);
                         if update.change == crate::playback_sync::ActiveChange::Lost {
@@ -3010,7 +3010,7 @@ impl AppUi {
                     ui.update_devices_button();
                 }
                 Err(_) => {
-                    ui.playback_sync.finish_heartbeat(false);
+                    ui.playback_sync.finish_heartbeat(false, Instant::now());
                     ui.update_devices_button();
                 }
             }
