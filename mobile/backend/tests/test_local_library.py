@@ -244,6 +244,30 @@ class LocalLibraryRoutes(unittest.TestCase):
         status, body, _ = self.request("/v1/local/tracks?q=autumn")
         self.assertEqual(json.loads(body)["count"], 1)
 
+    def test_minted_artwork_urls_are_absolute_and_fetchable(self):
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        import mutagen.flac
+
+        make_audio(self.root / "art.flac", title="Art", artist="A")
+        flac = mutagen.flac.FLAC(self.root / "art.flac")
+        picture = mutagen.flac.Picture()
+        picture.type = 3
+        picture.mime = "image/png"
+        picture.data = PNG_1PX
+        flac.add_picture(picture)
+        flac.save()
+        self.catalog.refresh()
+        status, body, _ = self.request("/v1/local/tracks")
+        self.assertEqual(status, 200)
+        row = json.loads(body)["tracks"][0]
+        # The minted URL must be fetchable as given: absolute, on the
+        # scheme the request actually arrived over.
+        self.assertEqual(
+            row["artworkUrl"],
+            f"http://127.0.0.1:{self.port}/v1/tracks/{row['id']}/artwork",
+        )
+
     def test_audio_streams_whole_and_by_range(self):
         if not HAVE_FFMPEG:
             self.skipTest("ffmpeg generates the test audio")

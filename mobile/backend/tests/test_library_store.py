@@ -17,6 +17,7 @@ from mobile.backend.library_store import (
     LibraryStore,
     _MIGRATIONS,
     backup_sqlite_databases,
+    track_metadata,
 )
 
 
@@ -44,6 +45,26 @@ class LibraryTests(unittest.TestCase):
 
     def edit(self, entries, revision=1, name="GG"):
         return {"requestId": uid(), "expectedRevision": revision, "name": name, "entries": entries}
+
+    def test_served_rows_carry_the_catalog_cover(self):
+        # Artwork is derived from the file, not frozen into the stored row:
+        # a row saved without art picks it up from the catalog, and minted
+        # URLs carry the address the client actually reached us on.
+        row = entry()
+        row["track"]["artworkUrl"] = None
+        self.assertEqual(self.create([row])[0], 201)
+        catalog = MappingCatalog([TrackEntry(
+            id="0123456789abcdef", title="Song", artist="Artist", album="Album",
+            track_no=1, duration_ms=1000, size=1, format="flac", has_art=True,
+            path="Artist/01 Song.flac",
+        )])
+        saved = self.store.get(self.id, catalog, "http://100.64.0.7:18080")
+        self.assertEqual(
+            saved["entries"][0]["track"]["artworkUrl"],
+            "http://100.64.0.7:18080/v1/tracks/0123456789abcdef/artwork",
+        )
+        # Without a base to mint with, the stored row is served as is.
+        self.assertIsNone(self.store.get(self.id)["entries"][0]["track"]["artworkUrl"])
 
     def test_duplicates_reorder_remove_and_restart(self):
         a, b = entry(), entry()
@@ -142,6 +163,23 @@ class LibraryTests(unittest.TestCase):
             db.execute("PRAGMA user_version=99")
         with self.assertRaises(RuntimeError):
             LibraryStore(backup_dir)
+
+
+class TrackRowValidation(unittest.TestCase):
+    def test_own_artwork_urls_are_accepted_over_plain_http(self):
+        row = {"id": "0123456789abcdef", "title": "Song", "artist": "Artist",
+               "album": "", "durationMs": 1000,
+               "artworkUrl": "http://100.64.0.7:18080/v1/tracks/0123456789abcdef/artwork"}
+        self.assertEqual(track_metadata(row)["artworkUrl"], row["artworkUrl"])
+        for artwork in (
+            "http://100.64.0.7:18080/v1/tracks/ffffffffffffffff/artwork",
+            "https://music.example/v1/tracks/0123456789abcdef/audio",
+            "https://music.example/v1/tracks/0123456789abcdef/artwork?x=1",
+            "file:///etc/passwd",
+        ):
+            with self.subTest(artwork=artwork):
+                with self.assertRaises(LibraryError):
+                    track_metadata({**row, "artworkUrl": artwork})
 
 
 class LegacyPlaylistCompatibilityTests(unittest.TestCase):
@@ -336,6 +374,11 @@ class MappingCatalog:
         if not isinstance(row, dict):
             return None
         return self.entries.get(row.get("title"))
+
+    def get(self, track_id):
+        return next(
+            (entry for entry in self.entries.values() if entry.id == track_id), None
+        )
 
 
 def legacy(track_id, title):
