@@ -262,6 +262,7 @@ fn activate(application: &gtk4::Application) {
         store_receipt: crate::store::StoreReceipt::default(),
         store_total: 0,
         store_current_label: String::new(),
+        store_fetch_intents: std::collections::VecDeque::new(),
         recommendations_seq: 0,
         recommendations_id: String::new(),
         nav_library: sidebar.library_button,
@@ -1626,6 +1627,9 @@ struct AppUi {
     store_receipt: crate::store::StoreReceipt,
     store_total: usize,
     store_current_label: String,
+    /// Intents waiting for their fetch-on-demand download, in click order.
+    /// The fetch worker runs one job at a time, so this lines up exactly.
+    store_fetch_intents: std::collections::VecDeque<crate::store::SuggestFetch>,
     recommendations_seq: u64,
     recommendations_id: String,
     nav_library: gtk4::Button,
@@ -1869,6 +1873,15 @@ impl AppUi {
                 }
                 self.store_run_next();
             }
+            JobKind::StoreFetch => {
+                let intent = self.store_fetch_intents.pop_front();
+                let result = match job.result {
+                    Ok(BridgePayload::StoreFetch(data)) => Ok(data),
+                    Err(error) => Err(error.message().to_owned()),
+                    Ok(_) => Err("The download did not return a result.".to_owned()),
+                };
+                self.store_fetch_result(result, intent);
+            }
             JobKind::Search if job.seq == self.search_seq => match job.result {
                 Ok(BridgePayload::Search(tracks)) => self.show_search_results(tracks),
                 Ok(_) => self.set_status("Search failed. Try again.", true),
@@ -1903,6 +1916,54 @@ impl AppUi {
             }
             _ => {}
         }
+    }
+
+    /// One fetch-on-demand download landed: go on with the click that asked
+    /// for it, then tell the person how it went.
+    fn store_fetch_result(
+        &mut self,
+        result: Result<crate::store::StoreFetchData, String>,
+        intent: Option<crate::store::SuggestFetch>,
+    ) {
+        let Some(intent) = intent else {
+            return;
+        };
+        let (matched, receipt) = match result {
+            Ok(data) => (data.matched, data.receipt),
+            Err(error) => {
+                self.set_status(&format!("Could not fetch {}: {}", intent.label, error), true);
+                return;
+            }
+        };
+        if !matched {
+            self.set_status(
+                &format!("{} is not in the music catalog.", intent.label),
+                true,
+            );
+            return;
+        }
+        if let Some(failure) = receipt.failed.first() {
+            self.set_status(&format!("{}: {}", intent.label, failure.message), true);
+            return;
+        }
+        let row = receipt.added.first().or(receipt.existing.first()).cloned();
+        match (intent.intent, row) {
+            (crate::store::SuggestIntent::Add(playlist), Some(track)) => {
+                crate::library::LibraryPane::request(
+                    &self.library,
+                    serde_json::json!({"operation": "add", "id": playlist, "track": track}),
+                );
+                self.set_status(&format!("Added {} to your playlist.", intent.label), false);
+            }
+            (crate::store::SuggestIntent::Play, Some(track)) => match track.playable() {
+                Ok(track) => self.start_playback(std::slice::from_ref(&track), 0),
+                Err(_) => self.set_status("This recording could not be played.", true),
+            },
+            _ => self.set_status("The download returned no recording.", true),
+        }
+        // The recording is part of the library now; show it.
+        crate::library::LibraryPane::invalidate_recommendations(&self.library);
+        crate::library::LibraryPane::request(&self.library, serde_json::json!({"operation": "refresh"}));
     }
 
     /// Drives the store download queue one item at a time.
@@ -4839,6 +4900,49 @@ fn install_callbacks(
                                     &ui.library,
                                     Err("Music bridge unavailable.".into()),
                                 ),
+                            }
+                        }
+                        Some("fetch") => {
+                            // Play or Add on a recommended recording the
+                            // library does not hold yet: fetch it on demand,
+                            // then go on with the click that asked for it.
+                            let title = command
+                                .get("title")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let artist = command
+                                .get("artist")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let label = format!("{} - {}", artist, title);
+                            let intent = command
+                                .get("playlist")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|id| crate::store::SuggestIntent::Add(id.to_owned()))
+                                .or_else(|| {
+                                    (command.get("play").and_then(serde_json::Value::as_bool)
+                                        == Some(true))
+                                    .then_some(crate::store::SuggestIntent::Play)
+                                });
+                            if let Some(intent) = intent {
+                                let submitted = ui
+                                    .bridge
+                                    .as_ref()
+                                    .map(|bridge| bridge.submit_store_fetch(&title, &artist));
+                                match submitted {
+                                    Some(Ok(_)) => {
+                                        ui.set_status(&format!("Fetching {}\u{2026}", label), false);
+                                        ui.store_fetch_intents.push_back(crate::store::SuggestFetch {
+                                            intent,
+                                            label,
+                                        });
+                                    }
+                                    _ => {
+                                        ui.set_status("Music bridge unavailable.", true);
+                                    }
+                                }
                             }
                         }
                         _ => {}

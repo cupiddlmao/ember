@@ -293,6 +293,42 @@ impl StoreReceipt {
     }
 }
 
+/// What to do with a recording once its fetch-on-demand download lands.
+pub enum SuggestIntent {
+    /// Append the downloaded recording to this playlist.
+    Add(String),
+    /// Play the downloaded recording right away.
+    Play,
+}
+
+/// One queued fetch-on-demand download: its intent and a name for messages.
+pub struct SuggestFetch {
+    pub intent: SuggestIntent,
+    /// "Artist - Title", for status messages.
+    pub label: String,
+}
+
+/// One suggested recording resolved to a catalog hit and downloaded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoreFetchData {
+    /// False when the catalog cannot produce the suggestion at all.
+    pub matched: bool,
+    pub receipt: StoreReceipt,
+}
+
+impl StoreFetchData {
+    pub fn parse(value: serde_json::Value) -> Result<Self, ()> {
+        let matched = value
+            .get("matched")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        Ok(Self {
+            matched,
+            receipt: StoreReceipt::parse(value)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +351,26 @@ mod tests {
         // the catalog named a foreign host.
         assert_eq!(data.hits[1].duration_ms, 0);
         assert!(data.hits[1].artwork_url.is_none());
+    }
+
+    #[test]
+    fn parses_fetch_receipts() {
+        let data = StoreFetchData::parse(json!({
+            "matched": true,
+            "added": [{"id": "0123456789abcdef", "title": "Awake", "artist": "Tycho",
+                        "album": "", "durationMs": 284000, "artworkUrl": null}],
+            "existing": [], "failed": []
+        }))
+        .expect("valid fetch receipt");
+        assert!(data.matched);
+        assert_eq!(data.receipt.added.len(), 1);
+        assert_eq!(data.receipt.added[0].title, "Awake");
+        // A catalog miss is not a failure: "matched" simply reports it.
+        let miss = StoreFetchData::parse(json!(
+            {"matched": false, "added": [], "existing": [], "failed": []}
+        ))
+        .expect("valid miss");
+        assert!(!miss.matched);
     }
 
     #[test]
