@@ -2820,6 +2820,35 @@ impl AppUi {
             .set_size_request(if compact { 280 } else { 380 }, -1);
     }
 
+    /// Puts the progress bar and clock on a known playhead without seeking.
+    /// Used right after a seek, where GStreamer's own position is briefly
+    /// unknown while the flush prerolls.
+    fn show_progress(&self, elapsed: u64, duration: u64) {
+        self.progress_time.set_text(&format!(
+            "{} / {}",
+            format_time(elapsed),
+            format_time(duration)
+        ));
+        let fraction = if duration > 0 {
+            elapsed as f64 / duration as f64
+        } else {
+            0.0
+        };
+        self.progress_suppress.set(true);
+        self.progress_scale.set_value(fraction * PROGRESS_MAX);
+        self.progress_suppress.set(false);
+        if let Some(fullscreen) = self.lyrics_fullscreen.as_ref() {
+            fullscreen.time_label.set_text(&format!(
+                "{} / {}",
+                format_time(elapsed),
+                format_time(duration)
+            ));
+        }
+        if let Some(mpris) = self.mpris.as_ref() {
+            mpris.position(elapsed);
+        }
+    }
+
     fn refresh_progress(&self) {
         // Mirroring another device: its playhead is the truth, ticking on
         // between heartbeat replies.
@@ -2873,38 +2902,15 @@ impl AppUi {
             .and_then(Player::duration_ms)
             .filter(|duration| *duration > 0)
             .unwrap_or(fallback_duration);
-        let elapsed = self
-            .player
-            .as_ref()
-            .and_then(Player::position_ms)
-            .unwrap_or(0)
-            .min(duration);
-        self.progress_time.set_text(&format!(
-            "{} / {}",
-            format_time(elapsed),
-            format_time(duration)
-        ));
-        let fraction = if duration > 0 {
-            elapsed as f64 / duration as f64
-        } else {
-            0.0
-        };
-        self.progress_suppress.set(true);
-        self.progress_scale.set_value(fraction * PROGRESS_MAX);
-        self.progress_suppress.set(false);
+        let elapsed = bar_elapsed(
+            self.player.as_ref().and_then(Player::position_ms),
+            self.progress_scale.value() / PROGRESS_MAX,
+            duration,
+        );
+        self.show_progress(elapsed, duration);
         self.progress_scale.set_sensitive(
             !self.closing && self.player.is_some() && self.playback.stream_loaded() && duration > 0,
         );
-        if let Some(fullscreen) = self.lyrics_fullscreen.as_ref() {
-            fullscreen.time_label.set_text(&format!(
-                "{} / {}",
-                format_time(elapsed),
-                format_time(duration)
-            ));
-        }
-        if let Some(mpris) = self.mpris.as_ref() {
-            mpris.position(elapsed);
-        }
     }
 
     fn tick_progress(&self) {
@@ -3310,10 +3316,18 @@ impl AppUi {
         };
         self.lastfm.break_continuity();
         match player.seek_to_ms(target) {
-            Ok(()) => self.tick_lyrics(),
-            Err(message) => self.set_status(&message, true),
+            Ok(()) => {
+                // Land the bar on the target. GStreamer reports no position
+                // while the seek prerolls, so refreshing here would snap the
+                // bar back to the start and look like the song restarted.
+                self.show_progress(target, duration);
+                self.tick_lyrics();
+            }
+            Err(message) => {
+                self.set_status(&message, true);
+                self.refresh_progress();
+            }
         }
-        self.refresh_progress();
     }
 
     fn navigate(&mut self, page: &str) {
@@ -3585,7 +3599,7 @@ impl AppUi {
                     mpris.seeked(target);
                 }
                 self.tick_lyrics();
-                self.refresh_progress();
+                self.show_progress(target, duration);
             }
             Err(message) => self.set_status(&message, true),
         }
@@ -5383,6 +5397,19 @@ fn seek_target(fraction: f64, duration_ms: u64) -> Option<u64> {
     Some(target.min(duration_ms.saturating_sub(100)))
 }
 
+/// The playhead to show on the progress bar.
+///
+/// GStreamer reports no position for a moment while a flush seek prerolls.
+/// Reading that as zero would drag the bar back to the start after every
+/// scrub and look like the whole song restarted, so an unknown position
+/// keeps the bar where it already is.
+fn bar_elapsed(position: Option<u64>, bar_fraction: f64, duration: u64) -> u64 {
+    match position {
+        Some(position) => position.min(duration),
+        None => (bar_fraction.clamp(0.0, 1.0) * duration as f64).round() as u64,
+    }
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -5493,6 +5520,18 @@ mod layout_tests {
         assert_eq!(seek_target(2.0, 200_000), Some(199_900));
         assert_eq!(seek_target(f64::NAN, 200_000), None);
         assert_eq!(seek_target(0.5, 0), None);
+    }
+
+    #[test]
+    fn an_unknown_position_keeps_the_bar_where_a_seek_left_it() {
+        // A flush seek makes GStreamer report no position for a moment. That
+        // must not look like the song restarted: the bar holds on the target.
+        assert_eq!(bar_elapsed(Some(15_000), 0.5, 30_000), 15_000);
+        assert_eq!(bar_elapsed(None, 0.5, 30_000), 15_000);
+        assert_eq!(bar_elapsed(None, 0.75, 30_000), 22_500);
+        assert_eq!(bar_elapsed(Some(0), 0.5, 30_000), 0);
+        assert_eq!(bar_elapsed(None, 0.0, 30_000), 0);
+        assert_eq!(bar_elapsed(Some(40_000), 0.0, 30_000), 30_000);
     }
 
     /// Renders the widget at its current style and returns one pixel, so a CSS
