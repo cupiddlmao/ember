@@ -38,6 +38,10 @@ class Settings:
     rate_limit_per_minute: int = 60
     # Peer addresses of reverse proxies whose X-Forwarded-For header is believed.
     trusted_proxies: frozenset = frozenset()
+    # The address clients reach this server on, for minting artwork URLs.
+    # Behind a reverse proxy the public address (including any path prefix)
+    # cannot be recovered from the request itself, so it is configured.
+    public_base: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -64,4 +68,5 @@ class Settings:
             trusted_proxies=frozenset(
                 item.strip() for item in os.environ.get("EMBER_TRUSTED_PROXIES", "").split(",") if item.strip()
             ),
+            public_base=os.environ.get("EMBER_PUBLIC_BASE", "").strip().rstrip("/"),
         )

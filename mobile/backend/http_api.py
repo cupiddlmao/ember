@@ -777,8 +777,23 @@ class ApiHandler(BaseHTTPRequestHandler):
         The Host header names the address the client already reached us on;
         the scheme is the one the request actually arrived over, so the
         minted URL is fetchable as given. A trusted reverse proxy may declare
-        the original scheme via X-Forwarded-Proto.
+        the original scheme via X-Forwarded-Proto. When the deployment sits
+        behind a proxy with a path prefix, the configured public base is
+        the only source of truth: no request header carries the prefix.
         """
+        configured = (self.server.settings.public_base or "").strip().rstrip("/")
+        if configured:
+            parsed = urlsplit(configured)
+            if (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+                and not parsed.query
+                and not parsed.fragment
+                and not any(ch.isspace() or not ch.isprintable() for ch in configured)
+            ):
+                return configured
         host = (self.headers.get("Host") or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9.\-]+(:[0-9]{1,5})?|\[[0-9a-fA-F:]+\](:[0-9]{1,5})?", host):
             host = "localhost"
