@@ -665,10 +665,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             tracks, seen_ids = [], set()
             for suggestion in candidates:
                 entry = self.server.local.match(suggestion) if self.server.local else None
-                if entry is None or entry.id in seen_ids:
-                    continue
-                seen_ids.add(entry.id)
-                tracks.append(track_row(entry, base))
+                if entry is None:
+                    # A suggestion the library does not hold yet still belongs
+                    # in the section: it travels as a remote row the desktop
+                    # can fetch on demand. It carries no recording id and a
+                    # source no playlist accepts, so it can never be stored
+                    # before it is downloaded.
+                    tracks.append({
+                        "id": "",
+                        "title": suggestion["title"],
+                        "artist": suggestion["artist"],
+                        "album": "",
+                        "durationMs": 0,
+                        "artworkUrl": None,
+                        "source": "remote",
+                    })
+                elif entry.id not in seen_ids:
+                    seen_ids.add(entry.id)
+                    tracks.append(track_row(entry, base))
                 if len(tracks) >= MAX_PLAYLIST_RECOMMENDATIONS:
                     break
         except LibraryError as error:

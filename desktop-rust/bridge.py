@@ -699,63 +699,99 @@ def store_item(value: object, index: int) -> dict:
     return row
 
 
+def _download_row(row: dict, server, key) -> dict:
+    """Rip one catalog item and upload its files; one receipt section."""
+    from library_client import Rejected, upload_file
+
+    label = f"{row['artist']} - {row['title']}"
+    added, existing, failed = [], [], []
+    staging = tempfile.mkdtemp(prefix="ember-store-")
+    try:
+        link = f"https://www.deezer.com/{row['kind']}/{row['id']}"
+        completed = subprocess.run(
+            [rip_binary(), "--folder", staging, "--no-progress", "--no-db", "url", link],
+            capture_output=True,
+            timeout=RIP_TIMEOUT,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError("streamrip could not download this item.")
+        files = sorted(
+            path for path in Path(staging).rglob("*")
+            if path.is_file() and not path.name.startswith(".")
+            and path.suffix.lower() in STORE_AUDIO_SUFFIXES
+        )
+        if not files:
+            return {
+                "added": added,
+                "existing": existing,
+                "failed": [{"item": label, "message": "The source had no file for this item."}],
+            }
+        for file in files:
+            try:
+                receipt = upload_file(server, key, file.name, file)
+            except Rejected as error:
+                failed.append({"item": label, "message": error.message or "The server refused this file."})
+                continue
+            except (RuntimeError, ValueError, OSError):
+                failed.append({"item": label, "message": "The file could not be sent to the library."})
+                continue
+            row_payload = receipt.get("track") if isinstance(receipt, dict) else None
+            if not isinstance(row_payload, dict):
+                failed.append({"item": label, "message": "The server returned an invalid receipt."})
+                continue
+            if isinstance(receipt, dict) and receipt.get("existing"):
+                existing.append(row_payload)
+            else:
+                added.append(row_payload)
+    except subprocess.TimeoutExpired:
+        failed.append({"item": label, "message": "The download timed out."})
+    except OSError:
+        failed.append({"item": label, "message": "streamrip is not available on this machine."})
+    except RuntimeError as error:
+        failed.append({"item": label, "message": str(error)})
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return {"added": added, "existing": existing, "failed": failed}
+
+
 def store_download(command: dict) -> dict:
     """Download items with streamrip and add them to the shared library."""
     items = command.get("items")
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_STORE_ITEMS:
         raise ValueError(f"Send 1-{MAX_STORE_ITEMS} songs or albums to download.")
     rows = [store_item(value, index + 1) for index, value in enumerate(items)]
-    from library_client import Rejected, connection, upload_file
+    from library_client import connection
 
-    rip = rip_binary()
     server, key = connection()
     added, existing, failed = [], [], []
     for row in rows:
-        label = f"{row['artist']} - {row['title']}"
-        staging = tempfile.mkdtemp(prefix="ember-store-")
-        try:
-            link = f"https://www.deezer.com/{row['kind']}/{row['id']}"
-            completed = subprocess.run(
-                [rip, "--folder", staging, "--no-progress", "--no-db", "url", link],
-                capture_output=True,
-                timeout=RIP_TIMEOUT,
-            )
-            if completed.returncode != 0:
-                raise RuntimeError("streamrip could not download this item.")
-            files = sorted(
-                path for path in Path(staging).rglob("*")
-                if path.is_file() and not path.name.startswith(".")
-                and path.suffix.lower() in STORE_AUDIO_SUFFIXES
-            )
-            if not files:
-                failed.append({"item": label, "message": "The source had no file for this item."})
-                continue
-            for file in files:
-                try:
-                    receipt = upload_file(server, key, file.name, file)
-                except Rejected as error:
-                    failed.append({"item": label, "message": error.message or "The server refused this file."})
-                    continue
-                except (RuntimeError, ValueError, OSError):
-                    failed.append({"item": label, "message": "The file could not be sent to the library."})
-                    continue
-                row_payload = receipt.get("track") if isinstance(receipt, dict) else None
-                if not isinstance(row_payload, dict):
-                    failed.append({"item": label, "message": "The server returned an invalid receipt."})
-                    continue
-                if isinstance(receipt, dict) and receipt.get("existing"):
-                    existing.append(row_payload)
-                else:
-                    added.append(row_payload)
-        except subprocess.TimeoutExpired:
-            failed.append({"item": label, "message": "The download timed out."})
-        except OSError:
-            failed.append({"item": label, "message": "streamrip is not available on this machine."})
-        except RuntimeError as error:
-            failed.append({"item": label, "message": str(error)})
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+        section = _download_row(row, server, key)
+        added.extend(section["added"])
+        existing.extend(section["existing"])
+        failed.extend(section["failed"])
     return {"added": added, "existing": existing, "failed": failed}
+
+
+def store_fetch(command: dict) -> dict:
+    """One suggestion resolved to its best catalog hit and downloaded.
+
+    The fetch-on-demand path behind Play and Add on a recommended song the
+    library does not hold yet. A song the catalog cannot produce reports
+    "matched": False instead of a failure, so the desktop can say so.
+    """
+    try:
+        title = text_value(command.get("title"), "recording title", 300)
+        artist = text_value(command.get("artist"), "recording artist", 300)
+    except ValueError as error:
+        raise ValueError(str(error)) from None
+    hit = store_best_hit({"title": title, "artist": artist})
+    if hit is None:
+        return {"matched": False, "added": [], "existing": [], "failed": []}
+    from library_client import connection
+
+    server, key = connection()
+    section = _download_row(store_item(hit, 1), server, key)
+    return {"matched": True, **section}
 
 
 def store_action(command: object, real_stdout) -> None:
@@ -782,6 +818,13 @@ def store_action(command: object, real_stdout) -> None:
     if operation == "match":
         try:
             payload = store_match(command)
+        except ValueError as error:
+            raise RequestError(str(error)) from None
+        emit(real_stdout, {"ok": True, "data": payload})
+        return
+    if operation == "fetch":
+        try:
+            payload = store_fetch(command)
         except ValueError as error:
             raise RequestError(str(error)) from None
         emit(real_stdout, {"ok": True, "data": payload})

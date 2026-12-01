@@ -659,6 +659,41 @@ class StoreBridgeTests(unittest.TestCase):
         # the artist matches.
         self.assertEqual(matches[0]["hit"]["id"], "3")
 
+    def test_fetch_downloads_the_best_hit_for_a_suggestion(self):
+        # Play and Add on a recommended song the library does not hold run
+        # this: resolve the best catalog hit, then download and upload it.
+        self.stub.existing = False
+        self.stub.search_rows = [
+            {"id": 3135556, "title": "Awake", "artist": {"name": "Tycho"}, "duration": 284},
+        ]
+        for _ in self.fake_rip(files={"01. Tycho - Awake.flac": "first bytes"}):
+            envelope = self.run_action({"op": "fetch", "title": "Awake", "artist": "Tycho"})
+        self.assertTrue(envelope["ok"])
+        data = envelope["data"]
+        self.assertTrue(data["matched"])
+        self.assertEqual(len(data["added"]), 1)
+        self.assertEqual(data["existing"], [])
+        self.assertEqual(data["failed"], [])
+
+    def test_fetch_reports_a_suggestion_the_catalog_does_not_have(self):
+        self.stub.search_rows = []
+        envelope = self.run_action({"op": "fetch", "title": "Sunset", "artist": "Lucki"})
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(
+            envelope["data"],
+            {"matched": False, "added": [], "existing": [], "failed": []},
+        )
+
+    def test_fetch_validates_its_inputs(self):
+        for command in (
+            {"op": "fetch", "title": None, "artist": "Band"},
+            {"op": "fetch", "title": "Song", "artist": ""},
+            {"op": "fetch", "title": "bad\x01title", "artist": "Band"},
+        ):
+            with self.subTest(command=command):
+                with self.assertRaises(RequestError):
+                    store_action(command, io.StringIO())
+
     def test_match_refuses_wrong_artists(self):
         # An ambiguous title with the wrong artist finds nothing rather than
         # downloading a stranger's song.
