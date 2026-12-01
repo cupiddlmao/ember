@@ -217,6 +217,24 @@ pub fn valid_artwork_url(value: &str) -> bool {
     track_route(path, "artwork", None)
 }
 
+/// A playlist's own cover picture: `.../v1/library/playlists/<id>/cover`.
+///
+/// The mtime version parameter the server mints is not part of the shape.
+pub fn valid_cover_url(value: &str) -> bool {
+    let value = value.split('?').next().unwrap_or_default();
+    let Some((_host, path)) = server_url(value) else {
+        return false;
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    let count = parts.len();
+    (count == 6 || (count == 7 && parts[1] == "ember"))
+        && parts[count - 1] == "cover"
+        && parts[count - 2].len() == 36
+        && parts[count - 3] == "playlists"
+        && parts[count - 4] == "library"
+        && parts[count - 5] == "v1"
+}
+
 fn valid_artwork_url_for(value: &str, id: &str) -> bool {
     let Some((_host, path)) = server_url(value) else {
         return false;
@@ -254,6 +272,23 @@ mod tests {
         let track = track().validate().expect("valid track");
         assert_eq!(track.artist_line(), "Tycho");
         assert_eq!(track.duration_text(), "4:44");
+    }
+
+    #[test]
+    fn validates_cover_urls_with_their_version_parameter() {
+        assert!(valid_cover_url(
+            "https://host/v1/library/playlists/01234567-89ab-cdef-0123-456789abcdef/cover"
+        ));
+        assert!(valid_cover_url(
+            "https://host/ember/v1/library/playlists/01234567-89ab-cdef-0123-456789abcdef/cover?v=17"
+        ));
+        assert!(!valid_cover_url(
+            "https://host/v1/library/playlists/01234567-89ab-cdef-0123-456789abcdef/artwork"
+        ));
+        assert!(!valid_cover_url(
+            "http://host/v1/library/playlists/01234567-89ab-cdef-0123-456789abcdef/cover"
+        ));
+        assert!(!valid_cover_url("https://host/v1/tracks/0123456789abcdef/artwork"));
     }
 
     #[test]

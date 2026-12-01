@@ -17,6 +17,7 @@ MAX_PLAYLISTS = 200
 MAX_PLAYLIST_IDS = 10000  # Includes deleted IDs, which must never be reused.
 MAX_ENTRIES = 5000
 MAX_RECEIPTS = 1000
+COVERS_DIR = "covers"
 TRACK_FIELDS = {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"}
 
 SCHEMA_VERSION = 2
@@ -357,18 +358,57 @@ class LibraryStore:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
-    def list(self):
+    def cover_path(self, playlist_id):
+        """The one canonical cover file for a playlist.
+
+        Covers live beside the playlist database so they are backed up and
+        restored with it, and a missing file is the only "no cover" state.
+        """
+        key = identifier(playlist_id)
+        return self.path.parent / COVERS_DIR / f"{key}.jpg"
+
+    def cover_url(self, playlist_id, base):
+        """The minted fetch URL for a playlist's cover, when it has one.
+
+        The file's mtime versions the URL: replacing a cover must not be
+        hidden by any client's image cache.
+        """
+        if not base or not self.has_cover(playlist_id):
+            return None
+        stamp = self.cover_path(playlist_id).stat().st_mtime_ns
+        return f"{base}/v1/library/playlists/{playlist_id}/cover?v={stamp}"
+
+    def has_cover(self, playlist_id):
+        return self.cover_path(playlist_id).is_file()
+
+    def set_cover(self, playlist_id, jpeg: bytes):
+        """Store one normalized cover JPEG, replacing any previous one."""
+        path = self.cover_path(playlist_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f"{path.name}.part")
+        with open(temp, "wb") as handle:
+            handle.write(jpeg)
+        os.replace(temp, path)
+
+    def remove_cover(self, playlist_id):
+        try:
+            self.cover_path(playlist_id).unlink()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def list(self, artwork_base=""):
         with closing(self._connect()) as db:
             rows = db.execute("""SELECT p.*, COUNT(e.id) AS track_count FROM playlists p
                 LEFT JOIN entries e ON e.playlist_id=p.id WHERE p.deleted=0
                 GROUP BY p.id ORDER BY p.updated_at DESC, p.id""").fetchall()
-        return {"playlists": [self._summary(row) for row in rows]}
+        return {"playlists": [self._summary(row, artwork_base) for row in rows]}
 
-    @staticmethod
-    def _summary(row):
+    def _summary(self, row, artwork_base=""):
         return {"id": row["id"], "name": row["name"], "revision": row["revision"],
                 "createdAt": row["created_at"], "updatedAt": row["updated_at"],
-                "trackCount": row["track_count"]}
+                "trackCount": row["track_count"],
+                "coverUrl": self.cover_url(row["id"], artwork_base)}
 
     def _compatibility_backup_once(self, playlist_id):
         """Keep a copy before the first compatibility rewrite in this process."""
@@ -471,7 +511,7 @@ class LibraryStore:
                     "track": unavailable_track(item["id"], stored),
                     "unavailable": True,
                 })
-            data = self._summary({**dict(row), "track_count": len(entries)})
+            data = self._summary({**dict(row), "track_count": len(entries)}, artwork_base)
             data["entries"] = entries
             return data
 
@@ -571,6 +611,9 @@ class LibraryStore:
                 rows.append((playlist_id, item["id"], index, raw, int(item.get("unavailable", False))))
             db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
             result = {"id": playlist_id, "revision": revision, "deleted": method == "DELETE"}
+            if method == "DELETE":
+                # The cover is the playlist's own; keep no orphan file behind.
+                self.remove_cover(playlist_id)
             status = 201 if method == "POST" else 200
             db.execute("INSERT INTO receipts(request_id,fingerprint,status,result) VALUES (?,?,?,?)",
                        (request_id, fingerprint, status, json.dumps(result)))
