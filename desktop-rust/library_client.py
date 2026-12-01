@@ -427,18 +427,28 @@ def lastfm(command):
 
 
 def valid_artwork(value, track_id):
-    """This track's own HTTPS artwork URL on the server, or nothing."""
+    """This track's own artwork URL on the server, or nothing.
+
+    The path shape is the boundary, not the transport or host: the server
+    mints its own ``/v1/tracks/<id>/artwork`` route over HTTPS or plain
+    HTTP on a private network, and may sit behind an ``/ember`` path
+    prefix. The bridge's and the desktop's Rust validators use the same
+    rule.
+    """
     if not isinstance(value, str) or len(value) > 2048 or any(
         character.isspace() or ord(character) < 32 for character in value
     ):
         return None
     parsed = urllib.parse.urlsplit(value)
+    route = f"/v1/tracks/{track_id}/artwork"
     if (
-        parsed.scheme != "https"
+        parsed.scheme not in ("https", "http")
+        or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port is not None
-        or parsed.path != f"/v1/tracks/{track_id}/artwork"
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in (route, "/ember" + route)
     ):
         return None
     return value
