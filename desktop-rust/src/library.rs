@@ -177,7 +177,9 @@ impl LibraryState {
             if track.source == "remote" {
                 // A not-yet-downloaded suggestion is metadata only: nothing
                 // can queue it until the desktop has fetched the recording.
-                // It names no id and carries bounded text only.
+                // It names no id and carries bounded text only. The one
+                // picture it may carry is the catalog's own cover, which the
+                // title and artist looked up there.
                 if !track.id.is_empty()
                     || track.title.trim().is_empty()
                     || track.artist.trim().is_empty()
@@ -185,7 +187,10 @@ impl LibraryState {
                     || track.artist.chars().count() > 300
                     || track.title.chars().any(char::is_control)
                     || track.artist.chars().any(char::is_control)
-                    || track.artwork_url.is_some()
+                    || track
+                        .artwork_url
+                        .as_deref()
+                        .is_some_and(|url| !crate::model::valid_catalog_artwork_url(url))
                 {
                     return Err("Invalid recommendations".into());
                 }
@@ -3931,6 +3936,13 @@ mod tests {
         let mut claims_artwork = state.clone();
         claims_artwork.recommendations[0].artwork_url = Some("https://evil.test/a.jpg".into());
         assert!(claims_artwork.validate().is_err());
+        // The catalog's own cover is the one picture a not-yet-downloaded
+        // suggestion may show.
+        let mut with_cover = state.clone();
+        with_cover.recommendations[0].artwork_url = Some(
+            "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg".into(),
+        );
+        assert!(with_cover.validate().is_ok());
         // Two suggestions of the same song under no id collide by name; two
         // different songs stand side by side.
         let mut twice = state.clone();

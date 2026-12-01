@@ -217,6 +217,21 @@ pub fn valid_artwork_url(value: &str) -> bool {
     track_route(path, "artwork", None)
 }
 
+/// The music catalog's own cover for a recording the library does not hold.
+///
+/// A suggestion the library has never downloaded has no artwork of its own.
+/// The catalog knows the picture the store shows for that song, on the
+/// catalog's own image host, and the suggestion borrows it.
+pub fn valid_catalog_artwork_url(value: &str) -> bool {
+    // The catalog's images come from both image hosts: older answers name
+    // the e-cdns one, current answers the cdn one.
+    const CATALOG_ARTWORK_HOSTS: [&str; 2] = ["e-cdns-images.dzcdn.net", "cdn-images.dzcdn.net"];
+    let Some((host, path)) = server_url(value) else {
+        return false;
+    };
+    CATALOG_ARTWORK_HOSTS.contains(&host) && path.starts_with('/')
+}
+
 /// A playlist's own cover picture: `.../v1/library/playlists/<id>/cover`.
 ///
 /// The mtime version parameter the server mints is not part of the shape.
@@ -289,6 +304,28 @@ mod tests {
             "http://host/v1/library/playlists/01234567-89ab-cdef-0123-456789abcdef/cover"
         ));
         assert!(!valid_cover_url("https://host/v1/tracks/0123456789abcdef/artwork"));
+    }
+
+    #[test]
+    fn validates_catalog_cover_urls_for_suggestions_the_library_lacks() {
+        // A suggestion the library does not hold shows the catalog's cover:
+        // its own image host, over HTTPS, and nothing else.
+        assert!(valid_catalog_artwork_url(
+            "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg"
+        ));
+        assert!(valid_catalog_artwork_url(
+            "https://cdn-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg"
+        ));
+        for bad in [
+            "http://e-cdns-images.dzcdn.net/images/cover/abc/250x250.jpg",
+            "https://evil.test/images/cover/abc/250x250.jpg",
+            "https://user@e-cdns-images.dzcdn.net/images/cover/abc/250x250.jpg",
+            "https://e-cdns-images.dzcdn.net.evil.test/cover.jpg",
+            "https://e-cdns-images.dzcdn.net/cover.jpg?x=1",
+            "not a url",
+        ] {
+            assert!(!valid_catalog_artwork_url(bad), "{bad} must not pass");
+        }
     }
 
     #[test]

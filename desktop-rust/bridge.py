@@ -9,6 +9,7 @@ URLs, access keys or raw subprocess diagnostics.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import fcntl
 import json
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
@@ -33,7 +35,16 @@ MAX_LYRIC_LINES = 800
 MAX_LYRIC_TEXT_CHARS = 500
 MAX_LYRIC_TIMESTAMP_MS = 24 * 60 * 60 * 1000
 MAX_ARTWORK_URL_CHARS = 2048
+# How long the section waits for catalog covers, and how many lookups run
+# at once. The covers are worth a moment, but not a stall: a song the
+# catalog cannot answer for keeps its placeholder.
+CATALOG_COVER_SECONDS = 6
+CATALOG_COVER_WORKERS = 6
 DEEZER_COVER_HOST = "e-cdns-images.dzcdn.net"
+# The catalog's images come from both image hosts: older answers name the
+# e-cdns one, current answers the cdn one. A cover on any other host is
+# never shown.
+DEEZER_COVER_HOSTS = {DEEZER_COVER_HOST, "cdn-images.dzcdn.net"}
 # Deezer's public catalog API answers search without any account.
 DEEZER_API = "https://api.deezer.com"
 MAX_STORE_HITS = 25
@@ -484,7 +495,7 @@ def store_artwork(value: object) -> str | None:
     parsed = urlsplit(value)
     if (
         parsed.scheme != "https"
-        or parsed.hostname != DEEZER_COVER_HOST
+        or parsed.hostname not in DEEZER_COVER_HOSTS
         or parsed.username is not None
         or parsed.password is not None
         or parsed.port is not None
@@ -754,6 +765,82 @@ def _download_row(row: dict, server, key) -> dict:
     return {"added": added, "existing": existing, "failed": failed}
 
 
+def _suggestion_cover(row: dict) -> str | None:
+    """The catalog's cover for one suggestion, or nothing.
+
+    The cover is the one the store shows for that song and the one the
+    download will bring, so the suggestion looks like the recording it
+    names instead of a placeholder.
+    """
+    try:
+        hit = store_best_hit({"title": str(row["title"]), "artist": str(row["artist"])})
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if not isinstance(hit, dict):
+        return None
+    cover = hit.get("artworkUrl")
+    return cover if isinstance(cover, str) and cover else None
+
+
+def suggestion_covers(rows) -> None:
+    """Give suggestions the library does not hold the catalog's cover.
+
+    A suggestion names a recording nobody owns here, so it has no artwork
+    of its own and the section shows an empty circle. The music catalog
+    knows every song's cover, so the row borrows that picture. The lookups
+    run together and stop at a deadline: a song the catalog cannot answer
+    for keeps its placeholder rather than holding up the section.
+    """
+    if not isinstance(rows, list):
+        return
+    wanted = [
+        index
+        for index, row in enumerate(rows)
+        if isinstance(row, dict)
+        and not row.get("id")
+        and row.get("title")
+        and row.get("artist")
+    ]
+    if not wanted:
+        return
+    covers = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=CATALOG_COVER_WORKERS)
+    try:
+        futures = {pool.submit(_suggestion_cover, rows[index]): index for index in wanted}
+        deadline = time.monotonic() + CATALOG_COVER_SECONDS
+        for future in concurrent.futures.as_completed(
+            futures, timeout=max(0.1, deadline - time.monotonic())
+        ):
+            index = futures[future]
+            try:
+                cover = future.result()
+            except Exception:
+                cover = None
+            if cover:
+                covers[index] = cover
+    except concurrent.futures.TimeoutError:
+        # The deadline passed: keep the covers that arrived and leave the
+        # rest without one.
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    for index, cover in covers.items():
+        rows[index]["artworkUrl"] = cover
+
+
+def _install_cover_lookup() -> None:
+    """Let the client name the cover of a suggestion the library lacks.
+
+    The music catalog lives here, next to the client that fetches the
+    suggestions, so the client asks this module for the pictures.
+    """
+    try:
+        import library_client
+    except ImportError:
+        return
+    library_client.cover_lookup = suggestion_covers
+
+
 def store_download(command: dict) -> dict:
     """Download items with streamrip and add them to the shared library."""
     items = command.get("items")
@@ -833,6 +920,7 @@ def store_action(command: object, real_stdout) -> None:
 
 
 def run(real_stdout) -> None:
+    _install_cover_lookup()
     request = read_request()
     action = request.get("action")
     if action not in {"search", "resolve", "lyrics", "cache", "clear_cache", "library", "lastfm", "csv_import", "store"}:
