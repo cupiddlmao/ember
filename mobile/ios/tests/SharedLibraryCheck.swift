@@ -143,6 +143,17 @@ struct SharedLibraryCheck {
         let encodedEntries = try JSONSerialization.jsonObject(with: JSONEncoder().encode(entries))
         let summary: [String: Any] = ["id": command.playlistID, "name": "GG", "revision": 1,
             "createdAt": "2026-11-06T00:00:00+00:00", "updatedAt": "2026-11-06T00:00:00+00:00", "trackCount": 2]
+        // A playlist row carries its own cover when the server mints one,
+        // and stays decodable without the field.
+        let covered = summary.merging([
+            "coverUrl": "https://host/v1/library/playlists/01234567-89ab-cdef-0123-456789abcdef/cover?v=17",
+        ]) { _, new in new }
+        let coveredRow = try JSONDecoder().decode(
+            SharedPlaylist.self, from: try JSONSerialization.data(withJSONObject: covered))
+        assert(coveredRow.coverUrl != nil)
+        let bareRow = try JSONDecoder().decode(
+            SharedPlaylist.self, from: try JSONSerialization.data(withJSONObject: summary))
+        assert(bareRow.coverUrl == nil)
         script.enqueue(201, ["id": command.playlistID, "revision": 1, "deleted": false])
         script.enqueue(200, ["playlists": [summary]])
         script.enqueue(200, summary.merging(["entries": encodedEntries]) { _, new in new })

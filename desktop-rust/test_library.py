@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -46,6 +47,31 @@ class LibraryTests(unittest.TestCase):
                 with self.assertRaises(client.LastFMError) as error:
                     client.lastfm({"operation": "scrobble"})
                 self.assertEqual(error.exception.code, code)
+
+    # A 1x1 RGBA PNG: enough for ffmpeg to decode and normalize.
+    PNG = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+    )
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_cover_operations_upload_and_remove_a_playlist_picture(self):
+        playlist = self.create("Covers")
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
+            handle.write(self.PNG)
+        self.addCleanup(os.unlink, handle.name)
+        state = self.call("cover", id=playlist["id"], file=handle.name)
+        row = next(p for p in state["playlists"] if p["id"] == playlist["id"])
+        self.assertIn(
+            f"/v1/library/playlists/{playlist['id']}/cover?v=", row["coverUrl"]
+        )
+        self.assertIsNotNone(state["detail"]["coverUrl"])
+        state = self.call("remove-cover", id=playlist["id"])
+        row = next(p for p in state["playlists"] if p["id"] == playlist["id"])
+        self.assertIsNone(row["coverUrl"])
+        self.assertIsNone(state["detail"]["coverUrl"])
+        broken = self.call("cover", id=playlist["id"], file="")
+        self.assertIn("Choose a cover image", broken["error"])
 
     def test_multiple_playlists_duplicate_occurrences_edit_and_delete(self):
         first = self.create(); self.create("Second")

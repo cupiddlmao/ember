@@ -279,7 +279,7 @@ final class SharedLibraryModel: ObservableObject {
             playlist = SharedPlaylist(id: playlist.id, name: playlist.name,
                 revision: receipt.revision, createdAt: playlist.createdAt,
                 updatedAt: playlist.updatedAt, trackCount: playlist.trackCount,
-                entries: playlist.entries)
+                entries: playlist.entries, coverUrl: playlist.coverUrl)
             upsertSummary(playlist)
             details[mutation.playlistID] = playlist
         }
@@ -294,7 +294,7 @@ final class SharedLibraryModel: ObservableObject {
             // edits on that so their expectedRevision matches after the create.
             let playlist = SharedPlaylist(id: id, name: name, revision: 1,
                 createdAt: nowString(), updatedAt: nowString(),
-                trackCount: entries.count, entries: entries)
+                trackCount: entries.count, entries: entries, coverUrl: nil)
             playlists.append(playlist)
             details[id] = playlist
         case .update:
@@ -304,7 +304,8 @@ final class SharedLibraryModel: ObservableObject {
             let updated = SharedPlaylist(id: playlist.id,
                 name: mutation.body.name ?? playlist.name,
                 revision: playlist.revision + 1, createdAt: playlist.createdAt,
-                updatedAt: nowString(), trackCount: entries.count, entries: entries)
+                updatedAt: nowString(), trackCount: entries.count, entries: entries,
+                coverUrl: playlist.coverUrl)
             upsertSummary(updated)
             details[mutation.playlistID] = updated
         case .delete:
@@ -317,11 +318,13 @@ final class SharedLibraryModel: ObservableObject {
         if let index = playlists.firstIndex(where: { $0.id == playlist.id }) {
             playlists[index] = SharedPlaylist(id: playlist.id, name: playlist.name,
                 revision: playlist.revision, createdAt: playlist.createdAt,
-                updatedAt: playlist.updatedAt, trackCount: playlist.trackCount, entries: nil)
+                updatedAt: playlist.updatedAt, trackCount: playlist.trackCount,
+                entries: nil, coverUrl: playlist.coverUrl)
         } else {
             playlists.append(SharedPlaylist(id: playlist.id, name: playlist.name,
                 revision: playlist.revision, createdAt: playlist.createdAt,
-                updatedAt: playlist.updatedAt, trackCount: playlist.trackCount, entries: nil))
+                updatedAt: playlist.updatedAt, trackCount: playlist.trackCount,
+                entries: nil, coverUrl: playlist.coverUrl))
         }
     }
 
