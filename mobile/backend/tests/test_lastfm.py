@@ -309,5 +309,122 @@ class LastFMTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
+    def test_http_403_revoked_session_and_pro_required_are_parsed(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from urllib.parse import parse_qs
+
+        def upstream(request, timeout):
+            method = parse_qs(request.data.decode())["method"][0]
+            if method == "auth.getToken":
+                return BytesIO(json.dumps({"token": "test-token"}).encode())
+            if method == "auth.getSession":
+                return BytesIO(json.dumps({"session": {"key": "test-session", "name": "test-user"}}).encode())
+            if method == "user.getInfo":
+                raise HTTPError(request.full_url, 403, "Forbidden", {}, BytesIO(json.dumps({"error": 9}).encode()))
+            if method == "track.getSimilar":
+                raise HTTPError(
+                    request.full_url,
+                    403,
+                    "Forbidden",
+                    {},
+                    BytesIO(json.dumps({"error": 33, "message": "Pro Required"}).encode()),
+                )
+            return BytesIO(b"{}")
+
+        with patch.object(threading.Thread, "start"):
+            service = LastFM(self.settings)
+        with patch("mobile.backend.lastfm_service.urlopen", upstream):
+            service.handle({"action": "connect"})
+            service.handle({"action": "finish"})
+            status = service.handle({"action": "status"})
+            self.assertFalse(status["connected"])
+            with self.assertRaises(LibraryError) as err:
+                service._call("track.getSimilar", track="Song", artist="Artist")
+            self.assertEqual(err.exception.code, "lastfm_pro_required")
+
+    def test_pro_required_falls_back_to_deezer_radio_and_related_artists(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        lastfm_calls = []
+        catalog_calls = []
+
+        def upstream(request, timeout):
+            if request.full_url.startswith("https://ws.audioscrobbler.com/"):
+                lastfm_calls.append(request.full_url)
+                raise HTTPError(
+                    request.full_url,
+                    403,
+                    "Forbidden",
+                    {},
+                    BytesIO(json.dumps({"error": 33, "message": "Pro Required"}).encode()),
+                )
+            catalog_calls.append(request.full_url)
+            if "/search?" in request.full_url:
+                return BytesIO(
+                    json.dumps({
+                        "data": [
+                            {"title": "Seed", "artist": {"id": 42, "name": "Artist"}},
+                        ]
+                    }).encode()
+                )
+            if "/artist/42/radio" in request.full_url:
+                return BytesIO(
+                    json.dumps({
+                        "data": [
+                            {"title": "Seed", "artist": {"name": "Artist"}},
+                            {"title": "Next Song", "artist": {"name": "Related"}},
+                            {"title": "Next Song", "artist": {"name": "Related"}},
+                        ]
+                    }).encode()
+                )
+            return BytesIO(json.dumps({"data": []}).encode())
+
+        with patch.object(threading.Thread, "start"):
+            service = LastFM(self.settings)
+        with patch("mobile.backend.lastfm_service.urlopen", upstream):
+            first = service.recommendations({"title": "Seed", "artist": "Artist"})
+            second = service.recommendations({"title": "Another", "artist": "Artist"})
+
+        self.assertEqual(first, [{"title": "Next Song", "artist": "Related"}])
+        self.assertEqual(
+            second,
+            [{"title": "Seed", "artist": "Artist"}, {"title": "Next Song", "artist": "Related"}],
+        )
+        # Second call stays within the Pro-required cooldown instead of repeating doomed Last.fm calls.
+        self.assertEqual(len(lastfm_calls), 1)
+        self.assertTrue(any("/artist/42/radio" in url for url in catalog_calls))
+
+    def test_deezer_fallback_uses_related_artists_and_handles_missing_artist(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        def upstream(request, timeout):
+            if request.full_url.startswith("https://ws.audioscrobbler.com/"):
+                raise HTTPError(request.full_url, 403, "Forbidden", {}, BytesIO(b'{"error": 33}'))
+            if "/search?" in request.full_url:
+                return BytesIO(b'{"data": []}')
+            if "/search/artist?" in request.full_url:
+                if "Unknown" in request.full_url:
+                    return BytesIO(b'{"data": []}')
+                return BytesIO(json.dumps({"data": [{"id": 7, "name": "Artist"}]}).encode())
+            if "/artist/7/radio" in request.full_url:
+                return BytesIO(b'{"data": []}')
+            if "/artist/7/related" in request.full_url:
+                return BytesIO(json.dumps({"data": [{"id": 99, "name": "Peer"}]}).encode())
+            if "/artist/99/top" in request.full_url:
+                return BytesIO(json.dumps({"data": [{"title": "Peer Hit", "artist": {"name": "Peer"}}]}).encode())
+            return BytesIO(b'{"data": []}')
+
+        with patch.object(threading.Thread, "start"):
+            service = LastFM(self.settings)
+        with patch("mobile.backend.lastfm_service.urlopen", upstream):
+            self.assertEqual(
+                service.recommendations({"title": "Seed", "artist": "Artist"}),
+                [{"title": "Peer Hit", "artist": "Peer"}],
+            )
+            self.assertEqual(service.recommendations({"title": "Seed", "artist": "Unknown"}), [])
+
 
 if __name__ == "__main__": unittest.main()
