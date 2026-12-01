@@ -18,7 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog, track_id
+from .library_catalog import (
+    AUDIO_EXTENSIONS,
+    LibraryCatalog,
+    first_tag,
+    read_tags,
+    track_id,
+)
 from .cover_image import MAX_COVER_BYTES as MAX_COVER_BYTES
 from .cover_image import normalize as normalize_cover
 from .replaygain import SIDECAR_NAME, measure_row
@@ -979,6 +985,27 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
         return 200
 
+    def _same_recording(self, uploaded, held) -> bool:
+        """Whether an upload is the recording a stored file already holds.
+
+        The collection names its files "01. Artist - Title", so the same name
+        means the same recording unless the audio says otherwise. Tags decide:
+        a file with no usable tags is trusted by its name alone.
+        """
+        tags, _, _ = read_tags(uploaded)
+        # Tag values come as a list for some formats, so take the first.
+        title = first_tag(tags, "title").casefold()
+        artist = first_tag(tags, "artist").casefold()
+        if not title and not artist:
+            return True
+        held_title = held.title.strip().casefold()
+        held_artist = held.artist.strip().casefold()
+        if title and title != held_title:
+            return False
+        if artist and artist != held_artist:
+            return False
+        return True
+
     def _measure_gain(self, catalog, entry):
         """Fills in one recording's loudness, best effort.
 
@@ -1077,6 +1104,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                 )
                 return 200
             if target.exists():
+                # The name is taken. When the file that holds it is the same
+                # recording, this is a repeated download of a song the
+                # library already has: answer with what is already stored
+                # instead of refusing, so fetching a suggestion twice is
+                # harmless.
+                held = catalog.entry_for_path(str(target.relative_to(catalog.root)))
+                if held is not None and self._same_recording(temp, held):
+                    temp.unlink(missing_ok=True)
+                    if held.gain_db is None:
+                        held = self._measure_gain(catalog, held)
+                    self._send_json(
+                        200,
+                        {"track": track_row(held, self._request_base()), "existing": True},
+                    )
+                    return 200
                 temp.unlink(missing_ok=True)
                 self._send_error(
                     409,

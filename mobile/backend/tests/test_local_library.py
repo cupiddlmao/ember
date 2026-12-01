@@ -490,9 +490,9 @@ class ImportRoutes(unittest.TestCase):
         finally:
             connection.close()
 
-    def audio_bytes(self, name="track.flac", title="Song", artist="Artist"):
+    def audio_bytes(self, name="track.flac", title="Song", artist="Artist", seconds=1):
         source = self.root / name
-        make_audio(source, title=title, artist=artist, album="Album", seconds=1)
+        make_audio(source, title=title, artist=artist, album="Album", seconds=seconds)
         data = source.read_bytes()
         source.unlink()
         return data
@@ -596,6 +596,28 @@ class ImportRoutes(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn(b"name_in_use", body)
         self.assertEqual(self.catalog.all()[0].title, "First")
+
+    def test_downloading_the_same_recording_again_answers_with_the_stored_one(self):
+        # A store download is not byte-for-byte reproducible: the audio
+        # carries a timestamp, so the same song arrives as different content.
+        # The name is how this collection names a recording, so the second
+        # copy answers with the recording already held instead of refusing:
+        # fetching a suggestion twice stays harmless.
+        status, body = self.upload("Again.flac", self.audio_bytes(title="Again"))
+        self.assertEqual(status, 200, body)
+        held = json.loads(body)["track"]
+        status, body = self.upload(
+            "Again.flac", self.audio_bytes(title="Again", seconds=2)
+        )
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertTrue(payload["existing"])
+        self.assertEqual(payload["track"]["id"], held["id"])
+        # One recording in the library, one file on disk.
+        self.assertEqual(len(self.catalog.all()), 1)
+        self.assertEqual(
+            [p.name for p in (self.root / "downloads").iterdir()], ["Again.flac"]
+        )
 
     def test_add_file_refuses_junk_and_paths_outside_the_root(self):
         downloads = self.root / "downloads"
