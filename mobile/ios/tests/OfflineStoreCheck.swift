@@ -31,7 +31,8 @@ struct OfflineStoreCheck {
             createdAt: "2026-01-01T00:00:00Z",
             updatedAt: "2026-01-01T00:00:00Z",
             trackCount: 2,
-            entries: [track("d0d0d0d0d0d0d0d0"), track("aaaaaaaaaaaaaaaa")]
+            entries: [track("d0d0d0d0d0d0d0d0"), track("aaaaaaaaaaaaaaaa")],
+            coverUrl: nil
         )
 
         // A download against an unreachable server creates the manifest and
@@ -67,7 +68,8 @@ struct OfflineStoreCheck {
         let changed = SharedPlaylist(
             id: playlist.id, name: "Test", revision: 4,
             createdAt: playlist.createdAt, updatedAt: playlist.updatedAt, trackCount: 2,
-            entries: [track("d0d0d0d0d0d0d0d0"), track("bbbbbbbbbbbbbbbb")]
+            entries: [track("d0d0d0d0d0d0d0d0"), track("bbbbbbbbbbbbbbbb")],
+            coverUrl: nil
         )
         try store.updateManifest(for: changed)
         let updated = store.state(for: playlist.id)
@@ -81,7 +83,8 @@ struct OfflineStoreCheck {
         let empty = SharedPlaylist(
             id: playlist.id, name: "Test", revision: 5,
             createdAt: playlist.createdAt, updatedAt: playlist.updatedAt, trackCount: 0,
-            entries: nil
+            entries: nil,
+            coverUrl: nil
         )
         try store.updateManifest(for: empty)
         assert(store.state(for: playlist.id)?.trackIDs == ["d0d0d0d0d0d0d0d0", "bbbbbbbbbbbbbbbb"],
@@ -103,7 +106,8 @@ struct OfflineStoreCheck {
             id: "ffffffff-0000-4ccc-8ddd-11111111111111111",
             name: "Second", revision: 1,
             createdAt: playlist.createdAt, updatedAt: playlist.updatedAt, trackCount: 1,
-            entries: [track("d0d0d0d0d0d0d0d0")]
+            entries: [track("d0d0d0d0d0d0d0d0")],
+            coverUrl: nil
         )
         await store.download(playlist: second, api: unreachable)
         assert(store.state(for: second.id)?.trackIDs == ["d0d0d0d0d0d0d0d0"])
