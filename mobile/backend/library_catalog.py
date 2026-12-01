@@ -169,6 +169,11 @@ def _first(tags, key: str) -> str:
     return str(values).strip() if values else ""
 
 
+def first_tag(tags, key: str) -> str:
+    """One tag value as text; some formats hand them back as a list."""
+    return _first(tags, key)
+
+
 def _track_number(raw: str) -> int | None:
     match = re.match(r"\s*(\d+)", raw or "")
     return int(match.group(1)) if match else None
@@ -428,6 +433,18 @@ class LibraryCatalog:
     def get(self, track_id_: str) -> TrackEntry | None:
         with self._lock:
             return self._tracks.get(track_id_)
+
+    def entry_for_path(self, relative: str) -> TrackEntry | None:
+        """The entry that owns one file, looked up by its path in the root.
+
+        The upload path needs it when a file name is already taken: the
+        recording that owns that name is the one a repeated download means.
+        """
+        with self._lock:
+            for entry in self._tracks.values():
+                if entry.path == relative:
+                    return entry
+        return None
 
     def search(self, query: str, limit: int = 50) -> list[TrackEntry]:
         needle = query.strip().lower()
