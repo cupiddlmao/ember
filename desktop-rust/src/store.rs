@@ -14,8 +14,9 @@ const MAX_MESSAGE: usize = 240;
 const MAX_URL: usize = 2048;
 const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The only image host a store hit may name.
-pub const COVER_HOST: &str = "e-cdns-images.dzcdn.net";
+/// The only image hosts a store hit may name. The catalog's images come
+/// from both: older answers name the e-cdns one, current answers the cdn one.
+pub const COVER_HOSTS: [&str; 2] = ["e-cdns-images.dzcdn.net", "cdn-images.dzcdn.net"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StoreKind {
@@ -112,7 +113,7 @@ fn cover_url(value: &Option<String>) -> Result<Option<String>, ()> {
         return Err(());
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') || !authority.eq_ignore_ascii_case(COVER_HOST) {
+    if authority.contains('@') || !COVER_HOSTS.iter().any(|host| authority.eq_ignore_ascii_case(host)) {
         return Err(());
     }
     Ok(Some(value.clone()))
@@ -442,6 +443,26 @@ mod tests {
         ))
         .expect("valid miss");
         assert!(!miss.matched);
+    }
+
+    #[test]
+    fn catalog_covers_on_both_image_hosts_parse() {
+        // The catalog names both image hosts: older answers the e-cdns one,
+        // current answers the cdn one. A hit from either host keeps its
+        // cover; a hit must never fail the whole search result over which
+        // of the catalog's own hosts served the picture.
+        for host in ["e-cdns-images.dzcdn.net", "cdn-images.dzcdn.net"] {
+            let cover = format!(
+                "https://{host}/images/cover/fce954dac566cb454df6d8d3b94f37ba/250x250-000000-80-0-0.jpg"
+            );
+            let parsed = StoreSearchData::parse(json!({"hits": [{
+                "id": "2348877875", "kind": "track", "title": "No Bap",
+                "artist": "LUCKI", "album": "", "durationMs": 120000,
+                "artworkUrl": cover,
+            }]}))
+            .expect("a catalog cover parses");
+            assert_eq!(parsed.hits[0].artwork_url.as_deref(), Some(cover.as_str()));
+        }
     }
 
     #[test]
