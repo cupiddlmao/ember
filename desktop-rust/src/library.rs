@@ -85,6 +85,8 @@ pub struct Playlist {
     #[serde(rename = "trackCount")]
     pub track_count: usize,
     pub entries: Option<Vec<Entry>>,
+    #[serde(rename = "coverUrl", default)]
+    pub cover_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -307,6 +309,24 @@ pub const COVER_PALETTES: usize = 6;
 /// A playlist without artwork gets a duotone tile instead of a flat grey box,
 /// and the same name must always land on the same palette: a card that changed
 /// colour between renders would read as a bug rather than as a fallback.
+/// The cover a playlist shows: its own chosen picture, else the collage
+/// of the recordings it holds.
+fn playlist_cover_urls(playlist: &Playlist, entries: &[Entry]) -> Vec<String> {
+    match &playlist.cover_url {
+        Some(url) => vec![url.clone()],
+        None => cover_urls(entries),
+    }
+}
+
+/// The remembered collage for a playlist, else its own cover. Playlists
+/// never opened this session carry only the latter from their row.
+fn playlist_cover(playlist: &Playlist, known: &HashMap<String, Vec<String>>) -> Vec<String> {
+    match known.get(&playlist.id) {
+        Some(urls) if !urls.is_empty() => urls.clone(),
+        _ => playlist.cover_url.iter().cloned().collect(),
+    }
+}
+
 pub fn cover_palette(name: &str) -> usize {
     let folded = name.trim().to_lowercase();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -873,7 +893,7 @@ fn home_playlist_hero(
     let hero = gtk4::Box::new(gtk4::Orientation::Horizontal, 18);
     hero.add_css_class("home-hero");
     hero.append(&fixed_cover(
-        &cover_urls(entries),
+        &playlist_cover_urls(detail, entries),
         &detail.name,
         160,
         true,
@@ -951,7 +971,7 @@ fn sidebar_playlist_row(
     }
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     row.append(&row_cover(
-        covers.get(&playlist.id).map(Vec::as_slice).unwrap_or_default(),
+        &playlist_cover(playlist, covers),
         &playlist.name,
         loader,
     ));
@@ -1811,7 +1831,7 @@ impl LibraryPane {
         let selected_cover = detail.as_ref().map(|detail| {
             (
                 detail.id.clone(),
-                cover_urls(detail.entries.as_deref().unwrap_or_default()),
+                playlist_cover_urls(detail, detail.entries.as_deref().unwrap_or_default()),
             )
         });
         Self::render_sidebar(&mut p, selected.as_deref(), selected_cover);
@@ -1876,7 +1896,7 @@ impl LibraryPane {
             self.home_hero.append(&home_invitation(&self.tx));
         }
         let selected_covers = detail
-            .map(|detail| cover_urls(detail.entries.as_deref().unwrap_or_default()));
+            .map(|detail| playlist_cover_urls(detail, detail.entries.as_deref().unwrap_or_default()));
         let mut ordered = playlists;
         if let Some(detail) = detail
             && let Some(index) = ordered.iter().position(|playlist| playlist.id == detail.id)
@@ -1890,10 +1910,7 @@ impl LibraryPane {
             let urls = if detail.is_some_and(|detail| detail.id == playlist.id) {
                 selected_covers.unwrap_or_default()
             } else {
-                self.cover_art
-                    .get(&playlist.id)
-                    .cloned()
-                    .unwrap_or_default()
+                playlist_cover(playlist, &self.cover_art)
             };
             let card = playlist_card(playlist, &urls, &self.artwork_loader, &self.tx);
             self.home_hero.append(&card);
@@ -1913,10 +1930,7 @@ impl LibraryPane {
             let urls = if detail.is_some_and(|detail| detail.id == playlist.id) {
                 selected_covers.clone().unwrap_or_default()
             } else {
-                self.cover_art
-                    .get(&playlist.id)
-                    .cloned()
-                    .unwrap_or_default()
+                playlist_cover(playlist, &self.cover_art)
             };
             let card = playlist_card(playlist, &urls, &self.artwork_loader, &self.tx);
             self.home_flow.insert(&card, -1);
@@ -1939,7 +1953,7 @@ impl LibraryPane {
             return;
         };
         let entries = detail.entries.as_deref().unwrap_or_default();
-        let urls = cover_urls(entries);
+        let urls = playlist_cover_urls(detail, entries);
         let hero = crate::responsive::ResponsiveBar::new(gtk4::Orientation::Horizontal);
         hero.add_css_class("playlist-hero");
         hero.set_hexpand(true);
@@ -2056,6 +2070,14 @@ impl LibraryPane {
         fill.set_tooltip_text(Some(
             "Find the songs missing from this playlist and add them to your library",
         ));
+        let set_cover = button("Set cover…");
+        set_cover.add_css_class("menu-action");
+        set_cover.set_sensitive(editable);
+        set_cover.set_tooltip_text(Some("Choose a picture for this playlist"));
+        let drop_cover = button("Remove cover");
+        drop_cover.add_css_class("menu-action");
+        drop_cover.set_sensitive(editable && detail.cover_url.is_some());
+        drop_cover.set_tooltip_text(Some("Show the recordings' artwork again"));
         let rename = button("Rename playlist");
         rename.add_css_class("menu-action");
         rename.set_sensitive(editable);
@@ -2064,6 +2086,8 @@ impl LibraryPane {
         delete.add_css_class("destructive");
         delete.set_sensitive(editable);
         choices.append(&fill);
+        choices.append(&set_cover);
+        choices.append(&drop_cover);
         choices.append(&rename);
         choices.append(&delete);
         options_popover.set_child(Some(&choices));
@@ -2073,6 +2097,23 @@ impl LibraryPane {
             close_popover(&popover_weak);
             if let Some(p) = weak.upgrade() {
                 Self::open_store(&p, Some(missing.clone()));
+            }
+        });
+        let popover_weak = options_popover.downgrade();
+        let weak = Rc::downgrade(pane);
+        set_cover.connect_clicked(move |_| {
+            close_popover(&popover_weak);
+            if let Some(p) = weak.upgrade() {
+                Self::open_cover(&p);
+            }
+        });
+        let popover_weak = options_popover.downgrade();
+        let weak = Rc::downgrade(pane);
+        let drop_id = detail.id.clone();
+        drop_cover.connect_clicked(move |_| {
+            close_popover(&popover_weak);
+            if let Some(p) = weak.upgrade() {
+                Self::submit_remove_cover(&p, &drop_id);
             }
         });
         let popover_weak = options_popover.downgrade();
@@ -2310,11 +2351,7 @@ impl LibraryPane {
         flow.set_row_spacing(22);
         flow.set_valign(gtk4::Align::Start);
         for playlist in &playlists {
-            let urls = self
-                .cover_art
-                .get(&playlist.id)
-                .cloned()
-                .unwrap_or_default();
+            let urls = playlist_cover(playlist, &self.cover_art);
             flow.insert(
                 &playlist_card(playlist, &urls, &self.artwork_loader, &self.tx),
                 -1,
@@ -2545,6 +2582,55 @@ impl LibraryPane {
             pane,
             json!({"operation":"rename","id":id,"revision":revision,"name":name}),
         );
+    }
+
+    /// Opens a picture picker that uploads the chosen file as the cover.
+    fn open_cover(pane: &Rc<RefCell<Self>>) -> bool {
+        let p = pane.borrow_mut();
+        if p.busy {
+            return false;
+        }
+        let Some(detail) = p.state.detail.clone() else {
+            return false;
+        };
+        let Some(window) = p.parent.upgrade() else {
+            return false;
+        };
+        let dialog = import_file_dialog(
+            "Choose a cover image",
+            &["*.jpg", "*.jpeg", "*.png", "*.webp", "*.gif", "*.bmp"],
+            "image/*",
+        );
+        let weak = Rc::downgrade(pane);
+        dialog.open(
+            Some(&window),
+            gtk4::gio::Cancellable::NONE,
+            move |result| {
+                let Ok(file) = result else {
+                    return;
+                };
+                let Some(path) = file.path() else {
+                    return;
+                };
+                if let Some(p) = weak.upgrade() {
+                    Self::request(
+                        &p,
+                        json!({"operation": "cover", "id": detail.id,
+                               "file": path.to_string_lossy()}),
+                    );
+                }
+            },
+        );
+        true
+    }
+
+    fn submit_remove_cover(pane: &Rc<RefCell<Self>>, id: &str) {
+        let p = pane.borrow();
+        if p.busy || p.state.pending {
+            return;
+        }
+        drop(p);
+        Self::request(pane, json!({"operation": "remove-cover", "id": id}));
     }
 
     /// Opens one of the library dialogs for a verification capture.
@@ -4042,6 +4128,27 @@ mod tests {
         assert_eq!(urls.iter().collect::<HashSet<_>>().len(), MAX_COVER_ART);
     }
     #[test]
+    fn a_chosen_cover_replaces_the_recording_collage() {
+        let mut playlist = state().validate().unwrap().detail.unwrap();
+        let entries = playlist.entries.clone().unwrap_or_default();
+        let chosen = "https://music.example/v1/library/playlists/\
+                      01234567-89ab-cdef-0123-456789abcdef/cover?v=1";
+        playlist.cover_url = Some(chosen.to_owned());
+        assert_eq!(playlist_cover_urls(&playlist, &entries), vec![chosen.to_owned()]);
+        playlist.cover_url = None;
+        assert_eq!(playlist_cover_urls(&playlist, &entries), cover_urls(&entries));
+        // Playlists never opened this session still show their own cover.
+        assert_eq!(
+            playlist_cover(&playlist, &HashMap::new()),
+            Vec::<String>::new()
+        );
+        playlist.cover_url = Some(chosen.to_owned());
+        assert_eq!(
+            playlist_cover(&playlist, &HashMap::new()),
+            vec![chosen.to_owned()]
+        );
+    }
+    #[test]
     #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
     fn focus_refresh_does_not_interrupt_playlist_menu() {
         gtk4::init().expect("GTK display");
@@ -4103,10 +4210,10 @@ mod tests {
         assert!(rx.try_recv().is_err(), "opening the menu must not refresh");
         let choices = menu.popover().unwrap().child().unwrap();
         // The surface carries GTK's shadow margin; the menu itself is what must
-        // stay compact: three 30 px rows (fill gaps, rename, delete) plus the
-        // popover's 6 px padding.
+        // stay compact: five 30 px rows (fill gaps, set cover, remove cover,
+        // rename, delete) plus the popover's 6 px padding.
         assert!(
-            choices.width() <= 160 && choices.height() <= 140,
+            choices.width() <= 160 && choices.height() <= 210,
             "playlist menu is oversized: {}x{}",
             choices.width(),
             choices.height()
@@ -4117,7 +4224,15 @@ mod tests {
             .downcast::<gtk4::Button>()
             .unwrap();
         assert_eq!(fill.label().as_deref(), Some("Fill gaps"));
-        let rename = fill
+        let set_cover = fill.next_sibling().unwrap().downcast::<gtk4::Button>().unwrap();
+        assert_eq!(set_cover.label().as_deref(), Some("Set cover…"));
+        let drop_cover = set_cover
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert_eq!(drop_cover.label().as_deref(), Some("Remove cover"));
+        let rename = drop_cover
             .next_sibling()
             .unwrap()
             .downcast::<gtk4::Button>()
@@ -4556,6 +4671,7 @@ mod tests {
             revision: 1,
             track_count: 3,
             entries: None,
+            cover_url: None,
         }];
         pane.borrow_mut().render_home(None);
 

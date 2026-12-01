@@ -570,3 +570,28 @@ class LibraryBackupTests(unittest.TestCase):
             backup_sqlite_databases(root, destination)
 
 
+
+class PlaylistCoverTests(LibraryTests):
+    def test_covers_live_beside_the_database_and_leave_no_orphans(self):
+        self.create([])
+        path = self.store.cover_path(self.id)
+        self.assertFalse(path.exists())
+        self.assertIsNone(self.store.get(self.id, None, "https://example.test")["coverUrl"])
+        self.store.set_cover(self.id, b"jpeg-bytes")
+        self.assertTrue(path.is_file())
+        self.assertTrue(self.store.has_cover(self.id))
+        url = self.store.cover_url(self.id, "https://example.test/ember")
+        self.assertIn(f"/v1/library/playlists/{self.id}/cover?v=", url)
+        # A replaced cover changes the versioned URL.
+        self.store.set_cover(self.id, b"newer-jpeg-bytes")
+        self.assertNotEqual(url, self.store.cover_url(self.id, "https://example.test/ember"))
+        self.assertEqual(
+            self.store.get(self.id, None, "https://example.test/ember")["coverUrl"].split("?")[0],
+            url.split("?")[0])
+        self.store.remove_cover(self.id)
+        self.assertFalse(self.store.has_cover(self.id))
+        self.assertIsNone(self.store.get(self.id, None, "https://example.test/ember")["coverUrl"])
+        # Deleting the playlist leaves no cover file behind.
+        self.store.set_cover(self.id, b"jpeg-bytes")
+        self.store.mutate("DELETE", self.id, {"requestId": uid(), "expectedRevision": 1})
+        self.assertFalse(path.exists())

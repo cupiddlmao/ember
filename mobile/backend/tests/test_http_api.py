@@ -588,6 +588,69 @@ class PlaylistRecommendationTests(unittest.TestCase):
         many = [[{"title": f"Song {index}", "artist": "Artist"} for index in range(20)]]
         self.assertEqual(len(playlist_recommendation_candidates(many, [])), 15)
 
+class PlaylistCoverTests(ApiTests):
+    """A playlist cover is set by its owner and fetched like a picture."""
+
+    JPEG = b"\xff\xd8\xff\xe0fake-jpeg-bytes\xff\xd9"
+
+    def raw_request(self, path, method, body=None, token=TOKEN):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Content-Type": "application/octet-stream"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.getheader("Content-Type"), response.read()
+        finally:
+            connection.close()
+
+    def make_playlist(self):
+        body = self.library_create_body()
+        self.assertEqual(self.request("/v1/library/playlists", method="POST", body=body)[0], 201)
+        return body["id"]
+
+    def test_covers_round_trip_publicly_and_replace_cleanly(self):
+        playlist_id = self.make_playlist()
+        path = f"/v1/library/playlists/{playlist_id}/cover"
+        with unittest.mock.patch("mobile.backend.http_api.normalize_cover", lambda data: self.JPEG):
+            status, _, raw = self.raw_request(path, "PUT", b"anything-image-like")
+        self.assertEqual(status, 200)
+        cover_url = json.loads(raw)["coverUrl"]
+        self.assertIn(f"/v1/library/playlists/{playlist_id}/cover?v=", cover_url)
+        # The list carries the minted URL, and fetching it needs no key.
+        listed = json.loads(self.request("/v1/library/playlists")[2])["playlists"]
+        self.assertIn(cover_url, [row.get("coverUrl") for row in listed])
+        status, content_type, raw = self.raw_request(path, "GET", token=None)
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "image/jpeg")
+        self.assertEqual(raw, self.JPEG)
+        # Replacing bumps the version so no client caches the old picture.
+        with unittest.mock.patch("mobile.backend.http_api.normalize_cover", lambda data: self.JPEG + b"-new"):
+            _, _, raw = self.raw_request(path, "PUT", b"another-image")
+        replaced = json.loads(raw)["coverUrl"]
+        self.assertNotEqual(cover_url, replaced)
+        self.assertEqual(self.raw_request(path, "GET")[2], self.JPEG + b"-new")
+        # Removal takes the row back to no cover and the file with it.
+        self.assertEqual(self.raw_request(path, "DELETE")[0], 200)
+        self.assertIsNone(json.loads(self.request(f"/v1/library/playlists/{playlist_id}")[2])["coverUrl"])
+        self.assertEqual(self.raw_request(path, "GET")[0], 404)
+
+    def test_cover_routes_stay_owner_only_and_bounded(self):
+        playlist_id = self.make_playlist()
+        path = f"/v1/library/playlists/{playlist_id}/cover"
+        for method in ("PUT", "DELETE"):
+            self.assertEqual(self.raw_request(path, method, b"x", token=None)[0], 401)
+            self.assertEqual(self.raw_request(path, method, b"x", token="wrong")[0], 401)
+        self.assertEqual(self.raw_request(path, "POST", b"x")[0], 405)
+        # An upload that does not decode as an image is refused.
+        with unittest.mock.patch("mobile.backend.http_api.normalize_cover", lambda data: None):
+            status, _, raw = self.raw_request(path, "PUT", b"not-an-image")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.error_body(raw)[0], "invalid_image")
+        self.assertIsNone(json.loads(self.request(f"/v1/library/playlists/{playlist_id}")[2])["coverUrl"])
+
+
 class RateLimiterTests(unittest.TestCase):
     def test_limits_each_client_independently(self):
         limiter = RateLimiter(2, window=60)

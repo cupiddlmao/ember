@@ -1,4 +1,4 @@
-use crate::model::valid_artwork_url;
+use crate::model::{valid_artwork_url, valid_cover_url};
 use crate::tint::Tint;
 use gtk4::gio;
 use gtk4::prelude::*;
@@ -127,7 +127,8 @@ impl Default for ArtworkLoader {
 
 impl ArtworkLoader {
     pub fn request(loader: &Rc<RefCell<Self>>, url: &str, slot: ArtworkSlot) {
-        if !valid_artwork_url(url) {
+        // Playlist covers are pictures too, minted on their own route.
+        if !valid_artwork_url(url) && !valid_cover_url(url) {
             slot.clear();
             return;
         }
@@ -153,7 +154,7 @@ impl ArtworkLoader {
         url: &str,
         callback: Rc<dyn Fn(Tint)>,
     ) -> u64 {
-        if !valid_artwork_url(url) {
+        if !valid_artwork_url(url) && !valid_cover_url(url) {
             return 0;
         }
         let cached = {
