@@ -22,6 +22,9 @@ services:
       LASTFM_API_KEY: ${LASTFM_API_KEY:-}
       LASTFM_API_SECRET: ${LASTFM_API_SECRET:-}
       EMBER_TRUSTED_PROXIES: ${EMBER_TRUSTED_PROXIES:-}
+      # Minted artwork URLs must match the address clients reach us on,
+      # including any proxy path prefix (for example https://host/ember).
+      EMBER_PUBLIC_BASE: ${EMBER_PUBLIC_BASE:-}
       # The local music collection mounted below; /music when unset.
       EMBER_MUSIC_ROOT: ${EMBER_MUSIC_ROOT:-/music}
     ports:
