@@ -268,6 +268,7 @@ class LocalLibraryRoutes(unittest.TestCase):
             f"http://127.0.0.1:{self.port}/v1/tracks/{row['id']}/artwork",
         )
 
+
     def test_audio_streams_whole_and_by_range(self):
         if not HAVE_FFMPEG:
             self.skipTest("ffmpeg generates the test audio")
@@ -362,6 +363,56 @@ class LocalLibraryRoutes(unittest.TestCase):
         status, _, _ = self.request("/v1/tracks/0123456789abcdef/audio")
         self.assertEqual(status, 404)
 
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg generates the test audio")
+class PublicBaseMinting(unittest.TestCase):
+    def test_configured_public_base_mints_the_artwork_urls(self):
+        # Behind a reverse proxy the address clients use - including its
+        # path prefix - is in no request header, so it is configured once
+        # and wins over the Host header.
+        import mutagen.flac
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        make_audio(root / "art.flac", title="Art", artist="A")
+        flac = mutagen.flac.FLAC(root / "art.flac")
+        picture = mutagen.flac.Picture()
+        picture.type = 3
+        picture.mime = "image/png"
+        picture.data = PNG_1PX
+        flac.add_picture(picture)
+        flac.save()
+        catalog = LibraryCatalog(root)
+        catalog.refresh()
+        server = create_server(
+            Settings(
+                token=TOKEN,
+                music_root=root,
+                library_dir=root / "library",
+                public_base="https://music.example/ember",
+            ),
+            local_library=catalog,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", server.server_address[1], timeout=5
+            )
+            connection.request(
+                "GET", "/v1/local/tracks", headers={"Authorization": f"Bearer {TOKEN}"}
+            )
+            row = json.loads(connection.getresponse().read())["tracks"][0]
+            self.assertEqual(
+                row["artworkUrl"],
+                f"https://music.example/ember/v1/tracks/{row['id']}/artwork",
+            )
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 class UnconfiguredLibraryRoutes(unittest.TestCase):
     def test_without_a_music_root_the_routes_say_unavailable(self):

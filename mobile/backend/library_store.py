@@ -103,7 +103,8 @@ def track_metadata(value):
             valid = (url.scheme in ("http", "https")
                      and url.username is None and url.password is None
                      and url.query == "" and url.fragment == ""
-                     and url.path == f"/v1/tracks/{track_id}/artwork"
+                     and url.path in (f"/v1/tracks/{track_id}/artwork",
+                                      f"/ember/v1/tracks/{track_id}/artwork")
                      and not any(ch.isspace() for ch in artwork))
         except ValueError:
             valid = False

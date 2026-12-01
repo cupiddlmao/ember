@@ -180,6 +180,10 @@ class TrackRowValidation(unittest.TestCase):
             with self.subTest(artwork=artwork):
                 with self.assertRaises(LibraryError):
                     track_metadata({**row, "artworkUrl": artwork})
+        # The proxy deployment serves the API under /ember; its minted
+        # URLs carry that prefix and must validate like any other.
+        prefixed = "https://music.example/ember/v1/tracks/0123456789abcdef/artwork"
+        self.assertEqual(track_metadata({**row, "artworkUrl": prefixed})["artworkUrl"], prefixed)
 
 
 class LegacyPlaylistCompatibilityTests(unittest.TestCase):
