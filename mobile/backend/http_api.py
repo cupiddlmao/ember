@@ -232,6 +232,11 @@ class EmberServer(ThreadingHTTPServer):
             )
         self.lastfm = LastFM(settings)
         self.limiter = limiter or RateLimiter(settings.rate_limit_per_minute)
+        # Playback sync keeps its own budget. A device heartbeats every 1.5 s
+        # and asks for the device roster on the side; sharing the owner's
+        # budget would starve library reads, Last.fm calls and uploads -
+        # the traffic a person actually waits for.
+        self.playback_limiter = RateLimiter(settings.rate_limit_per_minute * 4)
         # Failed sign-ins are limited on their own, so unauthenticated traffic can
         # never use up the budget of the signed-in owner (all clients share one
         # address behind a reverse proxy).
@@ -363,7 +368,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             # picture, not private data. Setting one stays owner-only below.
             return self._library_cover(cover.group(1))
         authorized = self._authorized()
-        if authorized and not self.server.limiter.allow(client):
+        # Playback sync carries its own budget, so a device that must keep
+        # its place in the live session cannot spend the owner's.
+        limiter = (
+            self.server.playback_limiter
+            if self._route_path(parsed.path).startswith("/v1/playback/")
+            else self.server.limiter
+        )
+        if authorized and not limiter.allow(client):
             return self._too_many_requests()
         if not authorized:
             if not self.server.auth_failures.allow(client):
