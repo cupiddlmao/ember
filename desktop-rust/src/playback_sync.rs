@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 use crate::model::{Track, valid_track_id};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1500);
+/// The shortest a long poll may take for its reply to count as a hold.
+pub const LONG_POLL_MIN_HOLD: Duration = Duration::from_millis(1000);
 /// The server holds a heartbeat this long while the queue is empty.
 pub const LONG_POLL_WAIT_SECS: u32 = 20;
 // Longer than the server's own wait, so a held reply is not mistaken for an
@@ -598,6 +600,10 @@ pub struct PlaybackSync {
     last_seq: u64,
     last_heartbeat: Option<Instant>,
     last_devices: Option<Instant>,
+    /// How long the last completed heartbeat request took. A reply that
+    /// came straight back was not a hold: the server had something to say
+    /// already, so this device must not ask again at once.
+    last_hold: Duration,
     long_poll: bool,
     plain_heartbeats: u32,
 }
@@ -620,6 +626,7 @@ impl PlaybackSync {
             last_seq: 0,
             last_heartbeat: None,
             last_devices: None,
+            last_hold: Duration::ZERO,
             long_poll: true,
             plain_heartbeats: 0,
         }
@@ -667,9 +674,13 @@ impl PlaybackSync {
         if self.inflight {
             return false;
         }
-        // A long poll returns exactly when something happened, so the next
-        // poll starts immediately; the fallback keeps its 1.5 s cadence.
-        let interval = if self.long_poll {
+        // A long poll the server actually held returns exactly when
+        // something happened, so the next poll starts immediately. A reply
+        // that came straight back was not a hold - the server had a queue to
+        // report already - and polling again at once would spin: replies
+        // would follow replies, trip the server's rate limit, and starve
+        // every other call. Those fall back to the normal cadence.
+        let interval = if self.long_poll && self.last_hold >= LONG_POLL_MIN_HOLD {
             Duration::ZERO
         } else {
             HEARTBEAT_INTERVAL
@@ -683,8 +694,15 @@ impl PlaybackSync {
         self.inflight = true;
     }
 
-    pub fn finish_heartbeat(&mut self, reachable: bool) {
+    /// Finish a heartbeat request. `now` is when the reply (or the failure)
+    /// arrived: the gap since the request started says whether the server
+    /// held it.
+    pub fn finish_heartbeat(&mut self, reachable: bool, now: Instant) {
         self.inflight = false;
+        self.last_hold = self
+            .last_heartbeat
+            .map(|last| now.saturating_duration_since(last))
+            .unwrap_or(Duration::ZERO);
         self.reachable = reachable;
         if reachable {
             if !self.long_poll {
@@ -1559,26 +1577,56 @@ mod tests {
         let start = Instant::now();
         assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
 
-        // A healthy long-poll reply means the queue was empty: poll again at
-        // once instead of waiting out the old heartbeat interval.
+        // A long poll the server actually held means the queue was empty:
+        // poll again at once instead of waiting out the old heartbeat
+        // interval.
         sync.begin_heartbeat(start);
-        sync.finish_heartbeat(true);
-        assert!(sync.heartbeat_due(start));
+        let held = start + Duration::from_secs(LONG_POLL_WAIT_SECS as u64);
+        sync.finish_heartbeat(true, held);
+        assert!(sync.heartbeat_due(held));
         assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
+
+        // A reply that came straight back was not a hold: the server had a
+        // queue to report already. Asking again at once would spin, so the
+        // normal cadence applies.
+        sync.begin_heartbeat(start);
+        sync.finish_heartbeat(true, start);
+        assert!(!sync.heartbeat_due(start));
+        assert!(sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
 
         // A long poll that failed (timeout, unreachable server) must not make
         // every control wait 20 s again: fall back to plain polling.
         sync.begin_heartbeat(start);
-        sync.finish_heartbeat(false);
+        sync.finish_heartbeat(false, start);
         assert_eq!(sync.wait_seconds(), 0);
         assert!(!sync.heartbeat_due(start));
         assert!(sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
 
         for _ in 0..PLAIN_HEARTBEATS_BEFORE_LONG_POLL_RETRY {
             sync.begin_heartbeat(start);
-            sync.finish_heartbeat(true);
+            sync.finish_heartbeat(true, start + HEARTBEAT_INTERVAL);
         }
         assert_eq!(sync.wait_seconds(), LONG_POLL_WAIT_SECS);
+    }
+
+    #[test]
+    fn instant_replies_cannot_turn_the_heartbeat_into_a_spin() {
+        // The server answers a long poll straight away whenever a playback
+        // queue exists. Treating that reply as a hold made the device ask
+        // again and again, hundreds of times a minute, until the server's
+        // rate limit refused every call the owner made.
+        let mut sync = PlaybackSync::with_identity(identity());
+        let start = Instant::now();
+        for step in 0..10 {
+            let now = start + HEARTBEAT_INTERVAL * step;
+            assert!(sync.heartbeat_due(now));
+            sync.begin_heartbeat(now);
+            sync.finish_heartbeat(true, now);
+            // The next request waits the normal cadence, however often the
+            // server replies at once.
+            assert!(!sync.heartbeat_due(now));
+            assert!(sync.heartbeat_due(now + HEARTBEAT_INTERVAL));
+        }
     }
 
     #[test]
@@ -1589,7 +1637,7 @@ mod tests {
         sync.begin_heartbeat(start);
         assert!(!sync.heartbeat_due(start));
         assert!(!sync.heartbeat_due(start + HEARTBEAT_INTERVAL));
-        sync.finish_heartbeat(false);
+        sync.finish_heartbeat(false, start);
         assert!(!sync.reachable);
         // The failure switched to the plain 1.5 s cadence.
         assert_eq!(sync.wait_seconds(), 0);

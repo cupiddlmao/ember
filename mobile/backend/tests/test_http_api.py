@@ -178,6 +178,29 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(self.request("/v1/health")[0], 200)
         self.assertEqual(self.request("/v1/health")[0], 429)
 
+    def test_playback_sync_keeps_its_own_rate_budget(self):
+        # A device heartbeats every 1.5 s and asks for the roster on the
+        # side. That traffic must not spend the budget the owner spends on
+        # library reads, Last.fm calls and uploads.
+        self.server.limiter = RateLimiter(2, window=60)
+        self.server.playback_limiter = RateLimiter(1, window=60)
+        body = {
+            "device": {"id": "a" * 32, "name": "Desk", "kind": "desktop"},
+            "playing": False,
+            "volume": 0.5,
+            "positionMs": 0,
+            "claim": False,
+        }
+        # The first heartbeat spends the playback budget...
+        self.assertEqual(self.request("/v1/playback/heartbeat", method="POST", body=body)[0], 200)
+        # ...and the owner's own budget is untouched, so a library read still
+        # gets through.
+        self.assertEqual(self.request("/v1/health")[0], 200)
+        # A second heartbeat is over the playback budget and is refused, but
+        # the owner's budget is still untouched: the refusal did not spend it.
+        self.assertEqual(self.request("/v1/playback/heartbeat", method="POST", body=body)[0], 429)
+        self.assertEqual(self.request("/v1/health")[0], 200)
+
     def test_forwarded_for_is_trusted_only_from_a_trusted_proxy(self):
         self.server.limiter = RateLimiter(1, window=60)
         headers = {"X-Forwarded-For": "203.0.113.7, 198.51.100.1"}
