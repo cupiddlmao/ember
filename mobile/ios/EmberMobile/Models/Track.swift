@@ -124,6 +124,9 @@ struct SharedPlaylist: Codable, Identifiable, Equatable {
     let updatedAt: String
     let trackCount: Int
     let entries: [SharedPlaylistEntry]?
+    /// The playlist's own chosen picture, minted by the server when it
+    /// has one; the recordings' collage is the client-side fallback.
+    let coverUrl: URL?
 }
 
 struct SharedPlaylistList: Decodable {

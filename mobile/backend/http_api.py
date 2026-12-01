@@ -19,6 +19,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .library_catalog import AUDIO_EXTENSIONS, LibraryCatalog, track_id
+from .cover_image import MAX_COVER_BYTES as MAX_COVER_BYTES
+from .cover_image import normalize as normalize_cover
 from .replaygain import SIDECAR_NAME, measure_row
 from .config import Settings
 from .lastfm_service import LastFM
@@ -61,6 +63,7 @@ LYRICS_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/lyrics$", re.ASCII)
 
 LIBRARY_ROOT = "/v1/library/playlists"
 LIBRARY_ROUTE = re.compile(r"^/v1/library/playlists/([a-f0-9-]{36})$", re.ASCII)
+LIBRARY_COVER_ROUTE = re.compile(r"^/v1/library/playlists/([a-f0-9-]{36})/cover$", re.ASCII)
 LIBRARY_RECOMMENDATIONS_ROUTE = re.compile(
     r"^/v1/library/playlists/([a-f0-9-]{36})/recommendations$", re.ASCII
 )
@@ -353,6 +356,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         artwork = ARTWORK_ROUTE.fullmatch(self._route_path(parsed.path))
         if artwork:
             return self._artwork(artwork.group(1))
+        cover = LIBRARY_COVER_ROUTE.fullmatch(self._route_path(parsed.path))
+        if cover and self.command in ("GET", "HEAD"):
+            # Playlist covers are public for the same reason as cover art:
+            # image loads cannot carry the bearer key, and the bytes are a
+            # picture, not private data. Setting one stays owner-only below.
+            return self._library_cover(cover.group(1))
         authorized = self._authorized()
         if authorized and not self.server.limiter.allow(client):
             return self._too_many_requests()
@@ -405,6 +414,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         recommendation_route = LIBRARY_RECOMMENDATIONS_ROUTE.fullmatch(route_path)
         if recommendation_route:
             return self._library_recommendations(recommendation_route.group(1))
+        cover_route = LIBRARY_COVER_ROUTE.fullmatch(route_path)
+        if cover_route:
+            return self._library_cover(cover_route.group(1))
         library_match = LIBRARY_ROUTE.fullmatch(route_path)
         if route_path == LIBRARY_ROOT or library_match:
             return self._library(library_match.group(1) if library_match else None)
@@ -502,7 +514,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if self.command == "GET":
                 data = (
                     self.server.library.get(playlist_id, self.server.local, self._request_base())
-                    if playlist_id else self.server.library.list()
+                    if playlist_id else self.server.library.list(self._request_base())
                 )
                 status = 200
             else:
@@ -515,6 +527,95 @@ class ApiHandler(BaseHTTPRequestHandler):
             return 503
         self._send_json(status, data)
         return status
+
+    def _library_cover(self, playlist_id):
+        """A playlist's own cover image.
+
+        Fetching it is public, like album art; setting and removing it
+        belong to the owner. The stored bytes are always a normalized
+        small JPEG, so serving them needs no size guards here.
+        """
+        if self.command not in ("GET", "HEAD", "PUT", "DELETE"):
+            self._send_error(
+                405,
+                "method_not_allowed",
+                "Unsupported cover method.",
+                {"Allow": "GET, HEAD, PUT, DELETE"},
+            )
+            return 405
+        store = self.server.library
+        try:
+            path = store.cover_path(playlist_id)
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        if self.command in ("GET", "HEAD"):
+            try:
+                data = path.read_bytes()
+            except OSError:
+                self._send_error(404, "not_found", "This playlist has no cover.")
+                return 404
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return HTTPStatus.OK
+        if self.command == "DELETE":
+            store.remove_cover(playlist_id)
+            self._send_json(200, {"coverUrl": None})
+            return 200
+        try:
+            body = self._bounded_body(MAX_COVER_BYTES)
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        jpeg = normalize_cover(body)
+        if jpeg is None:
+            self._send_error(
+                400, "invalid_image", "The cover must be an image that decodes."
+            )
+            return 400
+        store.set_cover(playlist_id, jpeg)
+        self._send_json(200, {"coverUrl": store.cover_url(playlist_id, self._request_base())})
+        return 200
+
+    def _bounded_body(self, limit):
+        """One raw request body of at most `limit` bytes."""
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+            raise LibraryError(400, "invalid_body", "Exactly one Content-Length is required; chunked bodies are unsupported.")
+        try:
+            if not re.fullmatch(r"[0-9]+", lengths[0]):
+                raise ValueError
+            size = int(lengths[0])
+        except ValueError:
+            raise LibraryError(400, "invalid_body", "Invalid Content-Length.") from None
+        if not 0 < size <= limit:
+            raise LibraryError(413, "body_too_large", "Covers are limited to 8 MiB.")
+        deadline = time.monotonic() + 10
+        previous_timeout = self.connection.gettimeout()
+        body = bytearray()
+        try:
+            while len(body) < size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(65536, size - len(body)))
+                if not chunk:
+                    raise ValueError
+                body.extend(chunk)
+            return bytes(body)
+        except (OSError, ValueError):
+            raise LibraryError(400, "invalid_body", "Incomplete or timed-out request body.") from None
+        finally:
+            self.connection.settimeout(previous_timeout)
 
     def _library_recommendations(self, playlist_id):
         if self.command != "POST":

@@ -281,6 +281,73 @@ def download_audio(track, folder):
             os.close(fd)
 
 
+def set_cover(server, key, playlist_id, path):
+    """Upload one chosen image as a playlist's cover.
+
+    The server decodes and normalizes whatever it accepts into a small
+    JPEG, so the file is sent as it is; an image that does not decode
+    comes back as a rejection instead of a cover.
+    """
+    if not isinstance(path, str) or not path:
+        raise ValueError("Choose a cover image first.")
+    try:
+        body = Path(path).read_bytes()
+    except OSError:
+        raise ValueError("The cover image cannot be read.") from None
+    if not body or len(body) > MAX_UPLOAD_BYTES:
+        raise ValueError("Cover images must be between 1 byte and 8 MiB.")
+    request = urllib.request.Request(
+        server + f"/v1/library/playlists/{playlist_id}/cover",
+        data=body,
+        headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(len(body)),
+            "Accept": "application/json",
+        },
+        method="PUT",
+    )
+    _cover_request(request)
+
+
+def remove_cover(server, key, playlist_id):
+    request = urllib.request.Request(
+        server + f"/v1/library/playlists/{playlist_id}/cover",
+        headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+        method="DELETE",
+    )
+    _cover_request(request)
+
+
+def _cover_request(request):
+    """One cover request, carrying the server's own message back out."""
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=120) as response:
+            response.read(MAX_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        raw = b""
+        try:
+            raw = error.read(MAX_ERROR_BYTES + 1)
+        except OSError:
+            pass
+        finally:
+            error.close()
+        code = message = ""
+        try:
+            payload = json.loads(raw[:MAX_ERROR_BYTES])
+            detail = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(detail, dict):
+                code = str(detail.get("code", ""))
+                message = str(detail.get("message", ""))
+        except (UnicodeDecodeError, ValueError, TypeError):
+            pass
+        raise Rejected(error.code, code, message) from None
+    except urllib.error.URLError:
+        raise RuntimeError(
+            "The Ember server is unreachable. Check the connection and retry."
+        ) from None
+
+
 def upload_file(server, key, name, path):
     """Send one downloaded recording to the library's import route.
 
@@ -546,6 +613,26 @@ def execute(command):
                 except OSError:
                     state["pending"] = pending
                     raise
+            elif action in {"cover", "remove-cover"}:
+                # Covers are pictures, not playlist edits: no expected
+                # revision and no pending save, just the file itself.
+                pid = identifier(command.get("id"))
+                try:
+                    if action == "cover":
+                        set_cover(server, key, pid, command.get("file"))
+                    else:
+                        remove_cover(server, key, pid)
+                except (Rejected, ValueError, OSError) as error:
+                    # Say what went wrong with the picture itself; the
+                    # library's generic offline wording would mislead here.
+                    state["error"] = (
+                        getattr(error, "message", "")
+                        or str(error)
+                        or "The cover could not be saved."
+                    )
+                    return {**state, "pending": state.get("pending") is not None}
+                if state.get("detail") and state["detail"].get("id") == pid:
+                    state["detail"] = request(server, key, "GET", "/" + pid)
             elif action in {"create", "rename", "delete", "add", "remove", "move"}:
                 if state.get("pending") is not None:
                     raise ValueError("Retry the pending save before editing.")

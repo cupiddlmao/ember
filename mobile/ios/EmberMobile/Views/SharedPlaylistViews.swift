@@ -59,7 +59,11 @@ struct SharedLibrarySection: View {
                     SharedPlaylistDetailView(playlistID: playlist.id)
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "music.note.list").foregroundStyle(EmberTheme.pink)
+                        if let cover = playlist.coverUrl {
+                            ArtworkView(url: cover, size: 44, corner: 8)
+                        } else {
+                            Image(systemName: "music.note.list").foregroundStyle(EmberTheme.pink)
+                        }
                         VStack(alignment: .leading) {
                             Text(playlist.name).font(.headline)
                             Text("\(playlist.trackCount) song\(playlist.trackCount == 1 ? "" : "s")").font(.caption)
@@ -235,6 +239,19 @@ struct SharedPlaylistDetailView: View {
         List {
             Section { SharedLibraryStatus() }
             Section {
+                if let cover = playlist?.coverUrl {
+                    HStack(spacing: 14) {
+                        ArtworkView(url: cover, size: 96, corner: 12)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(playlist?.name ?? "").font(.title3.bold()).lineLimit(2)
+                            Text("\(playlist?.trackCount ?? 0) song\((playlist?.trackCount ?? 0) == 1 ? "" : "s")")
+                                .font(.caption)
+                                .foregroundStyle(EmberTheme.secondaryText)
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                }
                 if let status = offline.statusLine(for: playlistID) {
                     Label(status, systemImage: offline.isDownloading && offline.activePlaylistID == playlistID
                         ? "arrow.down.circle" : "arrow.down.circle.fill")
