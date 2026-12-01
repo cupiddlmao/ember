@@ -19,6 +19,11 @@ MAX_ENTRIES = 5000
 MAX_RECEIPTS = 1000
 COVERS_DIR = "covers"
 TRACK_FIELDS = {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"}
+# Rows also travel with the catalog's loudness fields. Clients echo the
+# rows they were served, so those keys must be accepted on the way back
+# in; they are recomputed from the catalog on every read and never stored
+# from a row.
+DERIVED_FIELDS = {"gainDb", "peak", "albumGainDb", "albumPeak"}
 
 SCHEMA_VERSION = 2
 
@@ -86,11 +91,24 @@ def text(value, limit, empty=False):
 
 
 def track_metadata(value):
-    if not isinstance(value, dict) or set(value) - TRACK_FIELDS:
+    if not isinstance(value, dict) or set(value) - TRACK_FIELDS - DERIVED_FIELDS:
         raise invalid("Only canonical track metadata may be stored.")
     track_id = value.get("id")
     if not isinstance(track_id, str) or not re.fullmatch(r"[0-9a-f]{16}", track_id):
         raise invalid("A local library track ID is required.")
+    loudness = {}
+    for key in ("gainDb", "peak", "albumGainDb", "albumPeak"):
+        if key not in value:
+            continue
+        number = value[key]
+        if number is None:
+            loudness[key] = None
+            continue
+        if isinstance(number, bool) or not isinstance(number, (int, float)):
+            raise invalid("Invalid loudness value.")
+        if not -60 <= float(number) <= 60:
+            raise invalid("Invalid loudness value.")
+        loudness[key] = float(number)
     if value.get("source", "local") != "local":
         raise invalid("Only local library recordings are supported.")
     duration = value.get("durationMs", 0)
@@ -111,9 +129,13 @@ def track_metadata(value):
             valid = False
         if not valid:
             raise invalid("Artwork must be this track's own artwork URL.")
-    return {"id": track_id, "source": "local", "title": text(value.get("title"), 300),
-            "artist": text(value.get("artist"), 300), "album": text(value.get("album", ""), 300, True),
-            "durationMs": duration, "artworkUrl": artwork}
+    canonical = {"id": track_id, "source": "local", "title": text(value.get("title"), 300),
+                 "artist": text(value.get("artist"), 300), "album": text(value.get("album", ""), 300, True),
+                 "durationMs": duration, "artworkUrl": artwork}
+    # Loudness is catalog state that travels with the row so a client can
+    # play it at the right loudness; it is never authoritative.
+    canonical.update(loudness)
+    return canonical
 
 
 def legacy_track_metadata(value):
@@ -123,7 +145,7 @@ def legacy_track_metadata(value):
     They are never served as playable local tracks and their artwork is never
     fetched from the old provider.
     """
-    if not isinstance(value, dict) or set(value) - TRACK_FIELDS:
+    if not isinstance(value, dict) or set(value) - TRACK_FIELDS - DERIVED_FIELDS:
         raise invalid("Only canonical track metadata may be stored.")
     track_id = value.get("id")
     if not isinstance(track_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", track_id):
@@ -214,6 +236,12 @@ def catalog_track(entry, artwork_base=""):
         "album": entry.album,
         "durationMs": entry.duration_ms,
         "artworkUrl": artwork,
+        # Playlist rows carry the catalog's loudness like catalog rows do,
+        # so a playlist plays at the same level as the album it came from.
+        "gainDb": entry.gain_db,
+        "peak": entry.peak,
+        "albumGainDb": entry.album_gain_db,
+        "albumPeak": entry.album_peak,
     }
     try:
         return track_metadata(value)
