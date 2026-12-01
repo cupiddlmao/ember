@@ -73,6 +73,29 @@ class LibraryTests(unittest.TestCase):
         broken = self.call("cover", id=playlist["id"], file="")
         self.assertIn("Choose a cover image", broken["error"])
 
+    def test_recommendation_rows_keep_their_minted_artwork(self):
+        # The server mints its own route, possibly behind an /ember prefix;
+        # a row must keep it or the section shows placeholders forever.
+        minted = "https://homelab.example/ember/v1/tracks/0123456789abcdef/artwork"
+        row = client.recommendation_track({
+            "id": "0123456789abcdef", "title": "Song", "artist": "Band",
+            "durationMs": 2000, "artworkUrl": minted,
+        })
+        self.assertEqual(row["artworkUrl"], minted)
+        # The plain route and a loopback development server pass too.
+        direct = "http://127.0.0.1:8080/v1/tracks/0123456789abcdef/artwork"
+        self.assertEqual(client.valid_artwork(direct, "0123456789abcdef"), direct)
+        # Only this track's own route: other ids, queries and other
+        # schemes are stripped.
+        for bad in (
+            "https://homelab.example/ember/v1/tracks/fedcba9876543210/artwork",
+            "https://homelab.example/ember/v1/tracks/0123456789abcdef/artwork?v=1",
+            "https://homelab.example/ember/v1/tracks/0123456789abcdef/audio",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(client.valid_artwork(bad, "0123456789abcdef"))
+
     def test_multiple_playlists_duplicate_occurrences_edit_and_delete(self):
         first = self.create(); self.create("Second")
         state = self.call("add", id=first["id"], track=TRACK)
