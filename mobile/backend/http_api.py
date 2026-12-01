@@ -314,6 +314,44 @@ class ApiHandler(BaseHTTPRequestHandler):
     do_DELETE = do_GET
     do_PATCH = do_GET
 
+    def do_OPTIONS(self):
+        """The browser preflight for a cross-origin request with a bearer key.
+
+        Only an origin on the configured list is answered, and the answer
+        never carries credentials of its own: the caller already holds the
+        access key it sends in the request.
+        """
+        origin = self.headers.get("Origin", "")
+        allowed = self._cors_origin(origin)
+        if not allowed:
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", allowed)
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _cors_origin(self, origin: str) -> str:
+        """The origin to answer with, or none when it is not allowed."""
+        if not origin:
+            return ""
+        return origin if origin in self.server.settings.cors_origins else ""
+
+    def _cors_headers(self) -> list[tuple[str, str]]:
+        allowed = self._cors_origin(self.headers.get("Origin", ""))
+        if not allowed:
+            return []
+        return [
+            ("Access-Control-Allow-Origin", allowed),
+            ("Vary", "Origin"),
+        ]
+
     @staticmethod
     def _route_path(path: str) -> str:
         """Accept the public /ember base path with or without a stripping proxy."""
@@ -1257,6 +1295,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in self._cors_headers():
+            self.send_header(name, value)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1277,6 +1317,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self.close_connection:
             self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in self._cors_headers():
+            self.send_header(name, value)
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()

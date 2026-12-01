@@ -10,6 +10,16 @@ class ConfigurationError(RuntimeError):
     """A configuration problem that should stop startup with a clear message."""
 
 
+# The Discord client's own web origins. A browser on any other origin still
+# needs the access key, and the key never travels to an origin it was not
+# given to, so this list only decides who may read a response.
+DEFAULT_CORS_ORIGINS = (
+    "https://discord.com",
+    "https://canary.discord.com",
+    "https://ptb.discord.com",
+)
+
+
 def _positive_int(name: str, default: int, minimum: int = 1) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -42,6 +52,10 @@ class Settings:
     # Behind a reverse proxy the public address (including any path prefix)
     # cannot be recovered from the request itself, so it is configured.
     public_base: str = ""
+    # Browser origins allowed to call this API with a bearer token. The
+    # Discord client runs on a web origin and reads the playback roster to
+    # show what is playing, so it needs one.
+    cors_origins: frozenset = frozenset(DEFAULT_CORS_ORIGINS)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -69,4 +83,11 @@ class Settings:
                 item.strip() for item in os.environ.get("EMBER_TRUSTED_PROXIES", "").split(",") if item.strip()
             ),
             public_base=os.environ.get("EMBER_PUBLIC_BASE", "").strip().rstrip("/"),
+            cors_origins=frozenset(
+                item.strip()
+                for item in os.environ.get(
+                    "EMBER_CORS_ORIGINS", ",".join(DEFAULT_CORS_ORIGINS)
+                ).split(",")
+                if item.strip()
+            ),
         )
