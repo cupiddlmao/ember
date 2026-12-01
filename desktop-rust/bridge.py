@@ -136,8 +136,10 @@ def valid_track_id(value: object) -> str:
 def bounded_artwork_url(value: object, track_id: str) -> str | None:
     """This track's own cover-art URL, or nothing.
 
-    The local server mints ``/v1/tracks/<id>/artwork``. HTTPS is required
-    except on loopback, where development servers run over plain HTTP.
+    The local server mints ``/v1/tracks/<id>/artwork``. The path shape is
+    the boundary, not the transport: the server runs over plain HTTP on a
+    private network as well as behind TLS, and the desktop's own Rust
+    validator accepts the same rule.
     """
     if not isinstance(value, str):
         return None
@@ -160,9 +162,7 @@ def bounded_artwork_url(value: object, track_id: str) -> str | None:
         or parsed.path not in (route, "/ember" + route)
     ):
         return None
-    if parsed.scheme != "https" and not (
-        parsed.scheme == "http" and host in LOOPBACK_HOSTS
-    ):
+    if parsed.scheme not in ("http", "https"):
         return None
     return value
 
