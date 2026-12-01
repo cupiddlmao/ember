@@ -73,6 +73,24 @@ class LibraryTests(unittest.TestCase):
         broken = self.call("cover", id=playlist["id"], file="")
         self.assertIn("Choose a cover image", broken["error"])
 
+    def test_add_accepts_rows_that_echo_the_loudness_fields(self):
+        # Rows the server served carry the catalog's loudness fields, and
+        # an add sends its row back unchanged. Rejecting those keys made
+        # every add and edit fail with "the server rejected this save".
+        playlist = self.create("Loudness")
+        track = {**TRACK, "gainDb": -7.2, "peak": 0.91,
+                 "albumGainDb": -6.5, "albumPeak": 1.2}
+        state = self.call("add", id=playlist["id"], track=track)
+        self.assertTrue(state["acknowledged"], state)
+        saved = state["detail"]["entries"][0]["track"]
+        self.assertEqual(saved["id"], track["id"])
+        # The row echoed its loudness fields and the save went through.
+        # An edit echoing the served row works the same way.
+        state = self.call("rename", id=playlist["id"],
+                          revision=state["detail"]["revision"],
+                          name="Loudness")
+        self.assertTrue(state["acknowledged"], state)
+
     def test_recommendation_rows_keep_their_minted_artwork(self):
         # The server mints its own route, possibly behind an /ember prefix;
         # a row must keep it or the section shows placeholders forever.

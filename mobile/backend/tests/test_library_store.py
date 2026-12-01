@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from mobile.backend.library_catalog import TrackEntry
 from mobile.backend.library_store import (
+    DERIVED_FIELDS,
     LibraryError,
     LibraryStore,
     _MIGRATIONS,
@@ -65,6 +66,36 @@ class LibraryTests(unittest.TestCase):
         )
         # Without a base to mint with, the stored row is served as is.
         self.assertIsNone(self.store.get(self.id)["entries"][0]["track"]["artworkUrl"])
+
+    def test_rows_may_echo_the_catalogs_loudness_fields(self):
+        # Clients echo the rows they were served, loudness fields and all;
+        # rejecting those keys made every later add or edit fail. The
+        # served gains come from the catalog, never from what a row carried.
+        row = entry()
+        row["track"].update({"gainDb": -7.2, "peak": 0.91,
+                             "albumGainDb": -6.5, "albumPeak": 1.2})
+        self.assertEqual(self.create([row])[0], 201)
+        catalog = MappingCatalog([TrackEntry(
+            id=row["track"]["id"], title="Song", artist="Artist", album="Album",
+            track_no=1, duration_ms=1000, size=1, format="flac", has_art=False,
+            path="Artist/01 Song.flac",
+            gain_db=-7.2, peak=0.91, album_gain_db=-6.5, album_peak=1.2,
+        )])
+        saved = self.store.get(self.id, catalog)
+        track = saved["entries"][0]["track"]
+        self.assertEqual(track["id"], row["track"]["id"])
+        self.assertEqual(track["title"], "Song")
+        # The served row carries the catalog's loudness, like a catalog
+        # row does, so a playlist plays at its recorded level.
+        self.assertEqual((track["gainDb"], track["peak"]), (-7.2, 0.91))
+        self.assertEqual((track["albumGainDb"], track["albumPeak"]), (-6.5, 1.2))
+        # Echoing a served row back is exactly what every later edit does.
+        self.assertEqual(
+            self.store.mutate("PUT", self.id, self.edit(saved["entries"]))[0], 200)
+        # A row echoed without the loudness fields is still accepted.
+        plain = {k: v for k, v in row["track"].items() if k not in DERIVED_FIELDS}
+        self.assertEqual(
+            self.store.mutate("PUT", self.id, self.edit([{**row, "track": plain}], 2))[0], 200)
 
     def test_duplicates_reorder_remove_and_restart(self):
         a, b = entry(), entry()
