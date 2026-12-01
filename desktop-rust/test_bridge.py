@@ -200,11 +200,11 @@ class LocalTrackTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     request_track({**TRACK, "id": track_id})
         for url in (
-            f"http://music.example/v1/tracks/{TRACK['id']}/artwork",
             "https://i.ytimg.com/vi/dm4tkSNKfFI/default.jpg",
             f"https://music.example/v1/tracks/{TRACK['id']}/audio",
             f"https://music.example/elsewhere/v1/tracks/{TRACK['id']}/artwork",
             f"https://music.example/v1/tracks/{TRACK['id']}/artwork/",
+            f"ftp://music.example/v1/tracks/{TRACK['id']}/artwork",
         ):
             with self.subTest(url=url):
                 self.assertIsNone(bounded_artwork_url(url, TRACK["id"]))
@@ -212,6 +212,8 @@ class LocalTrackTests(unittest.TestCase):
             f"https://music.example/v1/tracks/{TRACK['id']}/artwork",
             f"https://music.example/ember/v1/tracks/{TRACK['id']}/artwork",
             f"http://127.0.0.1:18080/v1/tracks/{TRACK['id']}/artwork",
+            # The tailnet deployment: plain HTTP on a private address.
+            f"http://100.64.0.7:18080/v1/tracks/{TRACK['id']}/artwork",
         ):
             with self.subTest(url=url):
                 self.assertEqual(bounded_artwork_url(url, TRACK["id"]), url)

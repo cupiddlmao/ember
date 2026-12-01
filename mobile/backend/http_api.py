@@ -775,16 +775,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         """This server's own address, for minting artwork URLs.
 
         The Host header names the address the client already reached us on;
-        loopback keeps plain HTTP, everything else is the HTTPS deployment.
+        the scheme is the one the request actually arrived over, so the
+        minted URL is fetchable as given. A trusted reverse proxy may declare
+        the original scheme via X-Forwarded-Proto.
         """
         host = (self.headers.get("Host") or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9.\-]+(:[0-9]{1,5})?|\[[0-9a-fA-F:]+\](:[0-9]{1,5})?", host):
             host = "localhost"
-        scheme = (
-            "http"
-            if host.split(":")[0].strip("[]") in {"localhost", "127.0.0.1", "::1"}
-            else "https"
-        )
+        scheme = "http"
+        if self.client_address[0] in self.server.settings.trusted_proxies:
+            forwarded = (self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+            if forwarded in {"http", "https"}:
+                scheme = forwarded
         return f"{scheme}://{host}"
 
     def _local_guard(self) -> int | None:
@@ -813,7 +815,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json(
             200,
             {
-                "tracks": [entry.as_dict("/v1/local/tracks") for entry in rows],
+                "tracks": [
+                    entry.as_dict(f"{self._request_base()}/v1/tracks") for entry in rows
+                ],
                 "count": len(rows),
                 "scannedAt": self.server.local.scanned_at,
             },
