@@ -27,6 +27,7 @@ const SIDE_PANEL_WIDTH: i32 = 360;
 const HOME_CARD_GAP: u32 = 18;
 const HOME_CARD_MIN_WIDTH: i32 = 150;
 const PROGRESS_MAX: f64 = 1000.0;
+const SCRUB_DEBOUNCE_MS: u64 = 60;
 
 /// The corrective action for a missing music bridge. This one message names the
 /// variable and the restart because for a setup failure, that *is* the fix; the
@@ -299,6 +300,8 @@ fn activate(application: &gtk4::Application) {
         titlebar: player.titlebar,
         compact: Cell::new(false),
         progress_suppress,
+        scrub: ScrubState::default(),
+        scrub_commit_source: None,
         player_art: player.artwork,
         artwork_loader,
         tracks: Vec::new(),
@@ -1674,6 +1677,8 @@ struct AppUi {
     titlebar: crate::responsive::ResponsiveBar,
     compact: Cell<bool>,
     progress_suppress: Rc<Cell<bool>>,
+    scrub: ScrubState,
+    scrub_commit_source: Option<glib::SourceId>,
     player_art: ArtworkSlot,
     artwork_loader: Rc<RefCell<ArtworkLoader>>,
     tracks: Vec<Track>,
@@ -2212,6 +2217,7 @@ impl AppUi {
 
     fn begin_entry(&mut self, entry: &QueueEntry, refresh_lyrics: bool) {
         self.cancel_radio();
+        self.cancel_scrub();
         // A handoff seek belongs to the stream it arrived with, never to a
         // later local selection.
         self.pending_transfer_seek = None;
@@ -2335,6 +2341,7 @@ impl AppUi {
         if self.closing {
             return;
         }
+        self.cancel_scrub();
         if let Some(uri) = self.cached_playback.take() {
             self.player = None;
             if crate::cache::valid_local_uri(&uri) {
@@ -2469,6 +2476,7 @@ impl AppUi {
     }
 
     fn gate_stop(&mut self) {
+        self.cancel_scrub();
         if let Some(player) = self.player.as_ref() {
             let _ = player.stop();
         }
@@ -2822,6 +2830,7 @@ impl AppUi {
         self.player = None;
         self.prepared = None;
         self.playback.finish();
+        self.cancel_scrub();
         self.update_now_playing_labels();
         self.set_play_icon(false);
         self.refresh_transport();
@@ -2859,15 +2868,19 @@ impl AppUi {
             .set_size_request(if compact { 280 } else { 380 }, -1);
     }
 
+    fn show_progress_labels(&self, elapsed: u64, duration: u64) {
+        let text = format!("{} / {}", format_time(elapsed), format_time(duration));
+        self.progress_time.set_text(&text);
+        if let Some(fullscreen) = self.lyrics_fullscreen.as_ref() {
+            fullscreen.time_label.set_text(&text);
+        }
+    }
+
     /// Puts the progress bar and clock on a known playhead without seeking.
     /// Used right after a seek, where GStreamer's own position is briefly
     /// unknown while the flush prerolls.
     fn show_progress(&self, elapsed: u64, duration: u64) {
-        self.progress_time.set_text(&format!(
-            "{} / {}",
-            format_time(elapsed),
-            format_time(duration)
-        ));
+        self.show_progress_labels(elapsed, duration);
         let fraction = if duration > 0 {
             elapsed as f64 / duration as f64
         } else {
@@ -2876,19 +2889,109 @@ impl AppUi {
         self.progress_suppress.set(true);
         self.progress_scale.set_value(fraction * PROGRESS_MAX);
         self.progress_suppress.set(false);
-        if let Some(fullscreen) = self.lyrics_fullscreen.as_ref() {
-            fullscreen.time_label.set_text(&format!(
-                "{} / {}",
-                format_time(elapsed),
-                format_time(duration)
-            ));
-        }
         if let Some(mpris) = self.mpris.as_ref() {
             mpris.position(elapsed);
         }
     }
 
+    fn current_progress_duration(&self) -> u64 {
+        if let Some(snapshot) = self.playback_sync.mirrored() {
+            return snapshot
+                .track
+                .as_ref()
+                .and_then(|track| track.duration_ms)
+                .unwrap_or(0);
+        }
+        let fallback = self
+            .queue
+            .current()
+            .map(|entry| entry.track.duration_ms)
+            .unwrap_or(0);
+        self.player
+            .as_ref()
+            .and_then(Player::duration_ms)
+            .filter(|duration| *duration > 0)
+            .unwrap_or(fallback)
+    }
+
+    fn preview_scrub(&mut self, fraction: f64) {
+        let mut duration = self.scrub.preview_duration();
+        if duration == 0 {
+            duration = self.current_progress_duration();
+            self.scrub.set_preview_duration(duration);
+        }
+        let elapsed = seek_target(fraction, duration).unwrap_or(0);
+        self.show_progress_labels(elapsed, duration);
+    }
+
+    fn begin_scrub_drag(&mut self, button: Option<u32>) {
+        self.cancel_scrub_timer();
+        let duration = self.current_progress_duration();
+        self.scrub.begin_drag(button, duration);
+    }
+
+    fn end_scrub_drag(&mut self, button: Option<u32>) {
+        if self.scrub.end_drag(button) {
+            self.seek_to_progress(self.progress_scale.value() / PROGRESS_MAX);
+        }
+    }
+
+    fn on_progress_value_changed(&mut self, fraction: f64) {
+        match self.scrub.on_value_changed() {
+            ScrubValueAction::PreviewOnly => self.preview_scrub(fraction),
+            ScrubValueAction::ScheduleCommit => {
+                self.preview_scrub(fraction);
+                self.schedule_scrub_commit();
+            }
+        }
+    }
+
+    fn schedule_scrub_commit(&mut self) {
+        self.cancel_scrub_timer();
+        let weak = self.self_weak.clone();
+        self.scrub_commit_source = Some(glib::timeout_add_local_once(
+            Duration::from_millis(SCRUB_DEBOUNCE_MS),
+            move || {
+                let Some(app) = weak.upgrade() else {
+                    return;
+                };
+                let mut ui = app.borrow_mut();
+                ui.scrub_commit_source = None;
+                ui.commit_scheduled_scrub();
+            },
+        ));
+    }
+
+    fn commit_scheduled_scrub(&mut self) {
+        if self.closing {
+            self.scrub.cancel();
+            return;
+        }
+        if self.scrub.take_scheduled_commit() {
+            self.seek_to_progress(self.progress_scale.value() / PROGRESS_MAX);
+        }
+    }
+
+    fn cancel_scrub_timer(&mut self) {
+        if let Some(source) = self.scrub_commit_source.take() {
+            source.remove();
+        }
+    }
+
+    fn cancel_scrub(&mut self) {
+        self.cancel_scrub_timer();
+        self.scrub.cancel();
+    }
+
     fn refresh_progress(&self) {
+        let position = self.player.as_ref().and_then(Player::position_ms);
+        self.refresh_progress_with(position);
+    }
+
+    fn refresh_progress_with(&self, position: Option<u64>) {
+        if self.scrub.holds_bar() {
+            return;
+        }
         // Mirroring another device: its playhead is the truth, ticking on
         // between heartbeat replies.
         if let Some(snapshot) = self.playback_sync.mirrored() {
@@ -2902,11 +3005,7 @@ impl AppUi {
                 .mirror_position(Instant::now())
                 .unwrap_or(0)
                 .min(duration.max(snapshot.position_ms));
-            self.progress_time.set_text(&format!(
-                "{} / {}",
-                format_time(elapsed),
-                format_time(duration)
-            ));
+            self.show_progress_labels(elapsed, duration);
             let fraction = if duration > 0 {
                 elapsed as f64 / duration as f64
             } else {
@@ -2918,13 +3017,6 @@ impl AppUi {
             // A remote seek is always meaningful: the bar drives the active
             // device even when this one holds no queue at all.
             self.progress_scale.set_sensitive(!self.closing);
-            if let Some(fullscreen) = self.lyrics_fullscreen.as_ref() {
-                fullscreen.time_label.set_text(&format!(
-                    "{} / {}",
-                    format_time(elapsed),
-                    format_time(duration)
-                ));
-            }
             if let Some(mpris) = self.mpris.as_ref() {
                 mpris.position(elapsed);
             }
@@ -2942,7 +3034,7 @@ impl AppUi {
             .filter(|duration| *duration > 0)
             .unwrap_or(fallback_duration);
         let elapsed = bar_elapsed(
-            self.player.as_ref().and_then(Player::position_ms),
+            position,
             self.progress_scale.value() / PROGRESS_MAX,
             duration,
         );
@@ -2958,7 +3050,7 @@ impl AppUi {
         // audio the stream actually holds.
         let position = self.player.as_ref().and_then(Player::position_ms);
         self.playback.settle_seek(position);
-        self.refresh_progress();
+        self.refresh_progress_with(position);
     }
 
     fn tick_lastfm(&mut self) {
@@ -3358,14 +3450,13 @@ impl AppUi {
         let Some(target) = seek_target(fraction, duration) else {
             return;
         };
-        self.lastfm.break_continuity();
         match self.seek_player(target) {
             Ok(()) => {
                 // Land the bar on the target. GStreamer reports no position
                 // while the seek prerolls, so refreshing here would snap the
                 // bar back to the start and look like the song restarted.
                 self.show_progress(target, duration);
-                self.tick_lyrics();
+                self.sync_lyrics_to(target);
             }
             Err(message) => {
                 self.set_status(&message, true);
@@ -3611,6 +3702,7 @@ impl AppUi {
         if self.closing {
             return;
         }
+        self.cancel_scrub();
         if self.route_remote_transport("seek", json!(requested_ms.min(MAX_POSITION_MS))) {
             return;
         }
@@ -3642,7 +3734,7 @@ impl AppUi {
                 if let Some(mpris) = self.mpris.as_ref() {
                     mpris.seeked(target);
                 }
-                self.tick_lyrics();
+                self.sync_lyrics_to(target);
                 self.show_progress(target, duration);
             }
             Err(message) => self.set_status(&message, true),
@@ -4293,6 +4385,13 @@ impl AppUi {
     }
 
     fn tick_lyrics(&mut self) {
+        let Some(position) = self.player.as_ref().and_then(Player::position_ms) else {
+            return;
+        };
+        self.sync_lyrics_to(position);
+    }
+
+    fn sync_lyrics_to(&mut self, position: u64) {
         if self.closing || (!self.panel_open.get() && self.lyrics_fullscreen.is_none()) {
             return;
         }
@@ -4303,9 +4402,6 @@ impl AppUi {
         {
             return;
         }
-        let Some(position) = self.player.as_ref().and_then(Player::position_ms) else {
-            return;
-        };
         self.update_lyrics_highlight(position);
         self.update_fullscreen_highlight(position);
     }
@@ -4454,6 +4550,7 @@ impl AppUi {
         } else {
             start
         };
+        self.cancel_scrub();
         self.lastfm.break_continuity();
         match self.seek_player(target) {
             Ok(()) => {
@@ -4476,7 +4573,7 @@ impl AppUi {
                     }
                 }
                 self.set_status("Seeked to the selected lyric line.", false);
-                self.tick_lyrics();
+                self.sync_lyrics_to(target);
                 self.schedule_lyrics_scroll();
                 self.schedule_fullscreen_scroll();
             }
@@ -4485,6 +4582,7 @@ impl AppUi {
     }
 
     fn shutdown(&mut self) {
+        self.cancel_scrub();
         self.cancel_lyrics_scroll();
         if let Some(mut fullscreen) = self.lyrics_fullscreen.take() {
             fullscreen.cancel_scroll();
@@ -4821,6 +4919,52 @@ fn install_callbacks(
         }
     });
 
+    let progress_controller = gtk4::EventControllerLegacy::new();
+    progress_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = Rc::downgrade(ui);
+    progress_controller.connect_event(move |controller, event| {
+        if let Some(app) = weak.upgrade() {
+            match event.event_type() {
+                gdk::EventType::ButtonPress => {
+                    let button = event
+                        .downcast_ref::<gdk::ButtonEvent>()
+                        .map(gdk::ButtonEvent::button);
+                    if matches!(button, Some(1 | 2))
+                        && controller
+                            .widget()
+                            .is_some_and(|widget| widget.is_sensitive())
+                    {
+                        app.borrow_mut().begin_scrub_drag(button);
+                    }
+                }
+                gdk::EventType::TouchBegin => {
+                    if controller
+                        .widget()
+                        .is_some_and(|widget| widget.is_sensitive())
+                    {
+                        app.borrow_mut().begin_scrub_drag(None);
+                    }
+                }
+                gdk::EventType::ButtonRelease => {
+                    let button = event
+                        .downcast_ref::<gdk::ButtonEvent>()
+                        .map(gdk::ButtonEvent::button);
+                    if matches!(button, Some(1 | 2)) {
+                        app.borrow_mut().end_scrub_drag(button);
+                    }
+                }
+                gdk::EventType::TouchEnd
+                | gdk::EventType::TouchCancel
+                | gdk::EventType::GrabBroken => {
+                    app.borrow_mut().end_scrub_drag(None);
+                }
+                _ => {}
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    ui.borrow().progress_scale.add_controller(progress_controller);
+
     let suppress = Rc::clone(&ui.borrow().progress_suppress);
     let weak = Rc::downgrade(ui);
     ui.borrow()
@@ -4831,7 +4975,7 @@ fn install_callbacks(
             }
             if let Some(app) = weak.upgrade() {
                 app.borrow_mut()
-                    .seek_to_progress(scale.value() / PROGRESS_MAX);
+                    .on_progress_value_changed(scale.value() / PROGRESS_MAX);
             }
         });
 
@@ -5454,6 +5598,91 @@ fn bar_elapsed(position: Option<u64>, bar_fraction: f64, duration: u64) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrubValueAction {
+    /// A pointer drag is active: preview the target clock and defer seeking until release.
+    PreviewOnly,
+    /// Value changed outside a pointer drag (scroll wheel or arrow keys): debounce the seek.
+    ScheduleCommit,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrubState {
+    dragging: bool,
+    drag_button: Option<u32>,
+    moved: bool,
+    commit_pending: bool,
+    duration_ms: u64,
+}
+
+impl ScrubState {
+    fn begin_drag(&mut self, button: Option<u32>, duration_ms: u64) {
+        self.dragging = true;
+        self.drag_button = button;
+        self.moved = false;
+        self.commit_pending = false;
+        self.duration_ms = duration_ms;
+    }
+
+    fn on_value_changed(&mut self) -> ScrubValueAction {
+        if self.dragging {
+            self.moved = true;
+            ScrubValueAction::PreviewOnly
+        } else {
+            self.commit_pending = true;
+            ScrubValueAction::ScheduleCommit
+        }
+    }
+
+    fn end_drag(&mut self, button: Option<u32>) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        if let Some(released) = button
+            && self.drag_button.is_some()
+            && self.drag_button != Some(released)
+        {
+            return false;
+        }
+        let should_commit = self.moved;
+        self.dragging = false;
+        self.drag_button = None;
+        self.moved = false;
+        self.commit_pending = false;
+        self.duration_ms = 0;
+        should_commit
+    }
+
+    fn take_scheduled_commit(&mut self) -> bool {
+        if self.dragging || !self.commit_pending {
+            return false;
+        }
+        self.commit_pending = false;
+        self.duration_ms = 0;
+        true
+    }
+
+    fn cancel(&mut self) {
+        self.dragging = false;
+        self.drag_button = None;
+        self.moved = false;
+        self.commit_pending = false;
+        self.duration_ms = 0;
+    }
+
+    fn holds_bar(&self) -> bool {
+        self.dragging || self.commit_pending
+    }
+
+    fn preview_duration(&self) -> u64 {
+        self.duration_ms
+    }
+
+    fn set_preview_duration(&mut self, duration_ms: u64) {
+        self.duration_ms = duration_ms;
+    }
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -5576,6 +5805,54 @@ mod layout_tests {
         assert_eq!(bar_elapsed(Some(0), 0.5, 30_000), 0);
         assert_eq!(bar_elapsed(None, 0.0, 30_000), 0);
         assert_eq!(bar_elapsed(Some(40_000), 0.0, 30_000), 30_000);
+    }
+
+    #[test]
+    fn dragging_the_progress_bar_defers_seeking_until_release() {
+        let mut scrub = ScrubState::default();
+        assert!(!scrub.holds_bar());
+
+        scrub.begin_drag(Some(1), 180_000);
+        assert!(scrub.holds_bar());
+        assert_eq!(scrub.preview_duration(), 180_000);
+
+        // Motion events during the drag only preview the clock without seeking.
+        assert_eq!(scrub.on_value_changed(), ScrubValueAction::PreviewOnly);
+        assert_eq!(scrub.on_value_changed(), ScrubValueAction::PreviewOnly);
+        assert!(scrub.holds_bar());
+
+        // An unrelated mouse button release does not terminate the active drag.
+        assert!(!scrub.end_drag(Some(3)));
+        assert!(scrub.holds_bar());
+
+        // Releasing the drag button commits one seek and stops holding the bar.
+        assert!(scrub.end_drag(Some(1)));
+        assert!(!scrub.holds_bar());
+        assert_eq!(scrub.preview_duration(), 0);
+    }
+
+    #[test]
+    fn releasing_without_moving_does_not_issue_a_seek() {
+        let mut scrub = ScrubState::default();
+        scrub.begin_drag(Some(1), 180_000);
+        assert!(!scrub.end_drag(Some(1)));
+        assert!(!scrub.holds_bar());
+    }
+
+    #[test]
+    fn non_drag_value_changes_debounce_and_cancel_cleanly() {
+        let mut scrub = ScrubState::default();
+        assert_eq!(scrub.on_value_changed(), ScrubValueAction::ScheduleCommit);
+        assert!(scrub.holds_bar());
+        assert!(scrub.take_scheduled_commit());
+        assert!(!scrub.holds_bar());
+        assert!(!scrub.take_scheduled_commit());
+
+        // Track changes cancel pending debounced seeks.
+        assert_eq!(scrub.on_value_changed(), ScrubValueAction::ScheduleCommit);
+        scrub.cancel();
+        assert!(!scrub.holds_bar());
+        assert!(!scrub.take_scheduled_commit());
     }
 
     /// Renders the widget at its current style and returns one pixel, so a CSS
