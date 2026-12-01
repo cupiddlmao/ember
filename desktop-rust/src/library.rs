@@ -174,8 +174,37 @@ impl LibraryState {
         }
         let mut recommended = std::collections::HashSet::new();
         for track in &self.recommendations {
-            track.playable()?;
-            if !recommended.insert(&track.id) {
+            if track.source == "remote" {
+                // A not-yet-downloaded suggestion is metadata only: nothing
+                // can queue it until the desktop has fetched the recording.
+                // It names no id and carries bounded text only.
+                if !track.id.is_empty()
+                    || track.title.trim().is_empty()
+                    || track.artist.trim().is_empty()
+                    || track.title.chars().count() > 300
+                    || track.artist.chars().count() > 300
+                    || track.title.chars().any(char::is_control)
+                    || track.artist.chars().any(char::is_control)
+                    || track.artwork_url.is_some()
+                {
+                    return Err("Invalid recommendations".into());
+                }
+            } else {
+                track.playable()?;
+            }
+            // A suggestion is unique by the recording it names, or - when it
+            // names none yet - by the title and artist it will be fetched
+            // under.
+            let identity = if track.id.is_empty() {
+                format!(
+                    "{}\u{1}{}",
+                    track.title.trim().to_lowercase(),
+                    track.artist.trim().to_lowercase()
+                )
+            } else {
+                track.id.clone()
+            };
+            if !recommended.insert(identity) {
                 return Err("Invalid recommendations".into());
             }
         }
@@ -269,11 +298,18 @@ fn visible_recommendations(recommendations: &[LibraryTrack], entries: &[Entry]) 
             let title = track.title.trim().to_lowercase();
             let artist = track.artist.trim().to_lowercase();
             let present = entries.iter().any(|entry| {
-                entry.track.id == track.id
+                (!track.id.is_empty() && entry.track.id == track.id)
                     || (entry.track.title.trim().to_lowercase() == title
                         && entry.track.artist.trim().to_lowercase() == artist)
             });
-            !present && seen.insert(track.id.clone())
+            // A not-yet-downloaded suggestion has no recording id; its
+            // identity is the title and artist it will be fetched under.
+            let identity = if track.id.is_empty() {
+                format!("{title}\u{1}{artist}")
+            } else {
+                track.id.clone()
+            };
+            !present && seen.insert(identity)
         })
         .cloned()
         .collect()
@@ -1231,24 +1267,47 @@ fn recommendation_row(
     text.append(&title);
     text.append(&artist);
     row.append(&text);
-    let duration = label(&recommendation_duration(track.duration_ms), "song-duration");
+    let remote = track.source == "remote";
+    let duration = label(
+        &if remote {
+            // Nothing to play yet: say what the row is instead of a clock.
+            "Not in your library".to_owned()
+        } else {
+            recommendation_duration(track.duration_ms)
+        },
+        "song-duration",
+    );
     duration.set_valign(gtk4::Align::Center);
     row.append(&duration);
     // A suggestion is playable on its own; the row does not need to be in the
     // playlist first. Map it exactly like the add path maps it, so the queued
-    // track has the same URI and validated metadata.
-    let playable = track.playable().ok();
+    // track has the same URI and validated metadata. A suggestion the library
+    // does not hold yet has nothing to map: Play and Add fetch it first and
+    // then go on with the click.
+    let playable = if remote { None } else { track.playable().ok() };
     let play = button("Play");
     play.add_css_class("library-secondary");
     play.add_css_class("recommendation-play");
     play.set_valign(gtk4::Align::Center);
-    play.set_sensitive(playable.is_some());
-    play.set_tooltip_text(Some(&format!("Play {}", track.title)));
+    play.set_sensitive(remote || playable.is_some());
+    play.set_tooltip_text(Some(&if remote {
+        format!("Download and play {}", track.title)
+    } else {
+        format!("Play {}", track.title)
+    }));
     play.update_property(&[gtk4::accessible::Property::Label(&format!(
         "Play {} by {}",
         track.title, track.artist
     ))]);
-    if let Some(playable) = playable {
+    if remote {
+        let play_tx = tx.clone();
+        let command = fetch_command(track, None);
+        play.connect_clicked(move |button| {
+            // One click, one fetch: the row repaints when the download lands.
+            button.set_sensitive(false);
+            let _ = play_tx.send(Action::Store(command.clone()));
+        });
+    } else if let Some(playable) = playable {
         let play_tx = tx.clone();
         play.connect_clicked(move |_| {
             let _ = play_tx.send(Action::Play(vec![playable.clone()], 0));
@@ -1260,23 +1319,49 @@ fn recommendation_row(
     add.add_css_class("recommendation-add");
     add.set_valign(gtk4::Align::Center);
     add.set_sensitive(editable);
-    add.set_tooltip_text(Some(&format!("Add {} to this playlist", track.title)));
+    add.set_tooltip_text(Some(&if remote {
+        format!("Download {} and add it to this playlist", track.title)
+    } else {
+        format!("Add {} to this playlist", track.title)
+    }));
     add.update_property(&[gtk4::accessible::Property::Label(&format!(
         "Add {} by {} to this playlist",
         track.title, track.artist
     ))]);
-    let command = json!({"operation": "add", "id": detail.id.clone(), "track": track});
     let weak = Rc::downgrade(pane);
-    add.connect_clicked(move |button| {
-        // One click, one append: a second click before the receipt arrives
-        // would otherwise replay the queued command and add a duplicate.
-        button.set_sensitive(false);
-        if let Some(pane) = weak.upgrade() {
-            LibraryPane::request(&pane, command.clone());
-        }
-    });
+    if remote {
+        let command = fetch_command(track, Some(&detail.id));
+        add.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            if let Some(pane) = weak.upgrade() {
+                LibraryPane::store_command(&pane, command.clone());
+            }
+        });
+    } else {
+        let command = json!({"operation": "add", "id": detail.id.clone(), "track": track});
+        add.connect_clicked(move |button| {
+            // One click, one append: a second click before the receipt arrives
+            // would otherwise replay the queued command and add a duplicate.
+            button.set_sensitive(false);
+            if let Some(pane) = weak.upgrade() {
+                LibraryPane::request(&pane, command.clone());
+            }
+        });
+    }
     row.append(&add);
     row
+}
+
+/// The fetch-on-demand command behind Play and Add on a suggested recording
+/// the library does not hold yet: download it, then go on with the click.
+fn fetch_command(track: &LibraryTrack, playlist: Option<&str>) -> Value {
+    let mut command = json!({"op": "fetch", "title": track.title, "artist": track.artist});
+    if let Some(id) = playlist {
+        command["playlist"] = json!(id);
+    } else {
+        command["play"] = json!(true);
+    }
+    command
 }
 
 /// The Home rail starts hidden so an empty "Shared playlists" header cannot
@@ -1731,6 +1816,14 @@ impl LibraryPane {
         };
         let editable = p.state.online && !p.state.pending;
         p.render_recommendations(pane, &detail, editable);
+    }
+
+    /// Forget the current suggestions so the next library reply refetches
+    /// them: a fetch-on-demand download changes what the section should show.
+    pub fn invalidate_recommendations(pane: &Rc<RefCell<Self>>) {
+        if let Ok(mut p) = pane.try_borrow_mut() {
+            p.recommendations_for = None;
+        }
     }
 
     /// Fetch suggestions for the open playlist once, when it is opened.
@@ -3811,6 +3904,58 @@ mod tests {
         let mut too_long = recommended;
         too_long.recommendation_error = "x".repeat(1001);
         assert!(too_long.validate().is_err());
+    }
+
+    #[test]
+    fn remote_recommendations_are_metadata_only_until_they_are_fetched() {
+        let mut state = state().validate().unwrap();
+        let remote = LibraryTrack {
+            id: String::new(),
+            title: "Sunset".into(),
+            artist: "Lucki".into(),
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url: None,
+            source: "remote".into(),
+            gain_db: None,
+            peak: None,
+        };
+        state.recommendations = vec![remote.clone()];
+        let state = state.validate().expect("a text-only remote row is valid");
+        let mut claims_id = state.clone();
+        claims_id.recommendations[0].id = "aaaaaaaaaaaaaaaa".into();
+        assert!(
+            claims_id.validate().is_err(),
+            "a remote row must not name a recording before it is downloaded"
+        );
+        let mut claims_artwork = state.clone();
+        claims_artwork.recommendations[0].artwork_url = Some("https://evil.test/a.jpg".into());
+        assert!(claims_artwork.validate().is_err());
+        // Two suggestions of the same song under no id collide by name; two
+        // different songs stand side by side.
+        let mut twice = state.clone();
+        twice.recommendations = vec![remote.clone(), remote.clone()];
+        assert!(twice.validate().is_err());
+        let mut other = remote.clone();
+        other.title = "Self Care".into();
+        let mut side_by_side = state.clone();
+        side_by_side.recommendations = vec![remote.clone(), other.clone()];
+        assert!(side_by_side.validate().is_ok());
+        // A remote row stays in the section until the playlist holds its
+        // title and artist, whatever the download is later called.
+        let entries = state.detail.as_ref().unwrap().entries.clone().unwrap();
+        assert_eq!(visible_recommendations(&[remote.clone(), other.clone()], &entries).len(), 2);
+        let mut held = entries[0].clone();
+        held.track.title = "Sunset".into();
+        held.track.artist = "Lucki".into();
+        assert_eq!(
+            visible_recommendations(&[remote.clone(), other.clone()], std::slice::from_ref(&held))
+                .iter()
+                .map(|track| track.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Self Care"],
+            "a downloaded suggestion drops out of the section by name"
+        );
     }
 
     #[test]

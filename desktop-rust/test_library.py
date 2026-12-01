@@ -114,6 +114,42 @@ class LibraryTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(client.valid_artwork(bad, "0123456789abcdef"))
 
+    def test_recommendation_rows_accept_suggestions_the_library_does_not_hold(self):
+        # A suggestion no recording backs yet travels as a remote row the
+        # desktop fetches on demand: no recording id, and a source no
+        # playlist accepts, so it can never be stored before it is downloaded.
+        row = client.recommendation_track(
+            {"title": "Sunset", "artist": "Lucki", "source": "remote"}
+        )
+        self.assertEqual(
+            row,
+            {
+                "id": "",
+                "title": "Sunset",
+                "artist": "Lucki",
+                "album": "",
+                "durationMs": 0,
+                "artworkUrl": None,
+                "source": "remote",
+            },
+        )
+        # A remote row never claims a recording id, and an empty id is only
+        # ever legal on one.
+        for bad in (
+            {
+                "id": "0123456789abcdef",
+                "title": "Sunset",
+                "artist": "Lucki",
+                "source": "remote",
+            },
+            {"id": "", "title": "Sunset", "artist": "Lucki"},
+            {"title": " ", "artist": "Lucki", "source": "remote"},
+            {"title": "Sunset", "artist": "bad\x01name", "source": "remote"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    client.recommendation_track(bad)
+
     def test_multiple_playlists_duplicate_occurrences_edit_and_delete(self):
         first = self.create(); self.create("Second")
         state = self.call("add", id=first["id"], track=TRACK)

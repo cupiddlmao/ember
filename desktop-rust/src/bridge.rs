@@ -86,6 +86,7 @@ pub enum JobKind {
     StoreSearch,
     StoreDownload,
     StoreMatch,
+    StoreFetch,
 }
 
 #[derive(Debug)]
@@ -104,6 +105,7 @@ pub enum BridgePayload {
     StoreSearch(crate::store::StoreSearchData),
     StoreDownload(crate::store::StoreReceipt),
     StoreMatch(crate::store::StoreMatchData),
+    StoreFetch(crate::store::StoreFetchData),
 }
 
 #[derive(Debug)]
@@ -682,6 +684,7 @@ impl Worker {
             JobKind::StoreSearch => "ember-bridge-store-search",
             JobKind::StoreDownload => "ember-bridge-store-download",
             JobKind::StoreMatch => "ember-bridge-store-match",
+            JobKind::StoreFetch => "ember-bridge-store-fetch",
         };
         thread::Builder::new()
             .name(name.to_owned())
@@ -753,7 +756,7 @@ fn worker_loop(
                     } else if kind == JobKind::CsvImport {
                         // A large import uploads and verifies against the tailnet.
                         Duration::from_secs(300)
-                    } else if kind == JobKind::StoreDownload {
+                    } else if matches!(kind, JobKind::StoreDownload | JobKind::StoreFetch) {
                         // One downloaded recording: streamrip runs, then the
                         // file uploads to the shared library.
                         Duration::from_secs(600)
@@ -869,6 +872,16 @@ fn worker_loop(
                     .map_err(|_| BridgeError::invalid_response())
                     .map(BridgePayload::StoreMatch)
                 }),
+                JobKind::StoreFetch => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    crate::store::StoreFetchData::parse(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())
+                    .map(BridgePayload::StoreFetch)
+                }),
             });
 
         let _ = tx.send(JobResult {
@@ -891,6 +904,7 @@ pub struct BridgeService {
     store_search: WorkerControl,
     store_download: WorkerControl,
     store_match: WorkerControl,
+    store_fetch: WorkerControl,
     shutdown: Arc<AtomicBool>,
     next_sequence: AtomicU64,
 }
@@ -1061,7 +1075,7 @@ impl BridgeService {
                 return Err(error);
             }
         };
-        let store_match = match Worker::spawn(config, JobKind::StoreMatch, tx, Arc::clone(&shutdown)) {
+        let store_match = match Worker::spawn(config.clone(), JobKind::StoreMatch, tx.clone(), Arc::clone(&shutdown)) {
             Ok(worker) => worker,
             Err(error) => {
                 shutdown.store(true, Ordering::SeqCst);
@@ -1078,6 +1092,24 @@ impl BridgeService {
                 return Err(error);
             }
         };
+        let store_fetch = match Worker::spawn(config, JobKind::StoreFetch, tx, Arc::clone(&shutdown)) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                lastfm.cancel();
+                csv_import.cancel();
+                store_search.cancel();
+                store_download.cancel();
+                store_match.cancel();
+                return Err(error);
+            }
+        };
         Ok(Self {
             search,
             resolve,
@@ -1090,6 +1122,7 @@ impl BridgeService {
             store_search,
             store_download,
             store_match,
+            store_fetch,
             shutdown,
             next_sequence: AtomicU64::new(0),
         })
@@ -1237,6 +1270,25 @@ impl BridgeService {
         self.store_match.submit(QueuedJob {
             seq,
             request: QueuedRequest::Store(serde_json::json!({"op": "match", "items": items})),
+        });
+        Ok(seq)
+    }
+
+    /// Resolve one suggested recording to its best catalog hit and download
+    /// it: the fetch-on-demand path behind a recommendation the library does
+    /// not hold yet.
+    pub fn submit_store_fetch(&self, title: &str, artist: &str) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.store_fetch.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Store(serde_json::json!({
+                "op": "fetch",
+                "title": title,
+                "artist": artist,
+            })),
         });
         Ok(seq)
     }

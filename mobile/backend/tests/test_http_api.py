@@ -494,6 +494,53 @@ class ApiTests(unittest.TestCase):
             [f"Suggested Seed {index}" for index in (0, 2, 4, 6, 8)],
         )
 
+    def test_playlist_recommendations_keep_suggestions_the_library_does_not_hold(self):
+        playlist = self.create_library_playlist(2)
+        self.server.lastfm.key = "test-key"
+        self.server.lastfm.call = lambda method, **params: {
+            "similartracks": {
+                "track": [
+                    {"name": "Held " + params["track"], "artist": {"name": params["artist"]}},
+                    {"name": "Missing " + params["track"], "artist": {"name": "Nobody"}},
+                ]
+            }
+        }
+        original_match = self.server.local.match
+
+        def decline_missing(row):
+            if str(row.get("title") or "").startswith("Missing"):
+                self.catalog.matched.append(dict(row))
+                return None
+            return original_match(row)
+
+        self.server.local.match = decline_missing
+        status, _, raw = self.request(
+            f"/v1/library/playlists/{playlist['id']}/recommendations", method="POST"
+        )
+        self.assertEqual(status, 200)
+        tracks = json.loads(raw)["tracks"]
+        self.assertEqual(len(tracks), 4)
+        # Suggestions the library holds keep the full library shape; the rest
+        # travel as remote rows the desktop can fetch on demand.
+        held = [track for track in tracks if track.get("source") != "remote"]
+        self.assertEqual(
+            [track["title"] for track in held], ["Held Seed 0", "Held Seed 1"]
+        )
+        remote = [track for track in tracks if track.get("source") == "remote"]
+        self.assertEqual(
+            [track["title"] for track in remote], ["Missing Seed 0", "Missing Seed 1"]
+        )
+        for row in remote:
+            self.assertEqual(
+                set(row),
+                {"id", "title", "artist", "album", "durationMs", "artworkUrl", "source"},
+            )
+            # No recording id, so no playlist can ever store the row before
+            # the desktop has downloaded it.
+            self.assertEqual(row["id"], "")
+            self.assertEqual(row["artist"], "Nobody")
+            self.assertEqual(row["durationMs"], 0)
+
     def test_playlist_recommendations_require_auth_and_post(self):
         playlist = self.create_library_playlist(1)
         path = f"/v1/library/playlists/{playlist['id']}/recommendations"

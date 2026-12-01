@@ -455,18 +455,36 @@ def valid_artwork(value, track_id):
 
 
 def recommendation_track(value):
-    """One suggested recording, shaped like a library track so Add can reuse it."""
+    """One suggested recording, shaped like a library track so Add can reuse it.
+
+    A suggestion the library does not hold yet travels as a "remote" row
+    with no recording id: the desktop fetches it on demand, and it can
+    never be stored in a playlist before it is downloaded.
+    """
     if not isinstance(value, dict):
         raise ValueError("Invalid recommendation.")
-    track_id, title, artist = value.get("id"), value.get("title"), value.get("artist")
-    if not isinstance(track_id, str) or not TRACK_ID.fullmatch(track_id):
-        raise ValueError("Invalid recommendation.")
+    title, artist = value.get("title"), value.get("artist")
     if any(
         not isinstance(text, str)
         or not 1 <= len(text.strip()) <= 300
         or any(ord(character) < 32 for character in text)
         for text in (title, artist)
     ):
+        raise ValueError("Invalid recommendation.")
+    if value.get("source") == "remote":
+        if value.get("id") not in (None, ""):
+            raise ValueError("Invalid recommendation.")
+        return {
+            "id": "",
+            "title": title.strip(),
+            "artist": artist.strip(),
+            "album": "",
+            "durationMs": 0,
+            "artworkUrl": None,
+            "source": "remote",
+        }
+    track_id = value.get("id")
+    if not isinstance(track_id, str) or not TRACK_ID.fullmatch(track_id):
         raise ValueError("Invalid recommendation.")
     duration = value.get("durationMs", 0)
     if type(duration) is not int or not 0 <= duration <= 86_400_000:
