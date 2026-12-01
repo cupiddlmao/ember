@@ -1,4 +1,4 @@
-use crate::model::{valid_artwork_url, valid_cover_url};
+use crate::model::{valid_artwork_url, valid_catalog_artwork_url, valid_cover_url};
 use crate::tint::Tint;
 use gtk4::gio;
 use gtk4::prelude::*;
@@ -135,8 +135,9 @@ impl Default for ArtworkLoader {
 
 impl ArtworkLoader {
     pub fn request(loader: &Rc<RefCell<Self>>, url: &str, slot: ArtworkSlot) {
-        // Playlist covers are pictures too, minted on their own route.
-        if !valid_artwork_url(url) && !valid_cover_url(url) {
+        // Playlist covers are pictures too, minted on their own route, and a
+        // suggestion the library does not hold shows the catalog's cover.
+        if !valid_artwork_url(url) && !valid_cover_url(url) && !valid_catalog_artwork_url(url) {
             slot.clear();
             return;
         }

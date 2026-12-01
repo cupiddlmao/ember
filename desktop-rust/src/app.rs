@@ -262,7 +262,7 @@ fn activate(application: &gtk4::Application) {
         store_receipt: crate::store::StoreReceipt::default(),
         store_total: 0,
         store_current_label: String::new(),
-        store_fetch_intents: std::collections::VecDeque::new(),
+        store_fetch_queue: crate::store::SuggestQueue::default(),
         recommendations_seq: 0,
         recommendations_id: String::new(),
         nav_library: sidebar.library_button,
@@ -1629,7 +1629,8 @@ struct AppUi {
     store_current_label: String,
     /// Intents waiting for their fetch-on-demand download, in click order.
     /// The fetch worker runs one job at a time, so this lines up exactly.
-    store_fetch_intents: std::collections::VecDeque<crate::store::SuggestFetch>,
+    /// Downloads asked for by a click, one at a time.
+    store_fetch_queue: crate::store::SuggestQueue,
     recommendations_seq: u64,
     recommendations_id: String,
     nav_library: gtk4::Button,
@@ -1874,13 +1875,15 @@ impl AppUi {
                 self.store_run_next();
             }
             JobKind::StoreFetch => {
-                let intent = self.store_fetch_intents.pop_front();
+                let intent = self.store_fetch_queue.finish();
                 let result = match job.result {
                     Ok(BridgePayload::StoreFetch(data)) => Ok(data),
                     Err(error) => Err(error.message().to_owned()),
                     Ok(_) => Err("The download did not return a result.".to_owned()),
                 };
                 self.store_fetch_result(result, intent);
+                // The next click's download starts now that this one landed.
+                self.store_fetch_next();
             }
             JobKind::Search if job.seq == self.search_seq => match job.result {
                 Ok(BridgePayload::Search(tracks)) => self.show_search_results(tracks),
@@ -1915,6 +1918,41 @@ impl AppUi {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Start the next queued fetch when nothing is running.
+    ///
+    /// The bridge's fetch worker takes one job at a time, and a new job
+    /// replaces the one it is running. Two clicks must therefore not be two
+    /// submissions: the second waits its turn, so nothing is cancelled.
+    fn store_fetch_next(&mut self) {
+        let Some(fetch) = self.store_fetch_queue.start_next() else {
+            return;
+        };
+        let submitted = self
+            .bridge
+            .as_ref()
+            .map(|bridge| bridge.submit_store_fetch(&fetch.title, &fetch.artist));
+        match submitted {
+            Some(Ok(_)) => {
+                let waiting = self.store_fetch_queue.waiting();
+                let message = if waiting > 0 {
+                    format!(
+                        "Fetching {}\u{2026} ({} more queued)",
+                        fetch.label, waiting
+                    )
+                } else {
+                    format!("Fetching {}\u{2026}", fetch.label)
+                };
+                self.set_status(&message, false);
+            }
+            _ => {
+                // Nothing started: let the next one try.
+                self.store_fetch_queue.finish();
+                self.set_status("Music bridge unavailable.", true);
+                self.store_fetch_next();
+            }
         }
     }
 
@@ -4906,6 +4944,8 @@ fn install_callbacks(
                             // Play or Add on a recommended recording the
                             // library does not hold yet: fetch it on demand,
                             // then go on with the click that asked for it.
+                            // Several clicks make a queue: the second waits
+                            // for the first download instead of replacing it.
                             let title = command
                                 .get("title")
                                 .and_then(serde_json::Value::as_str)
@@ -4927,22 +4967,13 @@ fn install_callbacks(
                                     .then_some(crate::store::SuggestIntent::Play)
                                 });
                             if let Some(intent) = intent {
-                                let submitted = ui
-                                    .bridge
-                                    .as_ref()
-                                    .map(|bridge| bridge.submit_store_fetch(&title, &artist));
-                                match submitted {
-                                    Some(Ok(_)) => {
-                                        ui.set_status(&format!("Fetching {}\u{2026}", label), false);
-                                        ui.store_fetch_intents.push_back(crate::store::SuggestFetch {
-                                            intent,
-                                            label,
-                                        });
-                                    }
-                                    _ => {
-                                        ui.set_status("Music bridge unavailable.", true);
-                                    }
-                                }
+                                ui.store_fetch_queue.push(crate::store::SuggestFetch {
+                                    intent,
+                                    label,
+                                    title,
+                                    artist,
+                                });
+                                ui.store_fetch_next();
                             }
                         }
                         _ => {}

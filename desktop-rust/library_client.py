@@ -500,6 +500,28 @@ def recommendation_track(value):
     }
 
 
+# The music catalog lives in the bridge next door. When the bridge is
+# running, it hands over a lookup that names the cover for a suggestion
+# the library does not hold; without one, those rows keep their
+# placeholder.
+cover_lookup = None
+
+
+def suggestion_covers(rows) -> None:
+    """Let the catalog name the cover of the suggestions that lack one.
+
+    A picture is never worth a broken section: a catalog that cannot answer
+    leaves the row as it was.
+    """
+    lookup = cover_lookup
+    if lookup is None:
+        return
+    try:
+        lookup(rows)
+    except Exception:
+        return
+
+
 def refresh_recommendations(server, key, playlist_id, state):
     """Refresh one playlist's suggestions, keeping failures inside the section.
 
@@ -532,6 +554,9 @@ def refresh_recommendations(server, key, playlist_id, state):
             state["recommendations"].append(recommendation_track(track))
         except ValueError:
             continue
+    # A suggestion the library does not hold has no artwork of its own:
+    # the catalog names the cover the store shows for that song.
+    suggestion_covers(state["recommendations"])
 
 
 def cached_state(path):
