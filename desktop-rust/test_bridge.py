@@ -29,6 +29,7 @@ from bridge import (
     normalize_lyrics_payload,
     request_track,
     store_action,
+    suggestion_covers,
     track_from_row,
 )
 
@@ -517,6 +518,73 @@ class StoreBridgeTests(unittest.TestCase):
         self.out = io.StringIO()
         store_action(command, self.out)
         return self.envelope()
+
+    def test_suggestions_borrow_the_catalogs_cover(self):
+        # A suggestion the library does not hold has no artwork of its
+        # own: the catalog names the picture the store shows for it.
+        self.stub.search_rows = [
+            {
+                "id": 3135556,
+                "title": "Awake",
+                "artist": {"name": "Tycho"},
+                "album": {
+                    "name": "Awake",
+                    "cover_medium": "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg",
+                },
+                "duration": 284,
+            }
+        ]
+        state = {
+            "recommendations": [
+                {
+                    "id": "",
+                    "title": "Awake",
+                    "artist": "Tycho",
+                    "album": "",
+                    "durationMs": 0,
+                    "artworkUrl": None,
+                    "source": "remote",
+                },
+                {
+                    "id": "0123456789abcdef",
+                    "title": "Held",
+                    "artist": "Tycho",
+                    "album": "",
+                    "durationMs": 1000,
+                    "artworkUrl": "https://homelab.example/v1/tracks/0123456789abcdef/artwork",
+                    "source": "local",
+                },
+            ]
+        }
+        suggestion_covers(state["recommendations"])
+        remote, held = state["recommendations"]
+        self.assertEqual(
+            remote["artworkUrl"],
+            "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg",
+        )
+        # A row the library already holds keeps its own artwork.
+        self.assertEqual(
+            held["artworkUrl"],
+            "https://homelab.example/v1/tracks/0123456789abcdef/artwork",
+        )
+
+    def test_suggestions_without_a_catalog_cover_keep_their_placeholder(self):
+        self.stub.search_rows = []
+        state = {
+            "recommendations": [
+                {
+                    "id": "",
+                    "title": "Nothing",
+                    "artist": "Nobody",
+                    "album": "",
+                    "durationMs": 0,
+                    "artworkUrl": None,
+                    "source": "remote",
+                }
+            ]
+        }
+        suggestion_covers(state["recommendations"])
+        self.assertIsNone(state["recommendations"][0]["artworkUrl"])
 
     def test_search_returns_shaped_hits(self):
         self.stub.search_rows = [

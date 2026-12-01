@@ -271,6 +271,51 @@ class LibraryTests(unittest.TestCase):
         state = self.call("recommendations", id=detail["id"])
         self.assertEqual(state["recommendations"], [])
 
+    def test_a_suggestion_the_library_lacks_takes_the_catalogs_cover(self):
+        detail = self.create()
+        # The playlist needs a song: Last.fm suggests from what it holds.
+        self.call("add", id=detail["id"], track=TRACK)
+        self.server.lastfm.key = "test-key"
+        self.server.lastfm.call = lambda method, **params: {"similartracks": {"track": [
+            {"name": "Sunset", "artist": {"name": "Lucki"}}]}}
+        cover = "https://cdn-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg"
+        seen = {}
+
+        def lookup(rows):
+            seen["rows"] = list(rows)
+            for row in rows:
+                if not row.get("id"):
+                    row["artworkUrl"] = cover
+
+        # The library does not hold the suggestion, so it travels as a
+        # remote row with no artwork of its own.
+        catalog_match = self.server.local.match
+
+        def decline(row):
+            if row.get("title") == "Sunset":
+                return None
+            return catalog_match(row)
+
+        self.server.local.match = decline
+        original = client.cover_lookup
+        client.cover_lookup = lookup
+        try:
+            state = self.call("recommendations", id=detail["id"])
+        finally:
+            client.cover_lookup = original
+        [suggestion] = state["recommendations"]
+        # The suggestion the library does not hold shows the catalog's cover,
+        # and the row is cached with it.
+        self.assertEqual(suggestion["artworkUrl"], cover)
+        self.assertEqual(seen["rows"][0]["title"], "Sunset")
+        cached_path = next(
+            path for path in client.root().glob("*.json") if path.name != "connection.json"
+        )
+        cached = json.loads(cached_path.read_text())
+        self.assertEqual(
+            cached["recommendations"][0]["artworkUrl"], cover
+        )
+
     def test_recommendation_failures_stay_inside_the_section(self):
         detail = self.create()
         original = client.request_json

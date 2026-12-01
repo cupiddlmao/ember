@@ -294,6 +294,7 @@ impl StoreReceipt {
 }
 
 /// What to do with a recording once its fetch-on-demand download lands.
+#[derive(Clone, Debug, PartialEq)]
 pub enum SuggestIntent {
     /// Append the downloaded recording to this playlist.
     Add(String),
@@ -302,10 +303,52 @@ pub enum SuggestIntent {
 }
 
 /// One queued fetch-on-demand download: its intent and a name for messages.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SuggestFetch {
     pub intent: SuggestIntent,
     /// "Artist - Title", for status messages.
     pub label: String,
+    /// The recording to look for in the catalog.
+    pub title: String,
+    pub artist: String,
+}
+
+/// The queue of fetch-on-demand downloads.
+///
+/// The bridge's fetch worker runs one job at a time and a new job replaces
+/// the one it is running, so a second click must not become a second
+/// submission. Downloads wait here instead: one runs, the rest follow.
+#[derive(Default)]
+pub struct SuggestQueue {
+    pending: std::collections::VecDeque<SuggestFetch>,
+    running: Option<SuggestFetch>,
+}
+
+impl SuggestQueue {
+    /// A click asked for this download.
+    pub fn push(&mut self, fetch: SuggestFetch) {
+        self.pending.push_back(fetch);
+    }
+
+    /// The next download to start, when nothing is running yet.
+    pub fn start_next(&mut self) -> Option<SuggestFetch> {
+        if self.running.is_some() {
+            return None;
+        }
+        let fetch = self.pending.pop_front()?;
+        self.running = Some(fetch.clone());
+        Some(fetch)
+    }
+
+    /// The download that just landed.
+    pub fn finish(&mut self) -> Option<SuggestFetch> {
+        self.running.take()
+    }
+
+    /// Downloads asked for and not finished yet.
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
+    }
 }
 
 /// One suggested recording resolved to a catalog hit and downloaded.
@@ -351,6 +394,34 @@ mod tests {
         // the catalog named a foreign host.
         assert_eq!(data.hits[1].duration_ms, 0);
         assert!(data.hits[1].artwork_url.is_none());
+    }
+
+    #[test]
+    fn fetch_downloads_wait_for_their_turn() {
+        // Two clicks must not become two submissions: the bridge's fetch
+        // worker replaces the job it is running, so the second download has
+        // to wait for the first to land.
+        let mut queue = SuggestQueue::default();
+        let fetch = |title: &str| SuggestFetch {
+            intent: SuggestIntent::Add("playlist".into()),
+            label: format!("Artist - {title}"),
+            title: title.into(),
+            artist: "Artist".into(),
+        };
+        queue.push(fetch("One"));
+        queue.push(fetch("Two"));
+        let first = queue.start_next().expect("the first download starts");
+        assert_eq!(first.title, "One");
+        // A second click while the first runs waits instead of replacing it.
+        assert!(queue.start_next().is_none());
+        assert_eq!(queue.waiting(), 1);
+        // The first lands, then the second starts.
+        assert_eq!(queue.finish().map(|done| done.title), Some("One".into()));
+        let second = queue.start_next().expect("the second download starts");
+        assert_eq!(second.title, "Two");
+        assert_eq!(queue.finish().map(|done| done.title), Some("Two".into()));
+        assert!(queue.start_next().is_none());
+        assert_eq!(queue.waiting(), 0);
     }
 
     #[test]
