@@ -730,5 +730,80 @@ class RateLimiterTests(unittest.TestCase):
         self.assertTrue(limiter.allow("two"))
 
 
+class CorsTests(unittest.TestCase):
+    """The Discord client reads the playback roster from a web origin."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        settings = Settings(
+            token=TOKEN,
+            library_dir=Path(self.temporary.name) / "library",
+            cors_origins=frozenset({"https://discord.com"}),
+        )
+        self.server = create_server(settings, address=("127.0.0.1", 0))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+        self.port = self.server.server_address[1]
+
+    def _stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def call(self, path, method="GET", origin=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        sent = {"Authorization": f"Bearer {TOKEN}"}
+        if origin:
+            sent["Origin"] = origin
+        sent.update(headers or {})
+        try:
+            connection.request(method, path, headers=sent)
+            response = connection.getresponse()
+            return response.status, response, response.read()
+        finally:
+            connection.close()
+
+    def test_an_allowed_origin_reads_the_playback_roster(self):
+        status, response, body = self.call("/v1/playback/devices", origin="https://discord.com")
+        self.assertEqual(status, 200)
+        self.assertEqual(response.getheader("Access-Control-Allow-Origin"), "https://discord.com")
+        self.assertEqual(response.getheader("Vary"), "Origin")
+        self.assertIn("devices", json.loads(body))
+
+    def test_the_preflight_answers_an_allowed_origin(self):
+        status, response, _ = self.call(
+            "/v1/playback/devices",
+            method="OPTIONS",
+            origin="https://discord.com",
+            headers={
+                "Origin": "https://discord.com",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        self.assertEqual(status, 204)
+        self.assertEqual(response.getheader("Access-Control-Allow-Origin"), "https://discord.com")
+        self.assertIn("Authorization", response.getheader("Access-Control-Allow-Headers"))
+
+    def test_an_unknown_origin_gets_no_permission_to_read(self):
+        status, response, _ = self.call("/v1/playback/devices", origin="https://evil.example")
+        self.assertEqual(status, 200)
+        self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+        status, response, _ = self.call("/v1/playback/devices", method="OPTIONS", origin="https://evil.example")
+        self.assertEqual(status, 403)
+        self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+
+    def test_a_request_without_an_origin_is_answered_as_before(self):
+        status, response, _ = self.call("/v1/playback/devices")
+        self.assertEqual(status, 200)
+        self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+
+    def test_the_default_origins_cover_the_discord_client(self):
+        settings = Settings(token=TOKEN, library_dir=Path(self.temporary.name) / "library")
+        self.assertIn("https://discord.com", settings.cors_origins)
+
+
 if __name__ == "__main__":
     unittest.main()
