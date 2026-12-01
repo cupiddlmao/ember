@@ -2541,12 +2541,12 @@ impl AppUi {
 
     fn restart_current_audio(&mut self) {
         if self.playback.stream_loaded() {
-            let Some(player) = self.player.as_ref() else {
+            if self.player.is_none() {
                 self.begin_current(false);
                 return;
-            };
+            }
             self.lastfm.break_continuity();
-            if let Err(message) = player.seek_to_ms(0) {
+            if let Err(message) = self.seek_player(0) {
                 self.set_status(&message, true);
                 return;
             }
@@ -2555,6 +2555,22 @@ impl AppUi {
             return;
         }
         self.begin_current(false);
+    }
+
+    /// Seeks the current player, remembering where the playhead was so a seek
+    /// the stream cannot serve can be undone.
+    ///
+    /// GStreamer accepts a flushing seek past the end of the encoded data and
+    /// then reports end-of-stream at once. Recording the pre-seek playhead
+    /// lets `handle_eos` put it back instead of ending the recording.
+    fn seek_player(&mut self, target_ms: u64) -> Result<(), String> {
+        let Some(player) = self.player.as_ref() else {
+            return Err("Start playback before seeking.".to_owned());
+        };
+        let resume_ms = player.position_ms().unwrap_or(0);
+        player.seek_to_ms(target_ms)?;
+        self.playback.note_seek(target_ms, resume_ms);
+        Ok(())
     }
 
     fn queue_play_next(&mut self, track: Track) {
@@ -2771,6 +2787,29 @@ impl AppUi {
     }
 
     fn handle_eos(&mut self) {
+        let position = self.player.as_ref().and_then(Player::position_ms);
+        let duration = self
+            .player
+            .as_ref()
+            .and_then(Player::duration_ms)
+            .filter(|duration| *duration > 0)
+            .or_else(|| self.queue.current().map(|entry| entry.track.duration_ms))
+            .unwrap_or(0);
+        if let Some(resume_ms) = self.playback.eos_seek_recovery(position, duration)
+            && let Some(player) = self.player.as_ref()
+            && player.seek_to_ms(resume_ms).is_ok()
+        {
+            // A scrub past the audio the file actually holds ends the
+            // pipeline at once. Keep the recording playing from where it was
+            // instead of treating the scrub as the end of the queue.
+            self.show_progress(resume_ms, duration);
+            self.tick_lyrics();
+            self.set_status(
+                "That part of the recording has no audio. Playback continued from where it was.",
+                false,
+            );
+            return;
+        }
         if !self.playback.eos_begin() {
             return;
         }
@@ -2913,7 +2952,12 @@ impl AppUi {
         );
     }
 
-    fn tick_progress(&self) {
+    fn tick_progress(&mut self) {
+        // A flush seek is only proven by seeing the playhead where it was
+        // sent; until then an end-of-stream may be the seek overshooting the
+        // audio the stream actually holds.
+        let position = self.player.as_ref().and_then(Player::position_ms);
+        self.playback.settle_seek(position);
         self.refresh_progress();
     }
 
@@ -3315,7 +3359,7 @@ impl AppUi {
             return;
         };
         self.lastfm.break_continuity();
-        match player.seek_to_ms(target) {
+        match self.seek_player(target) {
             Ok(()) => {
                 // Land the bar on the target. GStreamer reports no position
                 // while the seek prerolls, so refreshing here would snap the
@@ -3591,7 +3635,7 @@ impl AppUi {
             return;
         }
         let target = requested_ms.min(duration.saturating_sub(100));
-        let result = player.seek_to_ms(target);
+        let result = self.seek_player(target);
         match result {
             Ok(()) => {
                 self.lastfm.break_continuity();
@@ -4411,7 +4455,7 @@ impl AppUi {
             start
         };
         self.lastfm.break_continuity();
-        match player.seek_to_ms(target) {
+        match self.seek_player(target) {
             Ok(()) => {
                 if self
                     .lyrics_data

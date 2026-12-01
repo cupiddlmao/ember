@@ -1,5 +1,15 @@
 use crate::queue::EntryId;
 
+/// How close to the requested point the playhead must be seen for a seek to
+/// count as served. A seek that lands normally reports its target within a
+/// few tens of milliseconds.
+pub const SEEK_LANDING_TOLERANCE_MS: u64 = 1_000;
+
+/// A seek asking for a point this far before the stream's end can only reach
+/// end-of-stream immediately when the stream holds no audio there. The last
+/// moments of a recording are allowed to be shorter than its header claims.
+pub const SEEK_END_GUARD_MS: u64 = 1_000;
+
 /// Outcome of an asynchronous resolve. Only the currently selected occurrence
 /// can produce `Start` or `Ready`; every older response is `Stale`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +47,18 @@ enum Phase {
     Finished,
 }
 
+/// A seek the pipeline accepted but has not been seen serving yet.
+///
+/// GStreamer accepts a flushing seek past the audio a file actually holds and
+/// then reports end-of-stream at once, which reads exactly like the recording
+/// ending. Keeping the requested point and the pre-seek playhead lets that
+/// end-of-stream put the playhead back instead of finishing the track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeekAttempt {
+    target_ms: u64,
+    resume_ms: u64,
+}
+
 /// Playback intent and readiness for the selected queue occurrence.
 ///
 /// This intentionally contains no GTK or GStreamer objects. The UI delegates
@@ -50,6 +72,7 @@ pub struct PlaybackState {
     phase: Phase,
     desired_playing: bool,
     eos_handled: bool,
+    seek: Option<SeekAttempt>,
 }
 
 impl PlaybackState {
@@ -60,6 +83,7 @@ impl PlaybackState {
         self.phase = Phase::Preparing;
         self.desired_playing = true;
         self.eos_handled = false;
+        self.seek = None;
     }
 
     pub fn accept_resolve(&mut self, seq: u64, track_id: &str) -> ResolveDisposition {
@@ -150,6 +174,7 @@ impl PlaybackState {
         self.desired_playing = false;
         self.resolve_seq = 0;
         self.eos_handled = false;
+        self.seek = None;
     }
 
     pub fn fail(&mut self) {
@@ -157,6 +182,7 @@ impl PlaybackState {
         self.desired_playing = false;
         self.resolve_seq = 0;
         self.eos_handled = false;
+        self.seek = None;
     }
 
     pub fn finish(&mut self) {
@@ -164,6 +190,53 @@ impl PlaybackState {
         self.desired_playing = false;
         self.resolve_seq = 0;
         self.eos_handled = true;
+        self.seek = None;
+    }
+
+    /// Records a seek the pipeline accepted, and the playhead it was issued
+    /// from. Only a loaded stream can be put back, so an unloaded one keeps
+    /// no attempt.
+    pub fn note_seek(&mut self, target_ms: u64, resume_ms: u64) {
+        if self.stream_loaded() {
+            self.seek = Some(SeekAttempt {
+                target_ms,
+                resume_ms,
+            });
+        }
+    }
+
+    /// Clears a pending seek once the playhead is seen at the point it asked
+    /// for: the stream served it, so a later end-of-stream is the recording's
+    /// own end. An unknown position proves nothing and keeps it pending.
+    pub fn settle_seek(&mut self, position_ms: Option<u64>) {
+        let (Some(seek), Some(position)) = (self.seek, position_ms) else {
+            return;
+        };
+        if position.abs_diff(seek.target_ms) <= SEEK_LANDING_TOLERANCE_MS {
+            self.seek = None;
+        }
+    }
+
+    /// The playhead to restore if this end-of-stream is the answer to a seek
+    /// that ran past the audio, rather than the recording ending.
+    ///
+    /// Only an end-of-stream at the stream's own end, after a seek asking for
+    /// a point well before it that the playhead was never seen reaching, is a
+    /// seek overshooting: the pipeline clamped to the end and stopped without
+    /// audio at the requested position. Audio running out where the file's
+    /// data really ends is the recording ending and returns None.
+    pub fn eos_seek_recovery(&mut self, position_ms: Option<u64>, duration_ms: u64) -> Option<u64> {
+        let seek = self.seek?;
+        if duration_ms == 0 || duration_ms.saturating_sub(seek.target_ms) <= SEEK_END_GUARD_MS {
+            return None;
+        }
+        if let Some(position) = position_ms
+            && position.saturating_add(SEEK_END_GUARD_MS) < duration_ms
+        {
+            return None;
+        }
+        self.seek = None;
+        Some(seek.resume_ms)
     }
 
     pub fn eos_begin(&mut self) -> bool {
@@ -224,6 +297,84 @@ mod tests {
     use super::*;
     use crate::model::Track;
     use crate::queue::Queue;
+
+    fn playing(playback: &mut PlaybackState) {
+        playback.begin(1, "aaaaaaaaaaa", 1);
+        assert_eq!(
+            playback.accept_resolve(1, "aaaaaaaaaaa"),
+            ResolveDisposition::Start
+        );
+        playback.mark_starting();
+        assert!(playback.on_playing());
+    }
+
+    #[test]
+    fn a_seek_past_the_encoded_audio_resumes_instead_of_ending_the_track() {
+        let mut playback = PlaybackState::default();
+        playing(&mut playback);
+        // A scrub to 3:00 on a recording whose header claims 4:00 but whose
+        // encoded audio stops at 2:30. GStreamer accepts the seek and then
+        // reports the playhead at the claimed end followed by end-of-stream.
+        playback.note_seek(180_000, 45_000);
+        assert_eq!(
+            playback.eos_seek_recovery(Some(240_000), 240_000),
+            Some(45_000)
+        );
+        // The attempt is spent, so the recording keeps playing and a later
+        // end-of-stream is still its own end.
+        assert_eq!(playback.eos_seek_recovery(Some(240_000), 240_000), None);
+        assert!(playback.eos_begin());
+    }
+
+    #[test]
+    fn a_served_seek_keeps_the_recording_ending_an_ending() {
+        let mut playback = PlaybackState::default();
+        playing(&mut playback);
+        playback.note_seek(180_000, 45_000);
+        // The playhead was seen at the requested point, so the seek landed and
+        // the end-of-stream minutes later is the recording's own end.
+        playback.settle_seek(Some(180_040));
+        assert_eq!(playback.eos_seek_recovery(Some(240_000), 240_000), None);
+    }
+
+    #[test]
+    fn a_seek_into_the_last_second_still_finishes_the_recording() {
+        let mut playback = PlaybackState::default();
+        playing(&mut playback);
+        playback.note_seek(239_900, 45_000);
+        assert_eq!(playback.eos_seek_recovery(Some(240_000), 240_000), None);
+    }
+
+    #[test]
+    fn audio_running_out_where_it_really_ends_is_not_a_seek_overshoot() {
+        let mut playback = PlaybackState::default();
+        playing(&mut playback);
+        // Scrubbed to 2:00 on a recording claiming 4:00; the audio itself ran
+        // out at 2:41, well before the claimed end.
+        playback.note_seek(120_000, 45_000);
+        assert_eq!(playback.eos_seek_recovery(Some(161_000), 240_000), None);
+    }
+
+    #[test]
+    fn an_unknown_position_proves_nothing_about_a_seek() {
+        let mut playback = PlaybackState::default();
+        playing(&mut playback);
+        playback.note_seek(180_000, 45_000);
+        playback.settle_seek(None);
+        assert_eq!(
+            playback.eos_seek_recovery(Some(240_000), 240_000),
+            Some(45_000)
+        );
+    }
+
+    #[test]
+    fn a_new_selection_forgets_a_pending_seek() {
+        let mut playback = PlaybackState::default();
+        playing(&mut playback);
+        playback.note_seek(180_000, 45_000);
+        playback.begin(2, "bbbbbbbbbbb", 2);
+        assert_eq!(playback.eos_seek_recovery(Some(240_000), 240_000), None);
+    }
 
     fn track(id: &str, name: &str) -> Track {
         Track {
