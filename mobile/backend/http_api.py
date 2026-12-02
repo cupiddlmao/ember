@@ -59,6 +59,10 @@ MAX_RAW_QUERY_CHARS = 512
 MAX_PLAYLIST_RAW_QUERY_CHARS = 8192
 AUDIO_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/audio$", re.ASCII)
 ARTWORK_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/artwork$", re.ASCII)
+# The same bytes on one more path shape. A public funnel is pointed at this
+# alias and nothing else, so rich presence can show covers while every
+# other route stays inside the tailnet.
+ART_ALIAS_ROUTE = re.compile(r"^/art/([0-9a-f]{16})$", re.ASCII)
 LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
 LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
 LOCAL_IMPORT_ROUTE = re.compile(r"^/v1/local/import$", re.ASCII)
@@ -405,6 +409,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         artwork = ARTWORK_ROUTE.fullmatch(self._route_path(parsed.path))
         if artwork:
             return self._artwork(artwork.group(1))
+        alias = ART_ALIAS_ROUTE.fullmatch(self._route_path(parsed.path))
+        if alias:
+            return self._artwork(alias.group(1))
         cover = LIBRARY_COVER_ROUTE.fullmatch(self._route_path(parsed.path))
         if cover and self.command in ("GET", "HEAD"):
             # Playlist covers are public for the same reason as cover art:
@@ -773,7 +780,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 or self.headers.get("Content-Length", "0").strip() not in ("", "0")
             ):
                 self.close_connection = True
-            self._send_json(HTTPStatus.OK, self.server.playback.devices())
+            self._send_json(HTTPStatus.OK, self._devices_with_covers())
             return HTTPStatus.OK
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown playback route.")
         return HTTPStatus.NOT_FOUND
@@ -974,6 +981,39 @@ class ApiHandler(BaseHTTPRequestHandler):
             if forwarded in {"http", "https"}:
                 scheme = forwarded
         return f"{scheme}://{host}"
+
+    def _public_art_base(self) -> str:
+        """The configured public art-alias address, or "" when unusable.
+
+        A rich presence shows covers that Discord's own servers fetch, so
+        the URL must be reachable from the public internet. Without a
+        configured address covers are omitted rather than minted at URLs
+        only the tailnet can reach.
+        """
+        configured = (self.server.settings.public_art_base or "").strip().rstrip("/")
+        if configured:
+            parsed = urlsplit(configured)
+            if (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+                and not parsed.query
+                and not parsed.fragment
+                and not any(ch.isspace() or not ch.isprintable() for ch in configured)
+            ):
+                return configured
+        return ""
+
+    def _devices_with_covers(self) -> dict:
+        payload = self.server.playback.devices()
+        base = self._public_art_base()
+        if base:
+            for row in payload["devices"]:
+                track = row.get("track")
+                if track and track.get("id"):
+                    track["artworkUrl"] = f"{base}/{track['id']}"
+        return payload
 
     def _local_guard(self) -> int | None:
         """503 when no music root is configured."""

@@ -347,6 +347,47 @@ class LocalLibraryRoutes(unittest.TestCase):
         )
         self.assertEqual(status, 404)
 
+    def test_art_alias_serves_the_same_keyless_art(self):
+        # The art alias is the one route a public funnel points at; it
+        # serves the same bytes as the artwork route, key and all.
+        if not HAVE_FFMPEG:
+            self.skipTest("ffmpeg generates the test audio")
+        import mutagen.flac
+
+        make_audio(self.root / "aliased.flac", title="Aliased")
+        make_audio(self.root / "plain.flac", title="Plain")
+        flac = mutagen.flac.FLAC(self.root / "aliased.flac")
+        picture = mutagen.flac.Picture()
+        picture.mime = "image/png"
+        picture.data = PNG_1PX
+        flac.add_picture(picture)
+        flac.save()
+        self.catalog.refresh()
+        by_title = {entry.title: entry for entry in self.catalog.all()}
+
+        status, body, headers = self.request(
+            f"/art/{by_title['Aliased'].id}", token=None
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "image/png")
+        self.assertEqual(body, PNG_1PX)
+
+        status, _, _ = self.request(f"/art/{by_title['Plain'].id}", token=None)
+        self.assertEqual(status, 404)
+
+    def test_art_alias_only_matches_whole_track_ids(self):
+        # The route's shape is the funnel's whole boundary: anything else
+        # never reaches the artwork handler.
+        for path in (
+            "/art/xyz",
+            "/art/0123456789abcde",
+            "/art/0123456789abcdef0",
+            "/art/0123456789ABCDEF",
+            "/art/0123456789abcdef/artwork",
+        ):
+            status, _, _ = self.request(path, token=None)
+            self.assertEqual(status, 401, path)
+
     def test_refresh_rescans_the_root(self):
         if not HAVE_FFMPEG:
             self.skipTest("ffmpeg generates the test audio")

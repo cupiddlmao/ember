@@ -52,6 +52,12 @@ class Settings:
     # Behind a reverse proxy the public address (including any path prefix)
     # cannot be recovered from the request itself, so it is configured.
     public_base: str = ""
+    # The public address of the art alias, for minting cover URLs that
+    # servers outside the tailnet must fetch: rich presence images are
+    # downloaded by Discord's own servers, so they cannot be private. A
+    # deployment puts a funnel in front of the art alias and names its
+    # address here. Empty omits covers entirely.
+    public_art_base: str = ""
     # Browser origins allowed to call this API with a bearer token. The
     # Discord client runs on a web origin and reads the playback roster to
     # show what is playing, so it needs one.
@@ -83,6 +89,7 @@ class Settings:
                 item.strip() for item in os.environ.get("EMBER_TRUSTED_PROXIES", "").split(",") if item.strip()
             ),
             public_base=os.environ.get("EMBER_PUBLIC_BASE", "").strip().rstrip("/"),
+            public_art_base=os.environ.get("EMBER_PUBLIC_ART_BASE", "").strip().rstrip("/"),
             cors_origins=frozenset(
                 item.strip()
                 for item in os.environ.get(
