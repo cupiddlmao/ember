@@ -632,6 +632,16 @@ def empty_state():
     }
 
 
+def library_revision():
+    """The server's cheap change token for the whole rendered library."""
+    server, key = connection()
+    _, payload = request_json(server, key, "GET", "/v1/library/revision", timeout=10)
+    token = payload.get("revision") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token or len(token) > 200:
+        raise ValueError("The local library returned an invalid revision.")
+    return token
+
+
 def execute(command):
     try:
         server, key = connection()
@@ -642,6 +652,15 @@ def execute(command):
     path = root() / (hashlib.sha256(server.encode()).hexdigest() + ".json")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     action = command.get("operation", "refresh")
+    if action == "revision":
+        try:
+            return {"revision": library_revision()}
+        except Rejected as error:
+            if error.status == 404:
+                return {"revision": ""}
+            return {"revision": "", "error": error.message or "Library unavailable."}
+        except (OSError, ValueError, TypeError):
+            return {"revision": "", "error": "Library unavailable. Check the connection and retry."}
     if action == "recommendations":
         return recommendations_action(server, key, path, command)
     with library_lock():
@@ -770,6 +789,17 @@ def execute(command):
             if action == "refresh" and state.get("detail"):
                 state["detail"] = request(server, key, "GET", "/" + state["detail"]["id"])
             state["online"] = True
+            try:
+                state["revision"] = library_revision()
+            except Rejected:
+                # A pre-revision server has no such route. The token is only a
+                # polling optimization: never let it look like a rejected save
+                # or turn a good refresh into an error banner.
+                state["revision"] = ""
+            except (OSError, ValueError, TypeError):
+                # The revision is only a polling optimization; a server that
+                # does not serve it yet must not break the library itself.
+                state["revision"] = ""
             private_save(path, state)
         except Rejected as error:
             # A server rejection never proves the mutation was safe to forget.

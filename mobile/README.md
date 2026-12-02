@@ -492,3 +492,13 @@ original database is left unchanged.
 ### Last.fm
 
 Settings → Last.fm connects the backend once for both clients. Playback reporting excludes pauses, buffering and seek jumps. See [setup and offline limits](backend/LASTFM.md).
+
+### Shared-library freshness
+
+`GET /v1/library/revision` is an authenticated, cheap change token for the
+whole rendered shared library. It covers playlist rows/revisions/deletion
+state, playlist covers, and the local catalog's in-process generation. Clients
+poll it only while their shared-library surface is active, compare it with the
+last applied value, and then do the normal list/detail refresh only when it
+changes. A mutation response's own receipt remains the authority for conflict
+handling; the revision token is only an optimization for detecting changes.

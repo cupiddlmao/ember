@@ -93,9 +93,16 @@ struct SharedLibraryCheck {
         let model = SharedLibraryModel(cacheDirectory: directory)
         model.configure(api)
         let script = LibraryProtocol.script
+        script.enqueue(200, ["revision": "test-revision-1"])
         script.enqueue(200, ["playlists": []])
         await model.refresh()
         assert(model.canEdit)
+        // An unchanged token is a cheap no-op: no list request follows.
+        script.enqueue(200, ["revision": "test-revision-1"])
+        await model.refresh()
+        script.enqueue(200, ["revision": "test-revision-2"])
+        script.enqueue(200, ["playlists": []])
+        await model.refresh()
 
         let track = Track(id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
         let accented = Track(id: "d0d0d0d0d0d0d0d0", title: "Élan", artist: "Saosin", album: "Translating the Name", durationMs: 1000, artworkUrl: nil)
@@ -155,6 +162,7 @@ struct SharedLibraryCheck {
             SharedPlaylist.self, from: try JSONSerialization.data(withJSONObject: summary))
         assert(bareRow.coverUrl == nil)
         script.enqueue(201, ["id": command.playlistID, "revision": 1, "deleted": false])
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": [summary]])
         script.enqueue(200, summary.merging(["entries": encodedEntries]) { _, new in new })
         let retrySaved = await restored.retryPending()
@@ -171,6 +179,7 @@ struct SharedLibraryCheck {
         let renamedSummary = summary.merging(["name": "Renamed", "revision": 2]) { _, new in new }
         let rename = LibraryMutation.update(snapshot, name: "Renamed", entries: entries)
         script.enqueue(200, ["id": command.playlistID, "revision": 2, "deleted": false])
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": [renamedSummary]])
         script.enqueue(200, renamedSummary.merging(["entries": encodedEntries]) { _, new in new })
         let renamed = await restored.submit(rename)
@@ -180,6 +189,7 @@ struct SharedLibraryCheck {
         let update = LibraryMutation.update(snapshot, name: "Renamed", entries: [])
         script.enqueue(409, ["error": ["code": "revision_conflict", "message": "Changed elsewhere"]])
         script.enqueue(200, renamedSummary.merging(["entries": encodedEntries]) { _, new in new })
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": [renamedSummary]])
         script.enqueue(200, renamedSummary.merging(["entries": encodedEntries]) { _, new in new })
         let conflictSaved = await restored.submit(update)
@@ -189,6 +199,7 @@ struct SharedLibraryCheck {
 
         let offline = SharedLibraryModel(cacheDirectory: directory)
         offline.configure(api)
+        script.fail(.notConnectedToInternet)
         script.fail(.notConnectedToInternet)
         await offline.refresh()
         assert(offline.canEdit && offline.playlists.count == 1 && offline.queue.isEmpty)
@@ -219,6 +230,7 @@ struct SharedLibraryCheck {
         let finalSummary = summary.merging(["name": "Offline name", "revision": 4, "trackCount": 3]) { _, new in new }
         script.enqueue(200, ["id": command.playlistID, "revision": 3, "deleted": false])
         script.enqueue(200, ["id": command.playlistID, "revision": 4, "deleted": false])
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": [finalSummary]])
         script.enqueue(200, finalSummary.merging(["entries": grownJSON]) { _, new in new })
         let synced = await relaunched.retryPending()
@@ -238,6 +250,7 @@ struct SharedLibraryCheck {
         script.enqueue(200, finalSummary.merging(["name": "Elsewhere", "revision": 5]) { _, new in new }
             .merging(["entries": grownJSON]) { _, new in new })
         script.enqueue(200, ["id": command.playlistID, "revision": 6, "deleted": true])
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": []])
         let offlineDeleted = await relaunched.submit(.delete(target))
         assert(offlineDeleted && relaunched.queue.isEmpty && relaunched.playlists.isEmpty)
@@ -247,10 +260,12 @@ struct SharedLibraryCheck {
         let reissuedDelete = try JSONSerialization.jsonObject(with: deleteWrites[1].httpBody!) as! [String: Any]
         assert(refusedDelete["expectedRevision"] as? Int == 4 && reissuedDelete["expectedRevision"] as? Int == 5)
 
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": [renamedSummary]])
         await restored.refresh()
         let deletion = LibraryMutation.delete(restored.details[command.playlistID]!)
         script.enqueue(200, ["id": command.playlistID, "revision": 3, "deleted": true])
+        script.enqueue(200, ["revision": "test-revision-auto"])
         script.enqueue(200, ["playlists": []])
         let deleted = await restored.submit(deletion)
         assert(deleted && restored.playlists.isEmpty && restored.details[command.playlistID] == nil)

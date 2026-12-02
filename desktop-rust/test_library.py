@@ -208,6 +208,42 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("cannot be read", state["error"])
         self.assertEqual(path.read_text(), "{broken")
 
+    def test_old_server_revision_route_is_a_quiet_no_op(self):
+        self.create()
+        original = client.request_json
+        def missing(server, key, method, path, body=None, timeout=15):
+            if path == "/v1/library/revision":
+                raise client.Rejected(404)
+            return original(server, key, method, path, body, timeout)
+        with patch.object(client, "request_json", side_effect=missing):
+            state = self.call("revision")
+        self.assertEqual(state, {"revision": ""})
+        self.assertNotIn("error", state)
+
+    def test_refresh_on_an_old_server_does_not_blame_a_pending_save(self):
+        # The revision probe is only a polling optimization. A server without
+        # the route must not turn every refresh into "Playlist missing, or
+        # update the laptop backend to 0.3.0..." just because it 404s.
+        detail = self.create()
+        original = client.request_json
+        def missing(server, key, method, path, body=None, timeout=15):
+            if path == "/v1/library/revision":
+                raise client.Rejected(404)
+            return original(server, key, method, path, body, timeout)
+        with patch.object(client, "request_json", side_effect=missing):
+            state = self.call("refresh")
+        self.assertTrue(state["online"], state)
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["revision"], "")
+        self.assertEqual(state["detail"]["id"], detail["id"])
+        self.assertFalse(state["pending"])
+        # Opening a playlist on that same server stays quiet too.
+        with patch.object(client, "request_json", side_effect=missing):
+            state = self.call("load", id=detail["id"])
+        self.assertTrue(state["online"], state)
+        self.assertEqual(state["error"], "")
+        self.assertEqual(state["revision"], "")
+
     def test_unreadable_connection_file_is_preserved(self):
         connection = client.root() / "connection.json"
         connection.write_text("{broken")
@@ -346,6 +382,17 @@ class LibraryTests(unittest.TestCase):
             state = self.call("recommendations", id=detail["id"])
         self.assertTrue(state["online"])
         self.assertIn("Refresh", state["recommendationError"])
+
+    def test_revision_polls_are_independent_and_match_library_snapshots(self):
+        detail = self.create()
+        first = self.call("revision")["revision"]
+        self.assertTrue(first)
+        self.assertEqual(self.call("revision")["revision"], first)
+        refreshed = self.call("refresh")
+        self.assertEqual(refreshed["revision"], first)
+        self.call("rename", id=detail["id"], revision=detail["revision"], name="Renamed")
+        self.assertNotEqual(self.call("revision")["revision"], first)
+        self.assertFalse(self.call("revision").get("error"))
 
     def test_refresh_and_load_never_request_recommendations(self):
         detail = self.create()

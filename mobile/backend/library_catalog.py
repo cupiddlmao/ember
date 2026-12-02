@@ -273,10 +273,18 @@ class LibraryCatalog:
         self._tracks: dict[str, TrackEntry] = {}
         self._gains: dict[str, dict] = {}
         self._scanned_at: float | None = None
+        # A cheap change stamp for clients that poll. Every catalog mutation
+        # bumps it under the same lock that publishes the new rows.
+        self._generation = 0
 
     @property
     def scanned_at(self) -> float | None:
         return self._scanned_at
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def refresh(self) -> int:
         self._gains = self._load_gains()
@@ -284,6 +292,7 @@ class LibraryCatalog:
         with self._lock:
             self._tracks = found
             self._scanned_at = time.time()
+            self._generation += 1
         return len(found)
 
     def _entry(self, path: Path, relative: Path) -> TrackEntry:
@@ -349,6 +358,7 @@ class LibraryCatalog:
             if not merged:
                 return entry
             self._gains[track_id] = merged
+            self._generation += 1
             entry = replace(
                 entry,
                 gain_db=merged.get("gain_db"),
@@ -397,6 +407,7 @@ class LibraryCatalog:
             if existing is not None:
                 return existing, False
             self._tracks[entry.id] = entry
+            self._generation += 1
         return entry, True
 
     def _scan(self) -> dict[str, TrackEntry]:
