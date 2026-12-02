@@ -8,6 +8,7 @@ struct LyricsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var session: LyricsSession
+    @StateObject private var playhead = LyricsPlayhead()
     @State private var retryToken = 0
     @State private var showingFullscreen = false
     @ScaledMetric(relativeTo: .title2) private var lyricSize: CGFloat = 28
@@ -34,6 +35,7 @@ struct LyricsView: View {
                             LyricsContentView(
                                 session: session,
                                 player: player,
+                                playhead: playhead,
                                 lyricSize: lyricSize,
                                 compact: verticalSizeClass == .compact
                             ) {
@@ -45,6 +47,7 @@ struct LyricsView: View {
                         .padding(.bottom, verticalSizeClass == .compact ? 72 : 132)
                     }
                     .scrollIndicators(.hidden)
+                    .mask(LyricsFadeMask())
                     .modifier(PausesLyricsFollow(session: session))
 
                     if !session.following && session.isSynced {
@@ -57,6 +60,7 @@ struct LyricsView: View {
                 }
                 .onAppear {
                     session.sync(time: player.currentTime)
+                    playhead.sync(to: player.currentTime, playing: player.state == .playing)
                     if session.following {
                         scrollLyrics(proxy, to: session.activeIndex, animated: false)
                     }
@@ -66,15 +70,23 @@ struct LyricsView: View {
                     scrollLyrics(proxy, to: index, animated: !reduceMotion)
                 }
                 .onChange(of: player.currentTime) { _, time in
+                    playhead.sync(to: time, playing: player.state == .playing)
                     guard !showingFullscreen else { return }
                     session.sync(time: time)
                 }
+                .onChange(of: player.state) { _, state in
+                    playhead.sync(to: player.currentTime, playing: state == .playing)
+                }
                 .onChange(of: showingFullscreen) { _, expanded in
+                    playhead.sync(to: player.currentTime, playing: player.state == .playing)
                     guard !expanded else { return }
                     session.sync(time: player.currentTime)
                     if session.following {
                         scrollLyrics(proxy, to: session.activeIndex, animated: !reduceMotion)
                     }
+                }
+                .onDisappear {
+                    playhead.stop()
                 }
             }
         }
@@ -95,6 +107,7 @@ struct LyricsView: View {
             ImmersiveLyricsView(
                 session: session,
                 player: player,
+                playhead: playhead,
                 onClose: { showingFullscreen = false },
                 onRetry: { retryToken += 1 }
             )
@@ -103,14 +116,16 @@ struct LyricsView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Lyrics")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(EmberTheme.pinkSoft.opacity(0.9))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("LYRICS")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .tracking(1.8)
+                        .foregroundStyle(EmberTheme.pinkSoft)
                     Text(session.track.title)
                         .font(.system(size: titleSize, weight: .bold, design: .rounded))
+                        .tracking(-0.4)
                         .foregroundStyle(.white)
                         .lineLimit(2)
                     Text(session.track.artist)
@@ -125,11 +140,11 @@ struct LyricsView: View {
                         showingFullscreen = true
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(width: 36, height: 36)
-                            .background(Color.white.opacity(0.08))
-                            .clipShape(Circle())
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Expand lyrics")
@@ -139,11 +154,11 @@ struct LyricsView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 14, weight: .bold))
+                            .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 36, height: 36)
-                            .background(Color.white.opacity(0.08))
-                            .clipShape(Circle())
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Close lyrics")
@@ -156,62 +171,59 @@ struct LyricsView: View {
         }
         .padding(.horizontal, 26)
         .padding(.top, 10)
-        .padding(.bottom, 12)
-        .background(EmberTheme.background.opacity(0.78))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(EmberTheme.hairline)
-                .frame(height: 1)
-        }
+        .padding(.bottom, 14)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: EmberTheme.background.opacity(0.94), location: 0),
+                    .init(color: EmberTheme.background.opacity(0.74), location: 0.72),
+                    .init(color: EmberTheme.background.opacity(0), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
     private var timingControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("Sync offset")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(EmberTheme.faintText)
-                Spacer(minLength: 4)
-                Text(LyricsTiming.offsetText(session.timingOffset))
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(EmberTheme.pinkSoft)
-                Button("Reset") {
-                    setTimingOffset(0)
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(session.timingOffset == 0 ? EmberTheme.faintText : EmberTheme.pink)
-                .disabled(session.timingOffset == 0)
-            }
+        HStack(spacing: 9) {
+            Text("SYNC")
+                .font(.system(size: 9, weight: .bold))
+                .tracking(1.4)
+                .foregroundStyle(EmberTheme.faintText)
 
-            HStack(spacing: 7) {
-                timingButton(
-                    "Earlier",
-                    systemImage: "minus",
-                    direction: -1,
-                    disabled: session.timingOffset <= -LyricsTiming.limit
-                )
-                timingButton(
-                    "Later",
-                    systemImage: "plus",
-                    direction: 1,
-                    disabled: session.timingOffset >= LyricsTiming.limit
-                )
-                Spacer(minLength: 4)
-                Text(LyricsTiming.directionText(session.timingOffset))
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(EmberTheme.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+            timingButton(
+                "Earlier",
+                systemImage: "minus",
+                direction: -1,
+                disabled: session.timingOffset <= -LyricsTiming.limit
+            )
+            Text(LyricsTiming.offsetText(session.timingOffset))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(EmberTheme.pinkSoft)
+                .frame(minWidth: 52)
+                .accessibilityValue(LyricsTiming.directionText(session.timingOffset))
+            timingButton(
+                "Later",
+                systemImage: "plus",
+                direction: 1,
+                disabled: session.timingOffset >= LyricsTiming.limit
+            )
+
+            Spacer(minLength: 2)
+
+            Button("Reset") {
+                setTimingOffset(0)
             }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(session.timingOffset == 0 ? EmberTheme.faintText : EmberTheme.pink)
+            .disabled(session.timingOffset == 0)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .background(Color.white.opacity(0.055))
-        .clipShape(RoundedRectangle(cornerRadius: EmberTheme.controlRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: EmberTheme.controlRadius, style: .continuous)
-                .stroke(EmberTheme.hairline, lineWidth: 1)
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.045))
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(EmberTheme.hairline, lineWidth: 1))
     }
 
     private func timingButton(
@@ -223,13 +235,12 @@ struct LyricsView: View {
         Button {
             setTimingOffset(LyricsTiming.stepped(session.timingOffset, by: direction))
         } label: {
-            Label(title, systemImage: systemImage)
-                .font(.system(size: 11, weight: .semibold))
+            Image(systemName: systemImage)
+                .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .frame(height: 28)
+                .frame(width: 26, height: 26)
                 .background(Color.white.opacity(0.08))
-                .clipShape(Capsule())
+                .clipShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -239,9 +250,7 @@ struct LyricsView: View {
 
     private var transportBar: some View {
         VStack(spacing: 0) {
-            Rectangle()
-                .fill(EmberTheme.hairline)
-                .frame(height: 1)
+            LyricsProgressBar(player: player)
             LyricsTransportControls(player: player)
                 .padding(.horizontal, 26)
                 .padding(.vertical, 10)
@@ -341,9 +350,11 @@ final class LyricsSession: ObservableObject {
 private struct LyricsContentView: View {
     @ObservedObject var session: LyricsSession
     @ObservedObject var player: PlayerController
+    let playhead: LyricsPlayhead
     @EnvironmentObject private var model: AppModel
     let lyricSize: CGFloat
     let compact: Bool
+    var centered = false
     let onRetry: () -> Void
 
     private var canSeek: Bool {
@@ -390,10 +401,11 @@ private struct LyricsContentView: View {
                 ForEach(lyrics.lines.indices, id: \.self) { index in
                     LyricLineText(
                         line: lyrics.lines[index],
-                        active: true,
+                        state: .plain,
                         fontSize: lyricSize,
-                        time: player.currentTime,
-                        offset: session.timingOffset
+                        time: 0,
+                        offset: session.timingOffset,
+                        centered: centered
                     )
                 }
                 attribution(lyrics)
@@ -411,15 +423,9 @@ private struct LyricsContentView: View {
                     Button {
                         seek(to: line, index: index)
                     } label: {
-                        LyricLineText(
-                            line: line,
-                            active: session.activeIndex == index,
-                            fontSize: lyricSize,
-                            time: player.currentTime,
-                            offset: session.timingOffset
-                        )
-                        .padding(.vertical, compact ? 2 : 4)
-                        .contentShape(Rectangle())
+                        lyricRow(line, index: index)
+                            .padding(.vertical, compact ? 2 : 4)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSeek)
@@ -428,10 +434,11 @@ private struct LyricsContentView: View {
                 } else {
                     LyricLineText(
                         line: line,
-                        active: false,
+                        state: .upcoming,
                         fontSize: lyricSize,
-                        time: player.currentTime,
-                        offset: session.timingOffset
+                        time: 0,
+                        offset: session.timingOffset,
+                        centered: centered
                     )
                     .id(index)
                 }
@@ -455,6 +462,36 @@ private struct LyricsContentView: View {
         player.seek(to: seekTime)
         session.following = true
         session.activeIndex = index
+    }
+
+    private func lineState(for index: Int) -> LyricLineState {
+        guard let active = session.activeIndex else { return .upcoming }
+        if index == active { return .current }
+        return index < active ? .past : .upcoming
+    }
+
+    @ViewBuilder
+    private func lyricRow(_ line: LyricsLine, index: Int) -> some View {
+        let state = lineState(for: index)
+        if state == .current {
+            ActiveLyricLine(
+                playhead: playhead,
+                line: line,
+                state: state,
+                fontSize: lyricSize,
+                offset: session.timingOffset,
+                centered: centered
+            )
+        } else {
+            LyricLineText(
+                line: line,
+                state: state,
+                fontSize: lyricSize,
+                time: 0,
+                offset: session.timingOffset,
+                centered: centered
+            )
+        }
     }
 
     private func attribution(_ lyrics: LyricsResponse) -> some View {
@@ -505,71 +542,187 @@ private struct LyricsContentView: View {
     }
 }
 
+private enum LyricLineState: Equatable {
+    case past
+    case current
+    case upcoming
+    case plain
+}
+
 private struct LyricLineText: View {
     let line: LyricsLine
-    let active: Bool
+    let state: LyricLineState
     let fontSize: CGFloat
     let time: Double
     let offset: Double
+    var centered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var isCurrent: Bool { state == .current }
+
+    private var karaoke: KaraokeLine? {
+        guard state == .current else { return nil }
+        guard let karaoke = KaraokeLine.from(line, offset: offset), karaoke.hasWordTiming else {
+            return nil
+        }
+        return karaoke
+    }
+
     var body: some View {
-        styledText
-            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let karaoke = self.karaoke
+        return Group { content(karaoke) }
+            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
             .fixedSize(horizontal: false, vertical: true)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: active)
-    }
-
-    private var styledText: Text {
-        var attributed = AttributedString(line.text)
-        attributed.foregroundColor = active ? .white : Color.white.opacity(0.38)
-        guard active, !line.words.isEmpty else { return Text(attributed) }
-
-        var searchStart = line.text.startIndex
-        for (index, word) in line.words.enumerated() {
-            guard !word.text.isEmpty,
-                  let found = line.text.range(
-                      of: word.text,
-                      options: [],
-                      range: searchStart..<line.text.endIndex
-                  ),
-                  let lower = AttributedString.Index(found.lowerBound, within: attributed),
-                  let upper = AttributedString.Index(found.upperBound, within: attributed) else {
-                continue
-            }
-            attributed[lower..<upper].foregroundColor = isWordActive(word, at: index, in: line)
-                ? EmberTheme.pinkSoft
-                : Color.white.opacity(0.9)
-            searchStart = found.upperBound
-        }
-        return Text(attributed)
-    }
-
-    private func isWordActive(_ word: LyricsWord, at index: Int, in line: LyricsLine) -> Bool {
-        let lyricTime = LyricsTiming.lyricTime(
-            forPlaybackTime: time,
-            offset: offset
+            .shadow(
+                color: isCurrent && karaoke != nil ? EmberTheme.pink.opacity(0.30) : .clear,
+                radius: isCurrent && karaoke != nil ? 22 : 0
+            )
+        .scaleEffect(
+            isCurrent || state == .plain ? 1 : 0.965,
+            anchor: centered ? .center : .leading
         )
-        guard let start = word.start, start <= lyricTime else { return false }
-        if let end = word.end {
-            return lyricTime < end
-        }
-        if index + 1 < line.words.count, let next = line.words[index + 1].start {
-            return lyricTime < next
-        }
-        return true
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86),
+            value: state
+        )
     }
+
+    @ViewBuilder
+    private func content(_ karaoke: KaraokeLine?) -> some View {
+        if let karaoke {
+            KaraokeLineText(
+                line: karaoke,
+                time: time,
+                fontSize: fontSize,
+                centered: centered
+            )
+        } else {
+            Text(attributed)
+                .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+                .tracking(-0.3)
+                .multilineTextAlignment(centered ? .center : .leading)
+        }
+    }
+
+    private var attributed: AttributedString {
+        var attributed = AttributedString(line.text)
+        attributed.foregroundColor = baseColor
+        return attributed
+    }
+
+    private var baseColor: Color {
+        switch state {
+        case .current:
+            return .white
+        case .past:
+            return Color.white.opacity(0.24)
+        case .upcoming:
+            return Color.white.opacity(0.36)
+        case .plain:
+            return Color.white.opacity(0.74)
+        }
+    }
+}
+
+/// The active row is the only place the frame clock is observed, so a
+/// 60 fps karaoke fill doesn't re-lay-out the whole lyric sheet.
+private struct ActiveLyricLine: View {
+    @ObservedObject var playhead: LyricsPlayhead
+    let line: LyricsLine
+    let state: LyricLineState
+    let fontSize: CGFloat
+    let offset: Double
+    let centered: Bool
+
+    var body: some View {
+        LyricLineText(
+            line: line,
+            state: state,
+            fontSize: fontSize,
+            time: playhead.time,
+            offset: offset,
+            centered: centered
+        )
+    }
+}
+
+/// The Spicy-style fill: each word is drawn twice, once dim and once in the
+/// sung colour, and the colour copy is revealed from the leading edge in
+/// proportion to how much of the word has been sung. The line is laid out as
+/// one Text so wrapping stays natural.
+private struct KaraokeLineText: View {
+    let line: KaraokeLine
+    let time: Double
+    let fontSize: CGFloat
+    let centered: Bool
+
+    var body: some View {
+        let progress = line.progress(at: time)
+        Text(attributed(progress))
+            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
+            .tracking(-0.3)
+            .multilineTextAlignment(centered ? .center : .leading)
+    }
+
+    private func attributed(_ progress: Double) -> AttributedString {
+        var result = AttributedString()
+        let total = max(line.words.reduce(0) { $0 + $1.duration }, 0.0001)
+        var sungUnits = progress * total
+        for word in line.words {
+            let fraction: Double
+            if sungUnits <= 0 {
+                fraction = 0
+            } else if sungUnits >= word.duration {
+                fraction = 1
+            } else if word.duration > 0 {
+                fraction = sungUnits / word.duration
+            } else {
+                fraction = 1
+            }
+            result.append(piece(for: word.text, fraction: fraction))
+            sungUnits -= word.duration
+        }
+        return result
+    }
+
+    private func piece(for text: String, fraction: Double) -> AttributedString {
+        let clamped = min(1, max(0, fraction))
+        if clamped <= 0 {
+            return colored(text, upcoming)
+        }
+        if clamped >= 1 {
+            return colored(text, sung)
+        }
+        // Split the word at the fill edge so a held word sweeps from its
+        // first letter to its last instead of blinking on at once.
+        let characters = Array(text)
+        let edge = max(1, min(characters.count, Int((Double(characters.count) * clamped).rounded(.up))))
+        var result = colored(String(characters[..<edge]), current)
+        if edge < characters.count {
+            result.append(colored(String(characters[edge...]), upcoming))
+        }
+        return result
+    }
+
+    private func colored(_ text: String, _ color: Color) -> AttributedString {
+        var piece = AttributedString(text)
+        piece.foregroundColor = color
+        return piece
+    }
+
+    private var sung: Color { EmberTheme.pinkSoft }
+    private var current: Color { EmberTheme.pink }
+    private var upcoming: Color { Color.white.opacity(0.42) }
 }
 
 private struct ImmersiveLyricsView: View {
     @ObservedObject var session: LyricsSession
     @ObservedObject var player: PlayerController
+    @ObservedObject var playhead: LyricsPlayhead
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .title) private var lyricSize: CGFloat = 34
-    @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 23
+    @ScaledMetric(relativeTo: .title) private var lyricSize: CGFloat = 38
+    @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 24
     @ScaledMetric(relativeTo: .subheadline) private var artistSize: CGFloat = 13
     let onClose: () -> Void
     let onRetry: () -> Void
@@ -581,26 +734,35 @@ private struct ImmersiveLyricsView: View {
                 ? max(80, (geometry.size.width - 620) / 2)
                 : 26
             ZStack {
-                LyricsBackdrop(url: session.track.artworkUrl)
+                LyricsBackdrop(url: session.track.artworkUrl, immersive: true)
 
                 VStack(spacing: 0) {
                     header(compact: compact, horizontal: horizontal)
                     lyricsStage(compact: compact, horizontal: horizontal)
-                    LyricsTransportControls(player: player, compact: compact)
-                        .padding(.horizontal, horizontal)
-                        .padding(.top, compact ? 4 : 10)
-                        .padding(.bottom, compact ? 6 : 10)
+                    VStack(spacing: 0) {
+                        LyricsProgressBar(player: player)
+                        LyricsTransportControls(player: player, compact: compact)
+                            .padding(.horizontal, horizontal)
+                            .padding(.top, compact ? 5 : 11)
+                            .padding(.bottom, compact ? 6 : 10)
+                    }
                 }
             }
         }
         .preferredColorScheme(.dark)
         .onAppear {
             session.sync(time: player.currentTime)
+            playhead.sync(to: player.currentTime, playing: player.state == .playing)
         }
         .onChange(of: player.currentTime) { _, time in
+            playhead.sync(to: time, playing: player.state == .playing)
             session.sync(time: time)
         }
+        .onChange(of: player.state) { _, state in
+            playhead.sync(to: player.currentTime, playing: state == .playing)
+        }
         .onChange(of: session.track.id) { _, _ in
+            playhead.sync(to: player.currentTime, playing: player.state == .playing)
             session.sync(time: player.currentTime)
         }
     }
@@ -609,12 +771,14 @@ private struct ImmersiveLyricsView: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 if !compact {
-                    Text("Lyrics")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(EmberTheme.pinkSoft.opacity(0.9))
+                    Text("LYRICS")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .tracking(1.8)
+                        .foregroundStyle(EmberTheme.pinkSoft)
                 }
                 Text(session.track.title)
                     .font(.system(size: compact ? titleSize * 0.84 : titleSize, weight: .bold, design: .rounded))
+                    .tracking(-0.4)
                     .foregroundStyle(.white)
                     .lineLimit(1)
                 Text(session.track.artist)
@@ -628,8 +792,8 @@ private struct ImmersiveLyricsView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 38, height: 38)
-                    .background(Color.white.opacity(0.09))
-                    .clipShape(Circle())
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.10), lineWidth: 1))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Collapse lyrics")
@@ -637,6 +801,16 @@ private struct ImmersiveLyricsView: View {
         .padding(.horizontal, horizontal)
         .padding(.top, compact ? 6 : 12)
         .padding(.bottom, compact ? 6 : 10)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: EmberTheme.background.opacity(0.82), location: 0),
+                    .init(color: EmberTheme.background.opacity(0), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .contentShape(Rectangle())
         .simultaneousGesture(
             DragGesture(minimumDistance: 18)
@@ -653,12 +827,14 @@ private struct ImmersiveLyricsView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: compact ? 12 : 18) {
+                    LazyVStack(alignment: .center, spacing: compact ? 14 : 24) {
                         LyricsContentView(
                             session: session,
                             player: player,
-                            lyricSize: min(lyricSize, compact ? 36 : 42),
-                            compact: compact
+                            playhead: playhead,
+                            lyricSize: min(lyricSize, compact ? 40 : 46),
+                            compact: compact,
+                            centered: true
                         ) {
                             onRetry()
                         }
@@ -668,6 +844,7 @@ private struct ImmersiveLyricsView: View {
                     .padding(.bottom, compact ? 72 : 118)
                 }
                 .scrollIndicators(.hidden)
+                .mask(LyricsFadeMask())
                 .modifier(PausesLyricsFollow(session: session))
 
                 if !session.following && session.isSynced {
@@ -726,6 +903,7 @@ private struct PausesLyricsFollow: ViewModifier {
 
 private struct LyricsBackdrop: View {
     let url: URL?
+    var immersive = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -745,25 +923,85 @@ private struct LyricsBackdrop: View {
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .clipped()
-                    .scaleEffect(1.12)
-                    .blur(radius: 44)
-                    .opacity(0.32)
+                    .scaleEffect(immersive ? 1.22 : 1.14)
+                    .blur(radius: immersive ? 64 : 50)
+                    .opacity(immersive ? 0.44 : 0.34)
                 }
+
+                RadialGradient(
+                    colors: [
+                        EmberTheme.pink.opacity(immersive ? 0.20 : 0.13),
+                        .clear
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.12),
+                    startRadius: 0,
+                    endRadius: max(geometry.size.width, geometry.size.height) * 0.62
+                )
 
                 LinearGradient(
                     stops: [
-                        .init(color: Color.black.opacity(0.22), location: 0),
-                        .init(color: EmberTheme.background.opacity(0.86), location: 0.52),
+                        .init(color: Color.black.opacity(0.30), location: 0),
+                        .init(color: Color.black.opacity(0.10), location: 0.14),
+                        .init(color: EmberTheme.background.opacity(0.70), location: 0.46),
+                        .init(color: EmberTheme.background.opacity(0.95), location: 0.84),
                         .init(color: EmberTheme.background, location: 1)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
+
+                if immersive {
+                    RadialGradient(
+                        colors: [.clear, Color.black.opacity(0.34)],
+                        center: .center,
+                        startRadius: min(geometry.size.width, geometry.size.height) * 0.28,
+                        endRadius: max(geometry.size.width, geometry.size.height) * 0.72
+                    )
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .ignoresSafeArea()
         .accessibilityHidden(true)
+    }
+}
+
+private struct LyricsFadeMask: View {
+    var body: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.07),
+                .init(color: .black, location: 0.9),
+                .init(color: .clear, location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+}
+
+private struct LyricsProgressBar: View {
+    @ObservedObject var player: PlayerController
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(EmberTheme.hairline)
+                Rectangle()
+                    .fill(EmberTheme.accentGradient)
+                    .frame(width: geometry.size.width * progress)
+                    .shadow(color: EmberTheme.pink.opacity(0.45), radius: 4)
+            }
+        }
+        .frame(height: 2)
+        .accessibilityHidden(true)
+    }
+
+    private var progress: CGFloat {
+        guard player.duration > 0 else { return 0 }
+        let fraction = min(max(player.currentTime / player.duration, 0), 1)
+        return CGFloat(fraction)
     }
 }
 

@@ -383,10 +383,15 @@ final class AppModel: ObservableObject {
     }
 
     func lyrics(for track: Track) async throws -> LyricsResponse {
+        if let cached = LyricsCache.shared.response(for: track.id) {
+            return cached
+        }
         guard let api = client else {
             throw APIError.invalidConfiguration("Connect to your Ember server first.")
         }
-        return try await api.lyrics(for: track)
+        let response = try await api.lyrics(for: track)
+        LyricsCache.shared.store(response, for: track.id)
+        return response
     }
 
     func clearError() {
