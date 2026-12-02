@@ -371,12 +371,18 @@ def import_file(catalog, source: Path, name: str) -> tuple[TrackEntry, bool]:
     """Move a downloaded file into the library and register it.
 
     The file lands in the same inbox uploads use, so the collection keeps
-    one place for everything the server itself brought in.
+    one place for everything the server itself brought in. The copy is
+    what matters; removing the daemon's copy is a courtesy, and a file
+    that may not be removed does not stop the import.
     """
     inbox = catalog.root / "downloads"
     inbox.mkdir(parents=True, exist_ok=True)
     target = inbox / name
-    shutil.move(str(source), str(target))
+    shutil.copy2(str(source), str(target))
+    try:
+        source.unlink()
+    except OSError:
+        logger.info("Left the daemon's copy of %s in place", source.name)
     return catalog.add_file(target)
 
 

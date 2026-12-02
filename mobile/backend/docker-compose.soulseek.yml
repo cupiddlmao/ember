@@ -21,9 +21,23 @@ services:
       # directory and into the library.
       - soulseek-downloads:/slskd-downloads
 
+  # The daemon's files are taken by the API service, which runs as this
+  # user. Both share the user so the file can be moved, not just read.
+  soulseek-init:
+    image: alpine:latest
+    user: "0:0"
+    command: ["sh", "-c", "chown -R 10001:999 /data /downloads"]
+    volumes:
+      - soulseek-data:/data
+      - soulseek-downloads:/downloads
+
   slskd:
     image: slskd/slskd:latest
     restart: unless-stopped
+    user: "10001:999"
+    depends_on:
+      soulseek-init:
+        condition: service_completed_successfully
     environment:
       SLSKD_REMOTE_CONFIGURATION: "true"
       SLSKD_HEADLESS: "true"
