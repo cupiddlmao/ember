@@ -28,22 +28,12 @@ services:
       # Where the art alias is publicly reachable (its /art path included),
       # for cover URLs that outside servers must fetch.
       EMBER_PUBLIC_ART_BASE: ${EMBER_PUBLIC_ART_BASE:-}
-      # The Soulseek daemon: the address of its HTTP API, the key that
-      # opens it, and where it writes finished downloads (a volume this
-      # server shares with it). Unset: no second source is tried.
-      EMBER_SOULSEEK_URL: ${EMBER_SOULSEEK_URL:-}
-      EMBER_SOULSEEK_API_KEY: ${EMBER_SOULSEEK_API_KEY:-}
-      EMBER_SOULSEEK_DOWNLOADS_DIR: ${EMBER_SOULSEEK_DOWNLOADS_DIR:-/slskd-downloads}
-      EMBER_SOULSEEK_TIMEOUT: ${EMBER_SOULSEEK_TIMEOUT:-180}
       # The local music collection mounted below; /music when unset.
       EMBER_MUSIC_ROOT: ${EMBER_MUSIC_ROOT:-/music}
     ports:
       - "127.0.0.1:${EMBER_HOST_PORT:-18080}:8080"
     volumes:
       - playlist-library:/var/lib/ember/library
-      # The Soulseek daemon's finished downloads, shared so this server
-      # can import a recording it fetched.
-      - soulseek-downloads:/slskd-downloads:ro
       # The collection, read-only. EMBER_MUSIC_HOST_PATH is where the library
       # lives on the machine running the backend (a mounted drive or share).
       - ${EMBER_MUSIC_HOST_PATH:-/srv/ember/music}:/music:ro
@@ -66,32 +56,5 @@ services:
       retries: 3
       start_period: 20s
 
-  # The Soulseek daemon: a second source for recordings the music catalog
-  # does not carry. It speaks only to the API service over the compose
-  # network, so it is never published; the Soulseek protocol itself needs
-  # one inbound port, which is what the 50300 mapping is for.
-  slskd:
-    image: slskd/slskd:latest
-    restart: unless-stopped
-    environment:
-      SLSKD_REMOTE_CONFIGURATION: "true"
-      SLSKD_HEADLESS: "true"
-      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
-      SLSKD_USERNAME: ${SLSKD_USERNAME:-}
-      SLSKD_PASSWORD: ${SLSKD_PASSWORD:-}
-      SLSKD_DOWNLOADS_DIR: /downloads
-      SLSKD_SHARED_DIR: /downloads
-      SLSKD_UMASK: "002"
-    ports:
-      # The Soulseek network connects in here; nothing else is published.
-      - "50300:50300"
-    volumes:
-      - soulseek-data:/app
-      - soulseek-downloads:/downloads
-    depends_on:
-      - api
-
 volumes:
   playlist-library:
-  soulseek-downloads:
-  soulseek-data:
