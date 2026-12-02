@@ -31,6 +31,7 @@ class FakeDaemon(http.server.BaseHTTPRequestHandler):
 
     files: list[dict] = []
     downloaded: list[dict] = []
+    refused: set = set()
     fail: bool = False
 
     def log_message(self, *args):
@@ -49,7 +50,30 @@ class FakeDaemon(http.server.BaseHTTPRequestHandler):
             self._send(200, [{"username": "peer", "files": list(self.files)}])
             return
         if self.path == "/api/v0/transfers/downloads":
-            self._send(200, [])
+            grouped = []
+            for request in self.downloaded:
+                name = request.get("filename", "")
+                refused = name.rsplit("\\", 1)[-1] in self.refused
+                grouped.append(
+                    {
+                        "username": "peer",
+                        "directories": [
+                            {
+                                "directory": "music",
+                                "files": [
+                                    {
+                                        "filename": name,
+                                        "size": request.get("size", 0),
+                                        "state": "Completed, Rejected" if refused else "Completed",
+                                        "exception": "File not shared." if refused else "",
+                                        "percentComplete": 0 if refused else 100,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+            self._send(200, grouped)
             return
         self._send(404, {"error": "not found"})
 
@@ -215,6 +239,45 @@ class FetchRecordingTests(unittest.TestCase):
             (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
         )
         self.assertTrue(FakeDaemon.downloaded[0]["filename"].startswith("peer\\"))
+
+    def test_a_peer_that_refuses_is_left_for_the_next_candidate(self):
+        # A shared file often disappears before it can be fetched. The
+        # peer says so at once, so the next candidate is tried instead of
+        # waiting out the whole deadline.
+        first = self.write_download("Secondhand Serenade - Fall For You.wav")
+        second = self.write_download("Secondhand Serenade - Fall For You (2).wav")
+        # The first candidate is never delivered: the peer refuses it.
+        first_size = first.stat().st_size
+        first.unlink()
+        FakeDaemon.files = [
+            {
+                "filename": "Secondhand Serenade - Fall For You.wav",
+                "size": first_size,
+                "extension": "wav",
+                "duration": 1.0,
+            },
+            {
+                "filename": "Secondhand Serenade - Fall For You (2).wav",
+                "size": second.stat().st_size,
+                "extension": "wav",
+                "duration": 1.0,
+            },
+        ]
+        FakeDaemon.downloaded = []
+        FakeDaemon.refused = {"Fall For You.wav"}
+        FakeDaemon.fail = False
+        result = fetch_recording(
+            title="Fall For You",
+            artist="Secondhand Serenade",
+            duration_ms=1_000,
+            catalog=self.catalog,
+            settings=self.settings,
+        )
+        self.assertTrue(result["matched"])
+        self.assertEqual(len(FakeDaemon.downloaded), 2)
+        self.assertTrue(
+            (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You (2).wav").exists()
+        )
 
     def test_a_recording_the_network_does_not_have_is_reported(self):
         FakeDaemon.files = [
