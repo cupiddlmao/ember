@@ -80,6 +80,8 @@ pub enum JobKind {
     Lyrics,
     Cache,
     Library,
+    /// A tiny independent poll: never cancels a real library load or save.
+    LibraryRevision,
     Recommendations,
     LastFm,
     CsvImport,
@@ -98,6 +100,7 @@ pub enum BridgePayload {
     Lyrics(LyricsData),
     Cache { cleared: bool },
     Library(crate::library::LibraryState),
+    LibraryRevision(String),
     Recommendations(crate::library::LibraryState),
     LastFm(Value),
     CsvImport {
@@ -682,6 +685,7 @@ impl Worker {
             JobKind::Lyrics => "ember-bridge-lyrics",
             JobKind::Cache => "ember-bridge-cache",
             JobKind::Library => "ember-bridge-library",
+            JobKind::LibraryRevision => "ember-bridge-library-revision",
             JobKind::Recommendations => "ember-bridge-recommendations",
             JobKind::LastFm => "ember-bridge-lastfm",
             JobKind::CsvImport => "ember-bridge-csv-import",
@@ -802,6 +806,19 @@ fn worker_loop(
                         .validate()
                         .map_err(|_| BridgeError::invalid_response())
                         .map(BridgePayload::Library)
+                }),
+                JobKind::LibraryRevision => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    let token = envelope
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("revision"))
+                        .and_then(Value::as_str)
+                        .filter(|token| token.len() <= 200)
+                        .ok_or_else(BridgeError::invalid_response)?;
+                    Ok(BridgePayload::LibraryRevision(token.to_owned()))
                 }),
                 JobKind::Recommendations => parse_envelope(&bytes).and_then(|envelope| {
                     if !envelope.ok {
@@ -927,6 +944,7 @@ pub struct BridgeService {
     lyrics: WorkerControl,
     cache: WorkerControl,
     library: WorkerControl,
+    library_revision: WorkerControl,
     recommendations: WorkerControl,
     lastfm: WorkerControl,
     csv_import: WorkerControl,
@@ -1007,6 +1025,25 @@ impl BridgeService {
                 return Err(error);
             }
         };
+        // A revision poll is tiny, but it must not replace the library
+        // request the user is waiting for, so it gets its own worker.
+        let library_revision = match Worker::spawn(
+            config.clone(),
+            JobKind::LibraryRevision,
+            tx.clone(),
+            Arc::clone(&shutdown),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                return Err(error);
+            }
+        };
         // Recommendations get their own worker and process slot: submitting a
         // suggestion lookup must not cancel the load or save running beside it.
         let recommendations = match Worker::spawn(
@@ -1023,6 +1060,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 return Err(error);
             }
         };
@@ -1040,6 +1078,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 return Err(error);
             }
@@ -1058,6 +1097,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 return Err(error);
@@ -1079,6 +1119,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
@@ -1099,6 +1140,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
@@ -1120,6 +1162,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
@@ -1142,6 +1185,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
@@ -1160,6 +1204,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
@@ -1179,6 +1224,7 @@ impl BridgeService {
                 lyrics.cancel();
                 cache.cancel();
                 library.cancel();
+                library_revision.cancel();
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
@@ -1196,6 +1242,7 @@ impl BridgeService {
             lyrics,
             cache,
             library,
+            library_revision,
             recommendations,
             lastfm,
             csv_import,
@@ -1261,6 +1308,19 @@ impl BridgeService {
         self.library.submit(QueuedJob {
             seq,
             request: QueuedRequest::Library(command),
+        });
+        Ok(seq)
+    }
+
+    /// Poll the opaque shared-library change stamp.
+    pub fn submit_library_revision(&self) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.library_revision.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Library(serde_json::json!({"operation": "revision"})),
         });
         Ok(seq)
     }
@@ -1444,6 +1504,7 @@ impl BridgeService {
         self.lyrics.cancel();
         self.cache.cancel();
         self.library.cancel();
+        self.library_revision.cancel();
         self.recommendations.cancel();
         self.lastfm.cancel();
         self.store_search.cancel();

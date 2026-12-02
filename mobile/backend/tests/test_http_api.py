@@ -427,6 +427,28 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(saved["entries"][1]["track"]["id"], "aaaaaaaaaaa")
         self.assertIsNone(saved["entries"][1]["track"]["artworkUrl"])
 
+    def test_library_revision_tracks_playlist_and_catalog_changes(self):
+        path = "/v1/library/revision"
+        self.assertEqual(self.request(path, token=None)[0], 401)
+        status, _, raw = self.request("/ember" + path)
+        self.assertEqual(status, 200)
+        first = json.loads(raw)["revision"]
+        self.assertTrue(first)
+        # Polling the same state returns the same opaque token.
+        self.assertEqual(json.loads(self.request(path)[2])["revision"], first)
+        created = self.create_library_playlist(1)
+        second = json.loads(self.request(path)[2])["revision"]
+        self.assertNotEqual(second, first)
+        edit = {
+            "requestId": str(uuid.uuid4()),
+            "expectedRevision": 1,
+            "name": "Renamed",
+            "entries": [],
+        }
+        self.assertEqual(self.request("/v1/library/playlists/" + created["id"],
+                                      method="PUT", body=edit)[0], 200)
+        self.assertNotEqual(json.loads(self.request(path)[2])["revision"], second)
+
     def test_all_library_routes_require_auth_before_reading_body(self):
         body = self.library_create_body()
         base = "/v1/library/playlists"

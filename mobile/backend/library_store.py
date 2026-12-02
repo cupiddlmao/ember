@@ -432,6 +432,33 @@ class LibraryStore:
                 GROUP BY p.id ORDER BY p.updated_at DESC, p.id""").fetchall()
         return {"playlists": [self._summary(row, artwork_base) for row in rows]}
 
+    def revision(self) -> str:
+        """A cheap stamp for everything a client renders from this store.
+
+        Playlist mutations already carry revisions. Cover files do not, so
+        their size and mtime are part of the stamp too. The digest is only an
+        equality token; clients never interpret it.
+        """
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT id, revision, deleted FROM playlists ORDER BY id"
+            ).fetchall()
+        digest = hashlib.sha256()
+        for row in rows:
+            cover = self.cover_path(row["id"])
+            try:
+                stat = cover.stat()
+                cover_state = (stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                cover_state = (0, 0)
+            digest.update(
+                json.dumps(
+                    [row["id"], row["revision"], row["deleted"], cover_state],
+                    separators=(",", ":"),
+                ).encode()
+            )
+        return digest.hexdigest()[:32]
+
     def _summary(self, row, artwork_base=""):
         return {"id": row["id"], "name": row["name"], "revision": row["revision"],
                 "createdAt": row["created_at"], "updatedAt": row["updated_at"],
