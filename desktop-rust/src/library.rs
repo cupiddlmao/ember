@@ -75,6 +75,10 @@ pub struct LibraryState {
     pub recommendations: Vec<LibraryTrack>,
     #[serde(rename = "recommendationError", default)]
     pub recommendation_error: String,
+    /// Opaque server change token captured with this snapshot. Saving it lets
+    /// the poll skip the echo of our own edits.
+    #[serde(default)]
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -169,6 +173,7 @@ impl LibraryState {
             || self.error.len() > 1000
             || self.recommendation_error.chars().count() > 1000
             || self.recommendations.len() > 15
+            || self.revision.len() > 200
         {
             return Err("Invalid library".into());
         }
@@ -449,6 +454,9 @@ pub enum Action {
 pub struct LibraryPane {
     pub page: gtk4::Box,
     pub busy: bool,
+    /// A background poll keeps the widget text quiet instead of flashing
+    /// "Loading shared library…" on every change.
+    pub background_refresh: bool,
     pending: Option<Value>,
     state: LibraryState,
     tx: mpsc::Sender<Action>,
@@ -1405,6 +1413,15 @@ fn home_rail() -> (gtk4::Box, gtk4::FlowBox, gtk4::Label) {
 }
 
 impl LibraryPane {
+    /// Whether an automatic revision check may safely refresh the pane.
+    pub fn can_background_refresh(&self) -> bool {
+        !self.busy
+            && !self.state.pending
+            && self.popup.is_none()
+            && self.page.is_mapped()
+            && !menu_is_open(self.page.upcast_ref())
+    }
+
     pub fn new(
         parent: &gtk4::ApplicationWindow,
         tx: mpsc::Sender<Action>,
@@ -1535,6 +1552,7 @@ impl LibraryPane {
         let pane = Rc::new(RefCell::new(Self {
             page,
             busy: false,
+            background_refresh: false,
             pending: None,
             state: LibraryState::default(),
             tx,
@@ -1716,13 +1734,17 @@ impl LibraryPane {
             return;
         }
         p.busy = true;
-        if let Some((window, status)) = &p.popup {
-            window.set_sensitive(false);
-            status.set_text("Saving…");
+        let background = p.background_refresh;
+        if !background {
+            if let Some((window, status)) = &p.popup {
+                window.set_sensitive(false);
+                status.set_text("Saving…");
+            }
+            p.status.set_text("Loading shared library…");
         }
-        p.status.set_text("Loading shared library…");
         if p.tx.send(Action::Request(command)).is_err() {
             p.busy = false;
+            p.background_refresh = false;
             if let Some((window, _)) = &p.popup {
                 window.set_sensitive(true);
             }
@@ -1734,6 +1756,7 @@ impl LibraryPane {
         let (queued, rebuild) = {
             let mut p = pane.borrow_mut();
             p.busy = false;
+            p.background_refresh = false;
             let rebuild = match result {
                 Ok(state) => {
                     let acknowledged = state.acknowledged;
@@ -4000,6 +4023,9 @@ mod tests {
         let mut status = shown.clone();
         status.error = "Library request failed.".into();
         assert!(!needs_rebuild(&shown, &status));
+        let mut revision = shown.clone();
+        revision.revision = "server-change-token".into();
+        assert!(!needs_rebuild(&shown, &revision));
 
         // Anything the widgets draw from must rebuild.
         let mut renamed = shown.clone();

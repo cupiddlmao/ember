@@ -394,6 +394,20 @@ class LocalLibraryRoutes(unittest.TestCase):
             status, _, _ = self.request(path, token=None)
             self.assertEqual(status, 401, path)
 
+    def test_revision_follows_catalog_scans(self):
+        self.catalog.refresh()
+        status, body, _ = self.request("/v1/library/revision")
+        self.assertEqual(status, 200)
+        first = json.loads(body)["revision"]
+        self.assertTrue(first.endswith(":1"))
+        # Polling the same generation is stable; a rescan is a change even
+        # when no file moved, because its measured rows may have changed.
+        self.assertEqual(json.loads(self.request("/v1/library/revision")[1])["revision"], first)
+        self.catalog.refresh()
+        second = json.loads(self.request("/v1/library/revision")[1])["revision"]
+        self.assertNotEqual(second, first)
+        self.assertTrue(second.endswith(":2"))
+
     def test_refresh_rescans_the_root(self):
         if not HAVE_FFMPEG:
             self.skipTest("ffmpeg generates the test audio")

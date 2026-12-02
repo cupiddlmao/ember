@@ -85,6 +85,7 @@ MAX_IMPORT_BYTES = 256 * 1024 * 1024
 LYRICS_ROUTE = re.compile(r"^/v1/tracks/([0-9a-f]{16})/lyrics$", re.ASCII)
 
 LIBRARY_ROOT = "/v1/library/playlists"
+LIBRARY_REVISION_ROUTE = "/v1/library/revision"
 LIBRARY_ROUTE = re.compile(r"^/v1/library/playlists/([a-f0-9-]{36})$", re.ASCII)
 LIBRARY_COVER_ROUTE = re.compile(r"^/v1/library/playlists/([a-f0-9-]{36})/cover$", re.ASCII)
 LIBRARY_RECOMMENDATIONS_ROUTE = re.compile(
@@ -487,6 +488,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             except LibraryError as error:
                 self._send_error(error.status, error.code, str(error))
                 return error.status
+        if route_path == LIBRARY_REVISION_ROUTE:
+            return self._library_revision()
         recommendation_route = LIBRARY_RECOMMENDATIONS_ROUTE.fullmatch(route_path)
         if recommendation_route:
             return self._library_recommendations(recommendation_route.group(1))
@@ -589,6 +592,27 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise LibraryError(400, "invalid_body", "Incomplete, invalid or timed-out JSON body.") from None
         finally:
             self.connection.settimeout(previous_timeout)
+
+    def _library_revision(self) -> int:
+        """A cheap poll target: an opaque token for all rendered library data.
+
+        Playlist revisions and covers come from the store. The catalog
+        generation catches local scans, imports, and loudness changes, which
+        can change what a playlist renders without changing its own revision.
+        """
+        if self.command not in ("GET", "HEAD"):
+            self._send_error(405, "method_not_allowed", "Use GET.", {"Allow": "GET"})
+            return 405
+        try:
+            token = self.server.library.revision()
+        except sqlite3.OperationalError:
+            self._send_error(503, "library_unavailable", "Playlist storage is busy or unavailable. Retry the same request.")
+            return 503
+        generation = getattr(self.server.local, "generation", None)
+        if generation is not None:
+            token += f":{generation}"
+        self._send_json(HTTPStatus.OK, {"revision": token})
+        return HTTPStatus.OK
 
     def _library(self, playlist_id):
         allowed = "GET, PUT, DELETE" if playlist_id else "GET, POST"

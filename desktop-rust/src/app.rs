@@ -258,6 +258,11 @@ fn activate(application: &gtk4::Application) {
         main_stack,
         library: library.clone(),
         library_seq: 0,
+        library_revision_seq: 0,
+        library_revision: None,
+        library_revision_pending: false,
+        library_revision_inflight: false,
+        library_background_load: false,
         csv_import_seq: 0,
         store_queue: Vec::new(),
         store_receipt: crate::store::StoreReceipt::default(),
@@ -1623,6 +1628,19 @@ struct AppUi {
     lastfm_disconnect: gtk4::Button,
     library: Rc<RefCell<crate::library::LibraryPane>>,
     library_seq: u64,
+    library_revision_seq: u64,
+    /// Last opaque revision returned by the server. The first successful
+    /// poll only records it: the explicit initial refresh already loaded it.
+    library_revision: Option<String>,
+    /// Set when a poll wants a refresh but the pane was busy/open; retried
+    /// until it can apply, so transient UI is not mistaken for synchronization.
+    library_revision_pending: bool,
+    /// A revision process is outstanding. Its result is always applied even
+    /// when a newer poll was requested, so a change can never be swallowed.
+    library_revision_inflight: bool,
+    /// The in-flight Library job came from the revision poll, so its success
+    /// must not steal focus with a status line.
+    library_background_load: bool,
     csv_import_seq: u64,
     /// Store downloads run one item at a time; each entry is its command
     /// item and the label used to report failures.
@@ -1807,18 +1825,79 @@ impl AppUi {
         }
     }
 
+    /// Pull after the cheap revision token changes. The pane's own busy gate
+    /// decides whether a save or explicit load should postpone this refresh.
+    fn poll_library_revision(&mut self) {
+        if self.closing || !self.window.is_active() {
+            return;
+        }
+        // Only poll in the library surface. The Stack may keep hidden pages
+        // mapped, so ask which page is actually visible.
+        if self.main_stack.visible_child_name().as_deref() != Some("library") {
+            return;
+        }
+        if self.library_revision_pending {
+            self.sync_library_from_revision();
+        }
+        if self.library_revision_inflight {
+            return;
+        }
+        if let Some(bridge) = self.bridge.as_ref() {
+            match bridge.submit_library_revision() {
+                Ok(seq) => {
+                    self.library_revision_seq = seq;
+                    self.library_revision_inflight = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn sync_library_from_revision(&mut self) {
+        if self.closing || !self.window.is_active() {
+            return;
+        }
+        let ready = self
+            .library
+            .try_borrow()
+            .is_ok_and(|pane| pane.can_background_refresh());
+        if !ready {
+            self.library_revision_pending = true;
+            return;
+        }
+        self.library_revision_pending = false;
+        self.library_background_load = true;
+        let Ok(mut pane) = self.library.try_borrow_mut() else {
+            self.library_background_load = false;
+            return;
+        };
+        pane.background_refresh = true;
+        drop(pane);
+        crate::library::LibraryPane::request(
+            &self.library,
+            serde_json::json!({"operation": "refresh"}),
+        );
+    }
+
     fn handle_job(&mut self, job: JobResult) {
         if self.closing {
             return;
         }
         match job.kind {
             JobKind::Library if job.seq == self.library_seq => {
+                let background = self.library_background_load;
+                self.library_background_load = false;
                 let result = match job.result {
                     Ok(BridgePayload::Library(state)) => {
-                        if !state.error.is_empty() {
-                            self.set_status(&state.error, false);
-                        } else {
-                            self.set_status("Shared library updated.", false);
+                        if !state.revision.is_empty() {
+                            self.library_revision = Some(state.revision.clone());
+                        }
+                        if !background || !state.error.is_empty() {
+                            if !state.error.is_empty() {
+                                self.set_status(&state.error, false);
+                            } else {
+                                self.set_status("Shared library updated.", false);
+                            }
                         }
                         Ok(state)
                     }
@@ -1828,6 +1907,18 @@ impl AppUi {
                 // Suggestions are a separate, unqueued fetch: this reply already
                 // released the pane, so the section fills in when it arrives.
                 crate::library::LibraryPane::ensure_recommendations(&self.library);
+            }
+            JobKind::LibraryRevision => {
+                self.library_revision_inflight = false;
+                if job.seq == self.library_revision_seq
+                    && let Ok(BridgePayload::LibraryRevision(token)) = job.result
+                {
+                    let changed = self.library_revision.as_deref() != Some(&token);
+                    self.library_revision = Some(token);
+                    if changed {
+                        self.sync_library_from_revision();
+                    }
+                }
             }
             JobKind::Recommendations if job.seq == self.recommendations_seq => {
                 let id = self.recommendations_id.clone();
@@ -5312,6 +5403,18 @@ fn install_callbacks(
         } else {
             glib::ControlFlow::Continue
         }
+    });
+
+    // Local now: a tiny revision probe makes another device's edits appear
+    // without a manual refresh. It only runs while Ember is active and the
+    // library is visible; the endpoint is an indexed, in-memory-cheap read.
+    let weak = Rc::downgrade(ui);
+    glib::timeout_add_local(Duration::from_secs(3), move || {
+        let Some(app) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        app.borrow_mut().poll_library_revision();
+        glib::ControlFlow::Continue
     });
 }
 

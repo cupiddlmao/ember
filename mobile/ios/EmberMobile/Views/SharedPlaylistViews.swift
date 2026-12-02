@@ -80,9 +80,18 @@ struct SharedLibrarySection: View {
                 }.buttonStyle(EmberRowPressStyle(radius: EmberTheme.cardRadius))
             }
         }
-        .task { await library.refresh() }
+        .task {
+            library.startRevisionWatch()
+            await library.refresh()
+        }
+        .onDisappear { library.stopRevisionWatch() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await library.refresh() } }
+            if phase == .active {
+                library.startRevisionWatch()
+                Task { await library.refresh() }
+            } else {
+                library.stopRevisionWatch()
+            }
         }
         .sheet(isPresented: $creating) {
             PlaylistNameSheet(title: "New playlist", initialName: "") { name in

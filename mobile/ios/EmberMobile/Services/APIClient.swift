@@ -292,6 +292,14 @@ struct APIClient {
         }
     }
 
+    func libraryRevision() async throws -> String {
+        var request = URLRequest(url: endpoint("v1", "library", "revision"))
+        authorize(&request)
+        let revision = try await decode(LibraryRevision.self, from: request).revision
+        guard revision.count <= 200 else { throw APIError.invalidResponse }
+        return revision
+    }
+
     func libraryPlaylists() async throws -> [SharedPlaylist] {
         var request = URLRequest(url: endpoint("v1", "library", "playlists"))
         authorize(&request)

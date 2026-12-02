@@ -133,6 +133,10 @@ struct SharedPlaylistList: Decodable {
     let playlists: [SharedPlaylist]
 }
 
+struct LibraryRevision: Decodable {
+    let revision: String
+}
+
 struct LibraryReceipt: Decodable {
     let id: String
     let revision: Int
