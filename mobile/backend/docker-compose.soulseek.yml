@@ -1,0 +1,49 @@
+# The second source: Soulseek, for recordings the music catalog lacks.
+#
+# This file is an override, not part of the default deployment. It is
+# enabled on purpose, once the server has a Soulseek account:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.soulseek.yml up -d
+#
+# The daemon speaks the Soulseek network and nothing else: it publishes
+# only the one port the network connects to, and the API service reaches
+# its HTTP API over the compose network with a key both sides share.
+services:
+  api:
+    environment:
+      EMBER_SOULSEEK_URL: http://slskd:5030
+      EMBER_SOULSEEK_API_KEY: ${SLSKD_API_KEY:?Set SLSKD_API_KEY in .env}
+      EMBER_SOULSEEK_DOWNLOADS_DIR: /slskd-downloads
+      EMBER_SOULSEEK_TIMEOUT: ${EMBER_SOULSEEK_TIMEOUT:-180}
+    volumes:
+      # The daemon's finished downloads, so this server can import one.
+      - soulseek-downloads:/slskd-downloads:ro
+
+  slskd:
+    image: slskd/slskd:latest
+    restart: unless-stopped
+    environment:
+      SLSKD_REMOTE_CONFIGURATION: "true"
+      SLSKD_HEADLESS: "true"
+      # The key the API service uses to reach this daemon.
+      SLSKD_API_KEY: ${SLSKD_API_KEY:?Set SLSKD_API_KEY in .env}
+      # The daemon's own web interface. It is not published, but it still
+      # needs a password, and these are not the Soulseek account.
+      SLSKD_USERNAME: ${SLSKD_WEB_USERNAME:-slskd}
+      SLSKD_PASSWORD: ${SLSKD_WEB_PASSWORD:-slskd}
+      # The Soulseek account the daemon signs in with.
+      SLSKD_SLSK_USERNAME: ${SLSKD_SLSK_USERNAME:-}
+      SLSKD_SLSK_PASSWORD: ${SLSKD_SLSK_PASSWORD:-}
+      SLSKD_DOWNLOADS_DIR: /downloads
+      SLSKD_SHARED_DIR: /downloads
+      SLSKD_UMASK: "002"
+    ports:
+      # The Soulseek network connects in here; nothing else is published.
+      - "50300:50300"
+    volumes:
+      - soulseek-data:/app
+      - soulseek-downloads:/downloads
+
+volumes:
+  soulseek-downloads:
+  soulseek-data:
