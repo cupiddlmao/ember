@@ -398,6 +398,39 @@ def safe_name(candidate: Candidate) -> str:
     return name[:200] or "recording.mp3"
 
 
+def find_arrived(directory: Path, title: str, artist: str, duration_ms: int = 0) -> Path | None:
+    """A file an earlier attempt already brought in.
+
+    A Soulseek peer queues a download, so the file may arrive minutes
+    after the fetch that asked for it gave up. It is still in the
+    daemon's directory, and it is the one that was asked for, so it is
+    worth finding before asking the network for anything again.
+    """
+    if not directory.is_dir():
+        return None
+    best: tuple[float, Path] | None = None
+    try:
+        paths = list(directory.rglob("*"))
+    except OSError:
+        return None
+    for path in paths:
+        try:
+            if not path.is_file():
+                continue
+            candidate = Candidate("", path.name, path.stat().st_size, 0)
+        except OSError:
+            continue
+        score = score_candidate(candidate, title, artist)
+        if score <= 0:
+            continue
+        actual = read_duration(path)
+        if duration_ms and actual and abs(actual - duration_ms) > DURATION_SLACK_MS:
+            continue
+        if best is None or score > best[0]:
+            best = (score, path)
+    return best[1] if best else None
+
+
 def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings) -> dict:
     """Find one recording on the second source and bring it into the library.
 
@@ -405,6 +438,12 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
     otherwise the catalog entry that was added.
     """
     client = SoulseekClient(settings.soulseek_url, settings.soulseek_api_key)
+    arrived = find_arrived(
+        settings.soulseek_downloads_dir, title, artist, duration_ms
+    )
+    if arrived is not None:
+        logger.info("A file for %s - %s had already arrived: %s", artist, title, arrived.name)
+        return import_recording(catalog, arrived, safe_name(Candidate("", arrived.name, arrived.stat().st_size, 0)))
     candidates = client.search(f"{artist} {title}")
     ranked = rank_candidates(candidates, title, artist)
     if not ranked:
@@ -473,6 +512,32 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
             "source": "soulseek",
         }
     return {"matched": False, "reason": reason, "entry": None}
+
+
+def import_recording(catalog, path: Path, name: str) -> dict:
+    """Bring one downloaded file into the library and measure it."""
+    try:
+        entry, created = import_file(catalog, path, name)
+    except ValueError:
+        path.unlink(missing_ok=True)
+        return {"matched": False, "reason": "not_playable", "entry": None}
+    except OSError:
+        logger.exception("Could not move the downloaded recording into the library")
+        return {"matched": False, "reason": "not_stored", "entry": None}
+    if entry.gain_db is None:
+        from .replaygain import measure_row
+
+        row = measure_row(catalog.root / entry.path)
+        if row is not None:
+            entry = catalog.set_gain(entry.id, row)
+    return {
+        "matched": True,
+        "reason": "",
+        "entry": entry,
+        "created": created,
+        "score": 1.0,
+        "source": "soulseek",
+    }
 
 
 def read_duration(path: Path) -> int:
