@@ -1,0 +1,287 @@
+"""The second source: searching the network, choosing a file, importing it."""
+from __future__ import annotations
+
+import http.server
+import json
+import tempfile
+import threading
+import unittest
+import wave
+from pathlib import Path
+
+from mobile.backend.config import Settings
+from mobile.backend.http_api import create_server
+from mobile.backend.library_catalog import LibraryCatalog
+from mobile.backend.soulseek_service import (
+    Candidate,
+    fetch_recording,
+    parse_file_name,
+    pick_candidate,
+    safe_name,
+    score_candidate,
+)
+
+TOKEN = "test-token-that-is-long-enough-1234"
+TRACK_ID = "0123456789abcdef"
+
+
+class FakeDaemon(http.server.BaseHTTPRequestHandler):
+    """A stand-in for the Soulseek daemon's HTTP API."""
+
+    files: list[dict] = []
+    downloaded: list[dict] = []
+    fail: bool = False
+
+    def log_message(self, *args):
+        return
+
+    def _send(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/api/v0/searches/") and self.path.endswith("/responses"):
+            self._send(200, [{"username": "peer", "files": list(self.files)}])
+            return
+        if self.path == "/api/v0/transfers/downloads":
+            self._send(200, [])
+            return
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b"{}"
+        if self.fail:
+            self._send(400, {"error": "the daemon is unhappy"})
+            return
+        if self.path == "/api/v0/searches":
+            self._send(200, {"id": "search-1"})
+            return
+        if self.path.startswith("/api/v0/transfers/downloads/"):
+            self.downloaded.extend(json.loads(raw or b"[]"))
+            self._send(201, {})
+            return
+        self._send(404, {"error": "not found"})
+
+
+class FakeDaemonServer:
+    def __init__(self):
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeDaemon)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
+class CandidateTests(unittest.TestCase):
+    def test_a_file_name_names_a_title_and_an_artist(self):
+        self.assertEqual(parse_file_name("Secondhand Serenade - Fall For You.mp3"), ("Fall For You", "Secondhand Serenade"))
+        self.assertEqual(parse_file_name("Music\\Folder\\Apathy - C 18hzr breakcore.flac"), ("C 18hzr breakcore", "Apathy"))
+        self.assertEqual(parse_file_name("Untitled Recording.mp3"), ("Untitled Recording", ""))
+
+    def test_the_right_recording_scores_above_the_wrong_one(self):
+        wanted = Candidate("peer", "Secondhand Serenade - Fall For You.mp3", 1000, 184_000)
+        other = Candidate("peer", "Someone Else - Fall For You.mp3", 1000, 184_000)
+        live = Candidate("peer", "Secondhand Serenade - Fall For You (Live).mp3", 1000, 200_000)
+        self.assertGreater(score_candidate(wanted, "Fall For You", "Secondhand Serenade"), 0)
+        self.assertEqual(score_candidate(other, "Fall For You", "Secondhand Serenade"), 0)
+        self.assertEqual(score_candidate(live, "Fall For You", "Secondhand Serenade"), 0)
+
+    def test_a_different_length_is_not_the_same_recording(self):
+        candidate = Candidate("peer", "Artist - Song.mp3", 1000, 300_000)
+        self.assertEqual(score_candidate(candidate, "Song", "Artist", 184_000), 0)
+
+    def test_the_best_candidate_wins(self):
+        candidates = [
+            Candidate("peer", "Secondhand Serenade - Fall For You (Acoustic).mp3", 1000, 176_000),
+            Candidate("peer", "Secondhand Serenade - Fall For You.mp3", 1000, 184_000),
+        ]
+        picked = pick_candidate(candidates, "Fall For You", "Secondhand Serenade")
+        self.assertIsNotNone(picked)
+        candidate, _ = picked
+        self.assertEqual(candidate.filename, "Secondhand Serenade - Fall For You.mp3")
+
+    def test_a_shared_name_cannot_escape_the_library(self):
+        candidate = Candidate("peer", "..\\..\\etc\\passwd.mp3", 10, 1000)
+        name = safe_name(candidate)
+        self.assertNotIn("/", name)
+        self.assertNotIn("\\", name)
+        self.assertFalse(name.startswith("."))
+        self.assertTrue(name.endswith(".mp3"))
+
+
+class FetchRecordingTests(unittest.TestCase):
+    def setUp(self):
+        self.daemon = FakeDaemonServer()
+        self.addCleanup(self.daemon.stop)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.downloads = self.root / "downloads"
+        self.downloads.mkdir()
+        self.catalog = LibraryCatalog(self.root / "music")
+        self.settings = Settings(
+            token=TOKEN,
+            library_dir=self.root / "library",
+            soulseek_url=self.daemon.url,
+            soulseek_api_key="probe-key",
+            soulseek_downloads_dir=self.downloads,
+            soulseek_timeout=30,
+        )
+
+    def write_download(self, name: str, payload: bytes = None) -> Path:
+        # The daemon mirrors the peer's own path under its downloads
+        # directory, so the file arrives with the remote name.
+        path = self.downloads / "peer"
+        path.mkdir(parents=True, exist_ok=True)
+        target = path / name
+        if payload is None:
+            # A second of silence: the catalog refuses anything that is
+            # not real audio.
+            with wave.open(str(target), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(44100)
+                handle.writeframes(b"\x00\x00" * 44100)
+        else:
+            target.write_bytes(payload)
+        return target
+
+    def test_a_matching_file_is_brought_into_the_library(self):
+        FakeDaemon.files = [
+            {
+                "filename": "Secondhand Serenade - Fall For You.wav",
+                "size": 9,
+                "extension": "wav",
+                "duration": 184.0,
+                "bitRate": 320,
+            }
+        ]
+        FakeDaemon.downloaded = []
+        FakeDaemon.fail = False
+        self.write_download("Secondhand Serenade - Fall For You.wav")
+        result = fetch_recording(
+            title="Fall For You",
+            artist="Secondhand Serenade",
+            duration_ms=184_000,
+            catalog=self.catalog,
+            settings=self.settings,
+        )
+        self.assertTrue(result["matched"])
+        self.assertEqual(result["source"], "soulseek")
+        self.assertTrue(
+            (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
+        )
+        self.assertTrue(FakeDaemon.downloaded[0]["filename"].startswith("peer\\"))
+
+    def test_a_recording_the_network_does_not_have_is_reported(self):
+        FakeDaemon.files = [
+            {
+                "filename": "Someone Else - Fall For You.mp3",
+                "size": 9,
+                "extension": "mp3",
+                "duration": 184.0,
+            }
+        ]
+        FakeDaemon.downloaded = []
+        FakeDaemon.fail = False
+        result = fetch_recording(
+            title="Fall For You",
+            artist="Secondhand Serenade",
+            duration_ms=184_000,
+            catalog=self.catalog,
+            settings=self.settings,
+        )
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["reason"], "no_match")
+        self.assertEqual(FakeDaemon.downloaded, [])
+
+    def test_a_daemon_that_refuses_is_reported(self):
+        FakeDaemon.fail = True
+        with self.assertRaises(Exception):
+            fetch_recording(
+                title="Fall For You",
+                artist="Secondhand Serenade",
+                duration_ms=184_000,
+                catalog=self.catalog,
+                settings=self.settings,
+            )
+
+
+class FetchRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.daemon = FakeDaemonServer()
+        self.addCleanup(self.daemon.stop)
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.downloads = root / "downloads"
+        self.downloads.mkdir()
+        self.catalog = LibraryCatalog(root / "music")
+        settings = Settings(
+            token=TOKEN,
+            library_dir=root / "library",
+            soulseek_url=self.daemon.url,
+            soulseek_api_key="probe-key",
+            soulseek_downloads_dir=self.downloads,
+        )
+        self.server = create_server(settings, address=("127.0.0.1", 0), local_library=self.catalog)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+        self.port = self.server.server_address[1]
+
+    def _stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def request(self, path, payload, token=TOKEN, method="POST"):
+        import http.client
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        body = json.dumps(payload)
+        headers["Content-Type"] = "application/json"
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read() or b"{}")
+        finally:
+            connection.close()
+
+    def test_the_route_needs_the_bearer_key(self):
+        status, _ = self.request("/v1/local/fetch", {"title": "x", "artist": "y"}, token=None)
+        self.assertEqual(status, 401)
+
+    def test_a_missing_recording_is_reported_without_a_track(self):
+        FakeDaemon.files = []
+        FakeDaemon.fail = False
+        status, payload = self.request(
+            "/v1/local/fetch", {"title": "Nothing Here", "artist": "Nobody"}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["matched"])
+        self.assertIsNone(payload["track"])
+
+    def test_the_route_asks_for_a_title_and_an_artist(self):
+        status, payload = self.request("/v1/local/fetch", {"title": "Only A Title"})
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_track")
+
+
+if __name__ == "__main__":
+    unittest.main()
