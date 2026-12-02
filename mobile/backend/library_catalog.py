@@ -68,7 +68,11 @@ _NAME_PATTERNS = (
 # Matching a CSV row or a radio suggestion to a file: qualifiers never
 # cross-match (a remix is not an original), and durations must agree.
 QUALIFIERS = ("remix", "cover", "live", "karaoke", "instrumental", "sped", "slowed", "demo")
-SPLIT_ARTISTS = re.compile(r"[;,/]| featuring | feat\. | with | & | and ")
+SPLIT_ARTISTS = re.compile(r"[;,/]| featuring | feat\. | with | & | and ", re.IGNORECASE)
+# A featured-artist credit names the same recording ("Caviar (feat. Chino
+# Moreno)" is "Caviar"); unlike the version markers below it says nothing
+# about which recording this is.
+TITLE_CREDIT = re.compile(r"\s+(?:feat(?:uring)?|ft)\s+.*$")
 MIN_MATCH_SCORE = 0.80
 MAX_DURATION_SKEW_MS = 10_000
 
@@ -83,7 +87,10 @@ def clean_text(value: str) -> str:
 
 def row_score(row: dict, entry: "TrackEntry") -> float:
     """0 means 'not the same recording'; higher is a closer match."""
-    title, candidate = clean_text(row.get("title") or ""), clean_text(entry.title)
+    title = TITLE_CREDIT.sub("", clean_text(row.get("title") or "")).strip()
+    candidate = TITLE_CREDIT.sub("", clean_text(entry.title)).strip()
+    if not title or not candidate:
+        return 0.0
     for word in QUALIFIERS:
         if (word in title.split()) != (word in candidate.split()):
             return 0.0
