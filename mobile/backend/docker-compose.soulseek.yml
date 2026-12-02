@@ -17,7 +17,9 @@ services:
       EMBER_SOULSEEK_TIMEOUT: ${EMBER_SOULSEEK_TIMEOUT:-180}
     volumes:
       # The daemon's finished downloads, so this server can import one.
-      - soulseek-downloads:/slskd-downloads:ro
+      # Read and write: the import takes the file out of the daemon's
+      # directory and into the library.
+      - soulseek-downloads:/slskd-downloads
 
   slskd:
     image: slskd/slskd:latest
