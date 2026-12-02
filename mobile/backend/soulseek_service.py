@@ -52,6 +52,9 @@ MAX_ATTEMPTS = 6
 DURATION_SLACK_MS = 12_000
 MAX_CANDIDATES = 40
 DEFAULT_SEARCH_TIMEOUT_MS = 15_000
+# A search the user is waiting on should answer before the bridge's
+# own timeout does.
+SEARCH_TIMEOUT_MS = 10_000
 
 
 class SoulseekError(RuntimeError):
@@ -144,7 +147,12 @@ class SoulseekClient:
         except ValueError as error:
             raise SoulseekError("The Soulseek daemon sent an invalid response.") from error
 
-    def search(self, text: str, response_limit: int = 12) -> list[Candidate]:
+    def search(
+        self,
+        text: str,
+        response_limit: int = 12,
+        timeout_ms: int = DEFAULT_SEARCH_TIMEOUT_MS,
+    ) -> list[Candidate]:
         """Every audio file the network offered for this text."""
         created = self._request(
             "POST",
@@ -153,13 +161,13 @@ class SoulseekClient:
                 "searchText": text,
                 "responseLimit": response_limit,
                 "fileLimit": 500,
-                "searchTimeout": DEFAULT_SEARCH_TIMEOUT_MS,
+                "searchTimeout": timeout_ms,
             },
         )
         search_id = _first(created if isinstance(created, dict) else {}, "id")
         if not search_id:
             raise SoulseekError("The Soulseek daemon did not start the search.")
-        deadline = time.monotonic() + DEFAULT_SEARCH_TIMEOUT_MS / 1000 + 10
+        deadline = time.monotonic() + timeout_ms / 1000 + 10
         responses: list[dict] = []
         while time.monotonic() < deadline:
             responses = _rows(self._request("GET", f"/searches/{search_id}/responses"))
@@ -569,8 +577,114 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
     return {"matched": False, "reason": reason, "entry": None}
 
 
+def search_source(query: str, settings) -> list[dict]:
+    """The network's answers for a song, ready for a person to choose.
+
+    The daemon reports what a peer shares, not a tidy catalog, so each
+    answer is read as a title and an artist from its own name and
+    location. Nothing is downloaded by this step.
+    """
+    client = SoulseekClient(settings.soulseek_url, settings.soulseek_api_key)
+    candidates = client.search(query, response_limit=10, timeout_ms=SEARCH_TIMEOUT_MS)
+    rows = []
+    seen = set()
+    for candidate in candidates:
+        if candidate.filename in seen:
+            continue
+        seen.add(candidate.filename)
+        title, artist = display_names(candidate.filename)
+        rows.append(
+            {
+                "id": candidate_id(candidate),
+                "title": _printable(title),
+                "artist": _printable(artist),
+                "extension": _printable(candidate.extension),
+                "size": candidate.size,
+                "username": _printable(candidate.username),
+                "filename": _printable(candidate.filename),
+                "free": candidate.free_upload_slot,
+                "queue": candidate.queue_length,
+            }
+        )
+    rows.sort(key=lambda row: (not row["free"], row["queue"], row["size"]))
+    return rows[:30]
+
+
+def _printable(value: str, limit: int = 4096) -> str:
+    """A peer-supplied name without control characters."""
+    return "".join(ch for ch in value if ord(ch) >= 32 and ord(ch) != 127)[:limit]
+
+
+def display_names(filename: str) -> tuple[str, str]:
+    """The title and artist a shared path shows in a search result.
+
+    A file named "Artist - Title" says both. Otherwise the folder beside
+    the file is the best artist name there is; a path may be several
+    folders deep, and the closest folder is the likeliest one.
+    """
+    path = filename.replace("\\", "/")
+    segments = [part for part in path.split("/") if part]
+    stem = Path(segments[-1]).stem if segments else ""
+    pieces = [piece.strip() for piece in stem.split(" - ") if piece.strip()]
+    if len(pieces) >= 2:
+        return pieces[-1], pieces[0]
+    folder = Path(segments[-2]).stem if len(segments) >= 2 else ""
+    return stem, folder
+
+
+def candidate_id(candidate: Candidate) -> str:
+    """The name a search result carries back to the download."""
+    return json.dumps(
+        {"u": candidate.username, "f": candidate.filename, "s": candidate.size},
+        separators=(",", ":"),
+    )
+
+
+def download_source(identifier: str, settings, catalog) -> dict:
+    """Fetch one network file a person chose and import it."""
+    try:
+        raw = json.loads(identifier)
+        candidate = Candidate(
+            username=str(raw["u"]),
+            filename=str(raw["f"]),
+            size=int(raw["s"]),
+            duration_ms=0,
+        )
+    except (ValueError, KeyError, TypeError):
+        return {"matched": False, "reason": "invalid", "entry": None}
+    client = SoulseekClient(settings.soulseek_url, settings.soulseek_api_key)
+    try:
+        client.download(candidate)
+    except SoulseekError as error:
+        logger.warning("The network refused that file: %s", error)
+        return {"matched": False, "reason": "refused", "entry": None}
+    deadline = time.monotonic() + max(30, settings.soulseek_timeout)
+    path = wait_for_download(client, candidate, settings.soulseek_downloads_dir, deadline)
+    if path is None:
+        return {"matched": False, "reason": "not_downloaded", "entry": None}
+    return import_recording(catalog, path, safe_name(candidate))
+
+
 def import_recording(catalog, path: Path, name: str) -> dict:
     """Bring one downloaded file into the library and measure it."""
+    target = catalog.root / "downloads" / name
+    if target.exists():
+        # The recording is already in the library; the daemon's copy is
+        # a leftover. Report what is already held.
+        from .library_catalog import track_id
+
+        entry = catalog.get(track_id(target, target.stat().st_size))
+        if entry is None:
+            entry = catalog.entry_for_path(str(target.relative_to(catalog.root)))
+        if entry is not None:
+            return {
+                "matched": True,
+                "reason": "",
+                "entry": entry,
+                "created": False,
+                "score": 1.0,
+                "source": "soulseek",
+            }
     try:
         entry, created = import_file(catalog, path, name)
     except ValueError:
