@@ -441,6 +441,9 @@ class StoreStubServer:
                             "existing": stub.existing,
                         }
                     )
+                elif split.path == "/v1/local/fetch":
+                    stub.fetches.append(json.loads(body or b"{}"))
+                    self._json(stub.fetch_reply)
                 else:
                     self.send_error(404)
 
@@ -448,6 +451,8 @@ class StoreStubServer:
         self.album_rows = []
         self.imports = []
         self.existing = False
+        self.fetches = []
+        self.fetch_reply = {"matched": False, "reason": "no_match", "track": None}
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -751,6 +756,46 @@ class StoreBridgeTests(unittest.TestCase):
             envelope["data"],
             {"matched": False, "added": [], "existing": [], "failed": []},
         )
+
+    def test_fetch_asks_the_second_source_when_the_catalog_has_nothing(self):
+        # The catalog carries the mainstream; a shared playlist also holds
+        # recordings it does not. The server owns that second source.
+        self.stub.search_rows = []
+        self.stub.fetch_reply = {
+            "matched": True,
+            "reason": "",
+            "source": "soulseek",
+            "existing": False,
+            "track": {
+                "id": "0123456789abcdef",
+                "title": "Sunset",
+                "artist": "Lucki",
+                "album": "",
+                "durationMs": 180000,
+                "artworkUrl": "",
+            },
+        }
+        envelope = self.run_action({"op": "fetch", "title": "Sunset", "artist": "Lucki"})
+        self.assertTrue(envelope["ok"])
+        data = envelope["data"]
+        self.assertTrue(data["matched"])
+        self.assertEqual(len(data["added"]), 1)
+        self.assertEqual(data["added"][0]["id"], "0123456789abcdef")
+        self.assertEqual(data["existing"], [])
+        self.assertEqual(self.stub.fetches, [{"title": "Sunset", "artist": "Lucki"}])
+
+    def test_fetch_reports_a_recording_neither_source_has(self):
+        self.stub.search_rows = []
+        self.stub.fetch_reply = {
+            "matched": False,
+            "reason": "no_match",
+            "source": "soulseek",
+            "existing": False,
+            "track": None,
+        }
+        envelope = self.run_action({"op": "fetch", "title": "Sunset", "artist": "Lucki"})
+        self.assertTrue(envelope["ok"])
+        self.assertFalse(envelope["data"]["matched"])
 
     def test_fetch_validates_its_inputs(self):
         for command in (
