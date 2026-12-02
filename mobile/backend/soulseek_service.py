@@ -398,6 +398,51 @@ def safe_name(candidate: Candidate) -> str:
     return name[:200] or "recording.mp3"
 
 
+def score_file(path: Path, title: str, artist: str, duration_ms: int = 0) -> float:
+    """How likely this file on disk is the recording that was asked for.
+
+    A file's own tags are the truth: the path it arrived under is the
+    peer's idea of where it keeps things, and says nothing about who
+    recorded it. A file without usable tags is judged by its name and
+    its length instead.
+    """
+    from .library_catalog import read_tags
+
+    try:
+        tags, actual_ms, _ = read_tags(path)
+    except Exception:
+        tags, actual_ms = {}, 0
+    tag_title = tags.get("title")
+    tag_artist = tags.get("artist")
+    if isinstance(tag_title, list):
+        tag_title = tag_title[0] if tag_title else ""
+    if isinstance(tag_artist, list):
+        tag_artist = tag_artist[0] if tag_artist else ""
+    row = {"title": title, "artist": artist, "durationMs": duration_ms}
+    if tag_title and tag_artist:
+        entry = TrackEntry(
+            id="",
+            title=str(tag_title),
+            artist=str(tag_artist),
+            album="",
+            track_no=None,
+            duration_ms=actual_ms,
+            size=0,
+            format=path.suffix.lower().lstrip("."),
+            has_art=False,
+            path="",
+        )
+        return row_score(row, entry)
+    # No tags to trust: the name must say so, and the length must agree.
+    candidate = Candidate("", path.name, 0, actual_ms)
+    score = score_candidate(candidate, title, artist)
+    if score <= 0:
+        return 0.0
+    if duration_ms and actual_ms and abs(actual_ms - duration_ms) > DURATION_SLACK_MS:
+        return 0.0
+    return score
+
+
 def find_arrived(directory: Path, title: str, artist: str, duration_ms: int = 0) -> Path | None:
     """A file an earlier attempt already brought in.
 
@@ -417,14 +462,10 @@ def find_arrived(directory: Path, title: str, artist: str, duration_ms: int = 0)
         try:
             if not path.is_file():
                 continue
-            candidate = Candidate("", path.name, path.stat().st_size, 0)
         except OSError:
             continue
-        score = score_candidate(candidate, title, artist)
+        score = score_file(path, title, artist, duration_ms)
         if score <= 0:
-            continue
-        actual = read_duration(path)
-        if duration_ms and actual and abs(actual - duration_ms) > DURATION_SLACK_MS:
             continue
         if best is None or score > best[0]:
             best = (score, path)
@@ -470,8 +511,8 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
             reason = "refused" if error else "not_downloaded"
             continue
         # The network reports no length for a shared file, so the file
-        # itself is the only proof: a recording of another length is not
-        # the one that was asked for.
+        # itself is the only proof: a recording of another length, or by
+        # another artist, is not the one that was asked for.
         if path.stat().st_size != candidate.size:
             path.unlink(missing_ok=True)
             reason = "incomplete"
@@ -486,6 +527,14 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
             )
             path.unlink(missing_ok=True)
             reason = "wrong_length"
+            continue
+        if score_file(path, title, artist, duration_ms) <= 0:
+            logger.info(
+                "Discarding %s: it is not the recording that was asked for",
+                candidate.filename,
+            )
+            path.unlink(missing_ok=True)
+            reason = "wrong_recording"
             continue
         try:
             entry, created = import_file(catalog, path, safe_name(candidate))
