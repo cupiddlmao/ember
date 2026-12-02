@@ -43,8 +43,10 @@ FILE_TITLE = re.compile(r"^(?P<artist>.+?)\s+-\s+(?P<title>.+)$")
 EXTRA_QUALIFIERS = ("acoustic", "unplugged", "rework")
 AUDIO_SUFFIXES = {".mp3", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".wav", ".aiff", ".opus", ".wma"}
 LOSSLESS_EXTENSIONS = {"flac", "wav", "aiff", "alac", "ape"}
-# How many candidates one fetch may try before giving up.
-MAX_ATTEMPTS = 4
+# How many candidates one fetch may try before giving up. A shared
+# file is often gone by the time it is asked for, so several peers are
+# tried before the recording is called missing.
+MAX_ATTEMPTS = 6
 # A recording's length is the strongest signal that a file is the same
 # recording; a few seconds of slack covers encoder differences.
 DURATION_SLACK_MS = 12_000
@@ -66,6 +68,11 @@ class Candidate:
     duration_ms: int
     bit_rate: int = 0
     extension: str = ""
+    # What the peer said about taking the file: a peer with no free
+    # upload slot is the one most likely to refuse.
+    free_upload_slot: bool = False
+    queue_length: int = 0
+    upload_speed: int = 0
 
     def remote_name(self) -> str:
         """The path the daemon expects, with the peer's own directory."""
@@ -159,12 +166,12 @@ class SoulseekClient:
             if not username:
                 continue
             for file in _rows(_first(response, "files")):
-                candidate = self._candidate(username, file)
+                candidate = self._candidate(username, file, response)
                 if candidate is not None:
                     candidates.append(candidate)
         return candidates[:MAX_CANDIDATES]
 
-    def _candidate(self, username: str, file: dict) -> Candidate | None:
+    def _candidate(self, username: str, file: dict, response: dict) -> Candidate | None:
         filename = str(_first(file, "filename") or "")
         size = _int(_first(file, "size"))
         if not filename or size <= 0:
@@ -182,6 +189,9 @@ class SoulseekClient:
             duration_ms=duration_ms,
             bit_rate=_int(_first(file, "bitRate")),
             extension=extension or suffix,
+            free_upload_slot=bool(response.get("hasFreeUploadSlot")),
+            queue_length=_int(response.get("queueLength")),
+            upload_speed=_int(response.get("uploadSpeed")),
         )
 
     def download(self, candidate: Candidate) -> None:
@@ -192,16 +202,30 @@ class SoulseekClient:
         )
 
     def transfers(self) -> list[dict]:
-        return _rows(self._request("GET", "/transfers/downloads"))
+        """Every transfer the daemon knows, flattened out of its groups."""
+        rows = self._request("GET", "/transfers/downloads")
+        flat: list[dict] = []
+        for group in _rows(rows):
+            for directory in _rows(group.get("directories")):
+                for file in _rows(directory.get("files")):
+                    flat.append(file)
+        return flat
 
-    def transfer_state(self, candidate: Candidate) -> str:
-        """The daemon's state for this file: empty when it does not know it."""
+    def transfer_status(self, candidate: Candidate) -> tuple[str, str]:
+        """The daemon's state for this file, and why it failed.
+
+        The daemon groups its transfers by peer, so the file is found by
+        its own name inside that structure.
+        """
         wanted = candidate.filename.replace("\\", "/").rsplit("/", 1)[-1].casefold()
         for row in self.transfers():
             name = str(_first(row, "filename") or "")
-            if name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == wanted:
-                return str(_first(row, "state") or "")
-        return ""
+            if name.replace("\\", "/").rsplit("/", 1)[-1].casefold() != wanted:
+                continue
+            state = str(_first(row, "state") or "")
+            error = str(_first(row, "exception") or "")
+            return state, error
+        return "", ""
 
 
 def parse_file_name(filename: str) -> tuple[str, str]:
@@ -281,8 +305,9 @@ def rank_candidates(
 ) -> list[tuple[Candidate, float]]:
     """Every candidate that could be the recording, best first.
 
-    A lossless file is preferred over a lossy one of the same name, and
-    a smaller file over a bigger one: the same recording, sooner.
+    A peer that has room for another download is tried before one with a
+    queue, a lossless file before a lossy one of the same name, and a
+    smaller file before a bigger one: the same recording, sooner.
     """
     scored = [
         (score_candidate(candidate, title, artist), candidate)
@@ -292,6 +317,8 @@ def rank_candidates(
     scored.sort(
         key=lambda pair: (
             -pair[0],
+            0 if pair[1].free_upload_slot else 1,
+            pair[1].queue_length,
             0 if pair[1].extension in LOSSLESS_EXTENSIONS else 1,
             pair[1].size,
         )
@@ -299,8 +326,15 @@ def rank_candidates(
     return [(candidate, score) for score, candidate in scored]
 
 
-def find_downloaded(directory: Path, candidate: Candidate, deadline: float) -> Path | None:
-    """Wait for the daemon's copy of the file and return its path."""
+def wait_for_download(
+    client: SoulseekClient, candidate: Candidate, directory: Path, deadline: float
+) -> Path | None:
+    """Wait for the daemon's copy of the file and return its path.
+
+    The daemon is asked about the transfer as well: a peer that refuses
+    or loses the file is known at once, and the next candidate can be
+    tried instead of waiting out the whole deadline.
+    """
     wanted = candidate.local_name().casefold()
     while time.monotonic() < deadline:
         if directory.is_dir():
@@ -310,7 +344,20 @@ def find_downloaded(directory: Path, candidate: Candidate, deadline: float) -> P
                         return path
                 except OSError:
                     continue
-        time.sleep(1.0)
+        state, _ = client.transfer_status(candidate)
+        if state and not state.startswith(("Queued", "InProgress", "Requested")):
+            # The transfer is over: either the file is here (and was
+            # found above) or it is not coming.
+            time.sleep(1.0)
+            if directory.is_dir():
+                for path in directory.rglob("*"):
+                    try:
+                        if path.is_file() and path.name.casefold() == wanted:
+                            return path
+                    except OSError:
+                        continue
+            return None
+        time.sleep(2.0)
     return None
 
 
@@ -366,13 +413,16 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
             logger.warning("The network refused that file: %s", error)
             reason = "refused"
             continue
-        path = find_downloaded(
-            settings.soulseek_downloads_dir,
-            candidate,
-            min(deadline, time.monotonic() + 120),
-        )
+        path = wait_for_download(client, candidate, settings.soulseek_downloads_dir, deadline)
         if path is None:
-            reason = "not_downloaded"
+            state, error = client.transfer_status(candidate)
+            logger.info(
+                "The peer did not deliver %s (%s %s)",
+                candidate.filename,
+                state or "no state",
+                error,
+            )
+            reason = "refused" if error else "not_downloaded"
             continue
         # The network reports no length for a shared file, so the file
         # itself is the only proof: a recording of another length is not
