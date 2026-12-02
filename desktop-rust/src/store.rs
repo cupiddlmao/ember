@@ -8,6 +8,9 @@
 use serde::Deserialize;
 
 const MAX_HITS: usize = 25;
+/// The second source's server caps its own answers at 30; a full page is
+/// valid even though the catalog never sends more than MAX_HITS.
+const MAX_SOURCE_HITS: usize = 30;
 const MAX_ROWS: usize = 64;
 const MAX_TEXT: usize = 300;
 const MAX_MESSAGE: usize = 240;
@@ -275,7 +278,7 @@ struct RawSourceSearch {
 impl StoreSourceData {
     pub fn parse(value: serde_json::Value) -> Result<Self, ()> {
         let raw: RawSourceSearch = serde_json::from_value(value).map_err(|_| ())?;
-        if raw.hits.len() > MAX_HITS {
+        if raw.hits.len() > MAX_SOURCE_HITS {
             return Err(());
         }
         let mut hits = Vec::with_capacity(raw.hits.len());
@@ -496,6 +499,22 @@ mod tests {
             {"id": "", "title": "Song"}
         ]}))
         .is_err());
+    }
+
+    #[test]
+    fn accepts_a_full_second_source_page() {
+        // The source's server answers with up to 30 files; a full page used
+        // to be rejected as an invalid bridge response.
+        let hits: Vec<_> = (0..30)
+            .map(|_| {
+                json!({"id": "{\"u\":\"peer\",\"f\":\"Artist - Song.flac\",\"s\":123}",
+                       "title": "Song", "artist": "Artist", "extension": "flac",
+                       "size": 123, "username": "peer",
+                       "filename": "Artist - Song.flac", "free": true, "queue": 0})
+            })
+            .collect();
+        let data = StoreSourceData::parse(json!({"hits": hits})).expect("a full page is valid");
+        assert_eq!(data.hits.len(), 30);
     }
 
     #[test]
