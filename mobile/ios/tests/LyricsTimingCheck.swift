@@ -105,29 +105,46 @@ struct LyricsTimingCheck {
                 KaraokeWord(text: "I ", start: 27.395, end: 27.549),
                 KaraokeWord(text: "been ", start: 27.549, end: 27.740),
                 KaraokeWord(text: "tryna ", start: 27.740, end: 28.077),
-                KaraokeWord(text: "call ", start: 28.077, end: 28.960),
+                KaraokeWord(text: "call", start: 28.077, end: 28.960),
             ],
             hasWordTiming: true
         )
-        check(line.progress(at: 0) == 0, "karaoke fill waits for the first word")
-        check(line.progress(at: 27.472) > 0 && line.progress(at: 27.472) < 0.2, "the first word fills while it is sung")
-        check(line.progress(at: 27.9) > 0.3 && line.progress(at: 27.9) < 0.33, "the fill advances word by word")
-        check(line.progress(at: 30) == 1, "the fill finishes with the last word")
-        let boundary = line.progress(at: 28.077)
-        check(boundary > 0.43 && boundary < 0.44, "the fill holds through the gap before a word")
-        check(line.progress(at: 28.077) == boundary, "word boundaries are stable")
-        check(line.progress(at: 28.5) > boundary, "the held word resumes the fill")
 
-        let lineOnly = KaraokeLine(
-            text: "whole line",
-            start: 1,
-            end: 2,
-            words: [KaraokeWord(text: "whole line", start: 1, end: 2)],
-            hasWordTiming: false
+        check(line.fill(at: 20)?.index == 0, "the fill waits on the first word")
+        check(line.fill(at: 20)?.fraction == 0, "nothing is lit before the line starts")
+        let opening = line.fill(at: 27.472)
+        check(opening?.index == 0, "the first word is the one being sung")
+        check((opening?.fraction ?? 0) > 0.4, "the first word fills while it is sung")
+        check((opening?.fraction ?? 0) < 0.6, "and no further")
+        let held = line.fill(at: 28.5)
+        check(held?.index == 3, "the fill advances word by word")
+        check(held?.fraction ?? 0 > 0.4 && (held?.fraction ?? 0) < 0.6, "the last word sweeps across itself")
+        check(line.fill(at: 30)?.index == 3, "the fill ends on the last word")
+        check(line.fill(at: 30)?.fraction == 1, "and stays finished")
+        let boundary = line.fill(at: 28.077)
+        check(boundary?.index == 3, "a word boundary moves the fill once")
+        check(line.fill(at: 28.077) == boundary, "word boundaries are stable")
+        check(line.fill(at: 27.74) == KaraokeFill(index: 2, fraction: 0), "gaps do not move the fill backwards")
+
+        // A line the provider only timed as a whole is still swept, word by
+        // word, across the line's own span.
+        let lineOnly = KaraokeLine.from(
+            LyricsLine(text: "two words here", startMs: 1_000, endMs: 5_000, words: []),
+            offset: 0
         )
-        check(lineOnly.progress(at: 1.5) == 0.5, "line fallback fills across its span")
-        check(lineOnly.progress(at: 3) == 1, "line fallback completes")
+        check(lineOnly?.hasWordTiming == false, "a line-synced row reports no word timing")
+        check(lineOnly?.words.count == 3, "the line is split on its own spaces")
+        check(
+            lineOnly?.words.map(\.text).joined() == "two words here",
+            "the pieces rebuild the line exactly"
+        )
+        check(lineOnly?.fill(at: 0.5)?.fraction == 0, "the interpolated fill waits for the line")
+        let mid = lineOnly?.fill(at: 3.0)
+        check(mid?.index == 1, "the interpolated fill advances")
+        check((mid?.fraction ?? 0) > 0 && (mid?.fraction ?? 0) < 1, "and lands inside a word")
+        check(lineOnly?.fill(at: 9)?.fraction == 1, "the interpolated fill finishes with the line")
 
+        // Real provider words win, and they rebuild the line they belong to.
         let built = KaraokeLine.from(
             LyricsLine(
                 text: "I been tryna call",
@@ -146,6 +163,33 @@ struct LyricsTimingCheck {
         check(
             abs((built?.words.first?.start ?? 0) - 27.145) < 0.0001,
             "the sync offset shifts the fill"
+        )
+        check(
+            built?.words.map(\.text).joined() == "I been tryna call",
+            "provider words rebuild the line"
+        )
+
+        // Words that do not add up to the line are not painted over: the row
+        // falls back to its own spaces instead.
+        let mismatched = KaraokeLine.from(
+            LyricsLine(
+                text: "I been tryna call",
+                startMs: 27_395,
+                endMs: 28_960,
+                words: [
+                    LyricsWord(text: "I ", startMs: 27_395, endMs: 27_549),
+                    LyricsWord(text: "been ", startMs: 27_549, endMs: 27_740),
+                ]
+            ),
+            offset: 0
+        )
+        check(mismatched?.hasWordTiming == false, "mismatched word data falls back to the line")
+        check(mismatched?.words.count == 4, "and the fallback still covers the whole line")
+
+        // An untimed line has nothing to paint.
+        check(
+            KaraokeLine.from(LyricsLine(text: "plain", startMs: nil, endMs: nil, words: [])) == nil,
+            "a line without timing has no karaoke"
         )
     }
 

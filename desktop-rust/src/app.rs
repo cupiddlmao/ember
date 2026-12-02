@@ -3,7 +3,7 @@ use crate::bridge::{normalize_query, BridgePayload, BridgeService, JobKind, JobR
 use crate::config::BridgeConfig;
 use crate::home::{SessionGroup, group_session};
 use crate::lastfm::LastFmReporter;
-use crate::lyrics::{LyricWord, LyricsData, LyricsKind};
+use crate::lyrics::{LyricsData, LyricsKind, LYRIC_PALETTE};
 use crate::model::{ResolveData, Track};
 use crate::mpris::{
     Command as MprisCommand, Mpris, Playback as MprisPlayback, State as MprisState,
@@ -359,9 +359,9 @@ fn activate(application: &gtk4::Application) {
         lyrics_track_id: None,
         lyrics_following: true,
         lyrics_active: None,
-        lyrics_active_word: None,
+        lyrics_fill: None,
+        lyrics_past: 0,
         lyrics_line_labels: Vec::new(),
-        lyrics_word_labels: Vec::new(),
         lyrics_line_widgets: Vec::new(),
         lyrics_suppress_scroll: Rc::new(Cell::new(false)),
         lyrics_scroll_animation: None,
@@ -1292,10 +1292,10 @@ struct FullscreenLyrics {
     tint_layer: gtk4::Box,
     content: gtk4::Box,
     line_labels: Vec<gtk4::Label>,
-    word_labels: Vec<Vec<gtk4::Label>>,
     line_widgets: Vec<gtk4::Widget>,
     active: Option<usize>,
-    active_word: Option<usize>,
+    fill: Option<(usize, u64)>,
+    past: usize,
     following: bool,
     suppress_scroll: Rc<Cell<bool>>,
     scroll_animation: Option<glib::SourceId>,
@@ -1512,10 +1512,10 @@ fn build_fullscreen_lyrics() -> FullscreenLyrics {
         tint_layer,
         content,
         line_labels: Vec::new(),
-        word_labels: Vec::new(),
         line_widgets: Vec::new(),
         active: None,
-        active_word: None,
+        fill: None,
+        past: 0,
         following: true,
         suppress_scroll: Rc::new(Cell::new(false)),
         scroll_animation: None,
@@ -1536,25 +1536,31 @@ impl FullscreenLyrics {
         }
         self.line_widgets.clear();
         self.line_labels.clear();
-        self.word_labels.clear();
         self.active = None;
-        self.active_word = None;
+        self.fill = None;
+        self.past = 0;
     }
 
-    fn set_active(&mut self, active: Option<usize>) -> bool {
+    fn set_active(&mut self, data: &LyricsData, active: Option<usize>) -> bool {
         if self.active == active {
             return false;
         }
         if let Some(previous) = self.active {
             if let Some(label) = self.line_labels.get(previous) {
                 label.remove_css_class("active");
+                // Drop the karaoke markup so a finished line recedes with the
+                // rest of them instead of keeping its last painted fill.
+                if let Some(line) = data.lines.get(previous) {
+                    show_plain_lyric_line(label, &line.text);
+                }
             }
             if let Some(widget) = self.line_widgets.get(previous) {
                 widget.remove_css_class("active");
             }
         }
         self.active = active;
-        self.active_word = None;
+        self.fill = None;
+        mark_past_lines(&self.line_labels, active, &mut self.past);
         if let Some(index) = active {
             if let Some(label) = self.line_labels.get(index) {
                 label.add_css_class("active");
@@ -1563,28 +1569,6 @@ impl FullscreenLyrics {
                 widget.add_css_class("active");
             }
         }
-        true
-    }
-
-    fn set_active_word(&mut self, data: &LyricsData, position: u64) -> bool {
-        let Some(index) = self.active else {
-            return false;
-        };
-        let Some(words) = self.word_labels.get(index) else {
-            return false;
-        };
-        if words.is_empty() {
-            return false;
-        }
-        let Some(timings) = data.karaoke_words(index) else {
-            return false;
-        };
-        let active = data.karaoke_word_at(index, position);
-        if self.active_word == active {
-            return false;
-        }
-        self.active_word = active;
-        paint_word_states(words, timings, active, position);
         true
     }
 }
@@ -1604,8 +1588,8 @@ fn build_fullscreen_lyric_rows(
             button.set_hexpand(true);
             button.set_can_focus(true);
             set_accessible_label(&button, &format!("Seek to {}", line.text));
-            let (content, text, words) = lyric_line_content(data, index, "lyric-text");
-            button.set_child(Some(&content));
+            let text = lyric_label(&line.text, "lyric-text");
+            button.set_child(Some(&text));
             let weak = weak.clone();
             button.connect_clicked(move |_| {
                 if let Some(app) = weak.upgrade() {
@@ -1615,13 +1599,11 @@ fn build_fullscreen_lyric_rows(
             fullscreen.lines.append(&button);
             fullscreen.line_widgets.push(button.upcast());
             fullscreen.line_labels.push(text);
-            fullscreen.word_labels.push(words);
         } else {
             let text = lyric_label(&line.text, "lyric-plain");
             fullscreen.lines.append(&text);
             fullscreen.line_widgets.push(text.clone().upcast());
             fullscreen.line_labels.push(text);
-            fullscreen.word_labels.push(Vec::new());
         }
     }
 }
@@ -1774,15 +1756,18 @@ struct AppUi {
     lyrics_lines: gtk4::Box,
     lyrics_follow: gtk4::Button,
     lyrics_attribution: gtk4::Label,
-    lyrics_data: Option<LyricsData>,
+    lyrics_data: Option<Rc<LyricsData>>,
     lyrics_loading: bool,
     lyrics_seq: u64,
     lyrics_track_id: Option<String>,
     lyrics_following: bool,
     lyrics_active: Option<usize>,
-    lyrics_active_word: Option<usize>,
+    /// What the karaoke fill last painted: `(line, signature)`. Comparing it
+    /// is what keeps a tick that changed nothing from touching any widget.
+    lyrics_fill: Option<(usize, u64)>,
+    /// How many leading lines are tagged `past`. Only this boundary moves.
+    lyrics_past: usize,
     lyrics_line_labels: Vec<gtk4::Label>,
-    lyrics_word_labels: Vec<Vec<gtk4::Label>>,
     lyrics_line_widgets: Vec<gtk4::Widget>,
     lyrics_suppress_scroll: Rc<Cell<bool>>,
     lyrics_scroll_animation: Option<glib::SourceId>,
@@ -4207,7 +4192,7 @@ impl AppUi {
             self.show_fullscreen_loading();
             return;
         }
-        let Some(data) = self.lyrics_data.clone() else {
+        let Some(data) = self.lyrics_data.as_ref().map(Rc::clone) else {
             let message = self.lyrics_message.text();
             self.show_fullscreen_message(&message, self.lyrics_retry.is_visible());
             return;
@@ -4272,7 +4257,7 @@ impl AppUi {
     }
 
     fn update_fullscreen_highlight(&mut self, position: u64) {
-        let Some(data) = self.lyrics_data.clone() else {
+        let Some(data) = self.lyrics_data.as_ref().map(Rc::clone) else {
             return;
         };
         if data.kind != LyricsKind::Synced {
@@ -4282,8 +4267,7 @@ impl AppUi {
         let Some(fullscreen) = self.lyrics_fullscreen.as_mut() else {
             return;
         };
-        let changed = fullscreen.set_active(active);
-        fullscreen.set_active_word(&data, position);
+        let changed = fullscreen.set_active(&data, active);
         if changed && active.is_some() && fullscreen.following {
             self.schedule_fullscreen_scroll();
         }
@@ -4426,7 +4410,9 @@ impl AppUi {
         self.lyrics_attribution.set_text(data.attribution());
         self.lyrics_attribution.set_visible(true);
         self.lyrics_active = None;
-        self.lyrics_data = Some(data.clone());
+        self.lyrics_fill = None;
+        let data = Rc::new(data);
+        self.lyrics_data = Some(Rc::clone(&data));
         self.suppress_lyrics_scroll_for(Duration::from_millis(180));
         match data.kind {
             LyricsKind::Synced => {
@@ -4538,8 +4524,8 @@ impl AppUi {
                 button.set_hexpand(true);
                 button.set_can_focus(true);
                 set_accessible_label(&button, &format!("Seek to {}", line.text));
-                let (content, text, words) = lyric_line_content(data, index, "lyric-text");
-                button.set_child(Some(&content));
+                let text = lyric_label(&line.text, "lyric-text");
+                button.set_child(Some(&text));
                 let weak = self.self_weak.clone();
                 button.connect_clicked(move |_| {
                     if let Some(app) = weak.upgrade() {
@@ -4549,13 +4535,11 @@ impl AppUi {
                 self.lyrics_lines.append(&button);
                 self.lyrics_line_widgets.push(button.upcast());
                 self.lyrics_line_labels.push(text);
-                self.lyrics_word_labels.push(words);
             } else {
                 let text = lyric_label(&line.text, "lyric-plain");
                 self.lyrics_lines.append(&text);
                 self.lyrics_line_widgets.push(text.clone().upcast());
                 self.lyrics_line_labels.push(text);
-                self.lyrics_word_labels.push(Vec::new());
             }
         }
     }
@@ -4567,8 +4551,8 @@ impl AppUi {
         }
         self.lyrics_line_widgets.clear();
         self.lyrics_line_labels.clear();
-        self.lyrics_word_labels.clear();
-        self.lyrics_active_word = None;
+        self.lyrics_fill = None;
+        self.lyrics_past = 0;
     }
 
     fn update_lyrics_highlight_from_player(&mut self) {
@@ -4576,6 +4560,7 @@ impl AppUi {
             return;
         };
         self.update_lyrics_highlight(position);
+        self.paint_lyrics_fill(position);
     }
 
     fn tick_lyrics(&mut self) {
@@ -4598,10 +4583,11 @@ impl AppUi {
         }
         self.update_lyrics_highlight(position);
         self.update_fullscreen_highlight(position);
+        self.paint_lyrics_fill(position);
     }
 
     fn update_lyrics_highlight(&mut self, position: u64) {
-        let Some(data) = self.lyrics_data.as_ref() else {
+        let Some(data) = self.lyrics_data.as_ref().map(Rc::clone) else {
             return;
         };
         if data.kind != LyricsKind::Synced {
@@ -4609,19 +4595,22 @@ impl AppUi {
         }
         let active = data.active_index(position);
         if active == self.lyrics_active {
-            self.update_lyrics_word_highlight(position);
             return;
         }
         if let Some(previous) = self.lyrics_active {
             if let Some(label) = self.lyrics_line_labels.get(previous) {
                 label.remove_css_class("active");
+                if let Some(line) = data.lines.get(previous) {
+                    show_plain_lyric_line(label, &line.text);
+                }
             }
             if let Some(widget) = self.lyrics_line_widgets.get(previous) {
                 widget.remove_css_class("active");
             }
         }
         self.lyrics_active = active;
-        self.lyrics_active_word = None;
+        self.lyrics_fill = None;
+        mark_past_lines(&self.lyrics_line_labels, active, &mut self.lyrics_past);
         if let Some(index) = active {
             if let Some(label) = self.lyrics_line_labels.get(index) {
                 label.add_css_class("active");
@@ -4633,34 +4622,35 @@ impl AppUi {
                 self.scroll_to_active_lyric();
             }
         }
-        self.update_lyrics_word_highlight(position);
     }
 
-    /// Paint the sung/current/upcoming state of the active line's words. The
-    /// 40 ms UI tick drives this, so a word fills smoothly instead of
-    /// jumping once per line.
-    fn update_lyrics_word_highlight(&mut self, position: u64) {
-        let Some(index) = self.lyrics_active else {
+    /// Paint the karaoke fill on whichever lines are being sung. Only the
+    /// active line is ever touched, and only when its fill has actually
+    /// advanced, so the 40 ms tick costs nothing on a settled frame.
+    fn paint_lyrics_fill(&mut self, position: u64) {
+        let Some(data) = self.lyrics_data.as_ref().map(Rc::clone) else {
             return;
         };
-        let Some(words) = self.lyrics_word_labels.get(index) else {
-            return;
-        };
-        if words.is_empty() {
-            return;
+        if let Some(index) = self.lyrics_active {
+            paint_karaoke_line(
+                &self.lyrics_line_labels,
+                &data,
+                index,
+                position,
+                &mut self.lyrics_fill,
+            );
         }
-        let Some(data) = self.lyrics_data.as_ref() else {
-            return;
-        };
-        let Some(timings) = data.karaoke_words(index) else {
-            return;
-        };
-        let active = data.karaoke_word_at(index, position);
-        if self.lyrics_active_word == active {
-            return;
+        if let Some(fullscreen) = self.lyrics_fullscreen.as_mut() {
+            if let Some(index) = fullscreen.active {
+                paint_karaoke_line(
+                    &fullscreen.line_labels,
+                    &data,
+                    index,
+                    position,
+                    &mut fullscreen.fill,
+                );
+            }
         }
-        self.lyrics_active_word = active;
-        paint_word_states(words, timings, active, position);
     }
 
     fn suppress_lyrics_scroll_for(&self, duration: Duration) {
@@ -5796,74 +5786,68 @@ fn queue_row(
     row
 }
 
-/// Paint sung/current/upcoming word classes for a line. A word stays current
-/// until its interval ends, so a held word is not marked sung early.
-fn paint_word_states(
-    words: &[gtk4::Label],
-    timings: &[LyricWord],
-    active: Option<usize>,
-    position: u64,
-) {
-    for (word_index, label) in words.iter().enumerate() {
-        let state = match active {
-            Some(active) if word_index < active => "sung",
-            Some(active) if word_index == active => {
-                let ended = timings
-                    .get(word_index)
-                    .and_then(|word| word.end_ms)
-                    .is_some_and(|end| position >= end);
-                if ended { "sung" } else { "current" }
-            }
-            _ => "upcoming",
-        };
-        for class in ["sung", "current", "upcoming"] {
-            label.remove_css_class(class);
+/// Tag the lines that have already been sung so they recede further than the
+/// lines still coming. Playing forward only moves the boundary; a seek
+/// backwards is the one case that rescans.
+pub(crate) fn mark_past_lines(labels: &[gtk4::Label], active: Option<usize>, marked: &mut usize) {
+    let target = active.unwrap_or(0);
+    if target < *marked {
+        for label in labels.iter() {
+            label.remove_css_class("past");
         }
-        label.add_css_class(state);
+        *marked = 0;
+    }
+    if target > *marked {
+        for label in labels.iter().take(target).skip(*marked) {
+            label.add_css_class("past");
+        }
+        *marked = target;
     }
 }
 
-/// One lyric line: plain text, or a row of word labels when the provider
-/// supplied timings that rebuild the line exactly. Word labels are the pieces
-/// a karaoke highlight paints, so they are kept in order alongside the line.
-fn lyric_line_content(
+/// Paint one line's karaoke fill. The signature is computed first because it
+/// costs nothing: when it has not moved, no widget is touched at all.
+pub(crate) fn paint_karaoke_line(
+    labels: &[gtk4::Label],
     data: &LyricsData,
     index: usize,
-    class: &str,
-) -> (gtk4::Widget, gtk4::Label, Vec<gtk4::Label>) {
-    let Some(line) = data.lines.get(index) else {
-        let label = lyric_label("", class);
-        return (label.clone().upcast(), label, Vec::new());
+    position: u64,
+    fill: &mut Option<(usize, u64)>,
+) {
+    let Some(label) = labels.get(index) else {
+        return;
     };
-    let Some(words) = data.karaoke_words(index) else {
-        let label = lyric_label(&line.text, class);
-        return (label.clone().upcast(), label, Vec::new());
+    let Some(signature) = data.karaoke_signature(index, position) else {
+        // No usable word timings: the line keeps its plain text and the CSS
+        // line-level highlight, exactly as it did before karaoke existed.
+        if *fill == Some((index, u64::MAX)) {
+            return;
+        }
+        *fill = Some((index, u64::MAX));
+        if let Some(line) = data.lines.get(index) {
+            show_plain_lyric_line(label, &line.text);
+        }
+        return;
     };
-    let row = gtk4::FlowBox::new();
-    row.set_selection_mode(gtk4::SelectionMode::None);
-    row.set_activate_on_single_click(false);
-    row.set_halign(gtk4::Align::Start);
-    row.set_hexpand(true);
-    row.set_max_children_per_line(200);
-    row.set_row_spacing(2);
-    row.set_column_spacing(0);
-    row.add_css_class("lyric-words");
-    let mut labels = Vec::with_capacity(words.len());
-    for word in words {
-        let text = word.text.clone();
-        let label = gtk4::Label::new(Some(&text));
-        label.set_xalign(0.0);
-        label.set_yalign(0.5);
-        label.add_css_class(class);
-        label.add_css_class("lyric-word");
-        row.insert(&label, -1);
-        labels.push(label);
+    if *fill == Some((index, signature)) {
+        return;
     }
-    // The row carries the line-level state; a hidden label keeps the existing
-    // bookkeeping (which is also used for plain rows) out of the painting.
-    let marker = lyric_label("", class);
-    marker.set_visible(false);
-    (row.upcast(), marker, labels)
+    *fill = Some((index, signature));
+    if let Some(markup) = data.karaoke_markup(index, position, &LYRIC_PALETTE) {
+        // The markup carries the colours, so the label has to stop asking CSS
+        // for one: a `color` rule would paint over every span.
+        label.remove_css_class("lyric-text");
+        label.add_css_class("lyric-karaoke");
+        label.set_markup(&markup);
+    }
+}
+
+/// Put a line back the way it was built: plain text, CSS-painted colour. Used
+/// when a line stops being the one being sung, so it recedes with the rest.
+pub(crate) fn show_plain_lyric_line(label: &gtk4::Label, text: &str) {
+    label.remove_css_class("lyric-karaoke");
+    label.add_css_class("lyric-text");
+    label.set_text(text);
 }
 
 fn lyric_label(text: &str, class: &str) -> gtk4::Label {
@@ -6125,18 +6109,130 @@ mod layout_tests {
     #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
     fn fullscreen_highlight_changes_only_when_active_line_changes() {
         gtk4::init().expect("GTK display");
+        let data = LyricsData {
+            track_id: "0123456789abcdef".to_owned(),
+            source: "lrclib".to_owned(),
+            kind: LyricsKind::Synced,
+            lines: vec![
+                crate::lyrics::LyricLine { text: "One".to_owned(), start_ms: Some(0), end_ms: Some(1000), words: vec![] },
+                crate::lyrics::LyricLine { text: "Two".to_owned(), start_ms: Some(1000), end_ms: None, words: vec![] },
+            ],
+            message: None,
+        }
+        .validate()
+        .expect("valid lyrics");
         let mut fullscreen = build_fullscreen_lyrics();
-        assert!(!fullscreen.set_active(None));
-        assert!(fullscreen.set_active(Some(0)));
+        assert!(!fullscreen.set_active(&data, None));
+        assert!(fullscreen.set_active(&data, Some(0)));
         for _ in 0..10 {
             assert!(
-                !fullscreen.set_active(Some(0)),
+                !fullscreen.set_active(&data, Some(0)),
                 "unchanged ticks must not restart scrolling"
             );
         }
-        assert!(fullscreen.set_active(Some(1)));
-        assert!(fullscreen.set_active(None));
-        assert!(!fullscreen.set_active(None));
+        assert!(fullscreen.set_active(&data, Some(1)));
+        assert!(fullscreen.set_active(&data, None));
+        assert!(!fullscreen.set_active(&data, None));
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn karaoke_fill_touches_one_label_and_only_when_the_fill_moves() {
+        use crate::lyrics::LyricWord;
+        gtk4::init().expect("GTK display");
+        let word = |text: &str, start: u64, end: u64| LyricWord {
+            text: format!("{text} "),
+            start_ms: Some(start),
+            end_ms: Some(end),
+        };
+        let data = LyricsData {
+            track_id: "0123456789abcdef".to_owned(),
+            source: "lrclib".to_owned(),
+            kind: LyricsKind::Synced,
+            lines: vec![crate::lyrics::LyricLine {
+                text: "I been tryna call".to_owned(),
+                start_ms: Some(27_395),
+                end_ms: Some(28_960),
+                words: vec![
+                    word("I", 27_395, 27_549),
+                    word("been", 27_549, 27_740),
+                    word("tryna", 27_740, 28_077),
+                    word("call".trim_end(), 28_077, 28_960),
+                ],
+            }],
+            message: None,
+        }
+        .validate()
+        .expect("karaoke lyrics");
+        let label = gtk4::Label::new(Some("I been tryna call"));
+        let labels = vec![label.clone()];
+        let mut fill = None;
+
+        paint_karaoke_line(&labels, &data, 0, 27_400, &mut fill);
+        let first = fill;
+        assert!(first.is_some(), "the fill must be tracked");
+        assert!(label.text().as_str().starts_with("I been tryna call"));
+
+        // A tick inside the same character changes nothing: the tracked
+        // signature stays put, so the renderer never touches the widget.
+        paint_karaoke_line(&labels, &data, 0, 27_402, &mut fill);
+        assert_eq!(fill, first, "an unchanged character must not repaint");
+
+        // Advancing the fill repaints, and the text still reads as the line.
+        paint_karaoke_line(&labels, &data, 0, 28_500, &mut fill);
+        assert_ne!(fill, first, "a moved fill must repaint");
+        assert_eq!(label.text().as_str(), "I been tryna call");
+
+        // A line without word timings keeps its plain text and is painted once.
+        let plain = gtk4::Label::new(Some("No words"));
+        let plain_labels = vec![plain.clone()];
+        let mut plain_fill = None;
+        let untimed = LyricsData {
+            track_id: "0123456789abcdef".to_owned(),
+            source: "lrclib".to_owned(),
+            kind: LyricsKind::Synced,
+            lines: vec![crate::lyrics::LyricLine {
+                text: "No words".to_owned(),
+                start_ms: Some(0),
+                end_ms: Some(1000),
+                words: vec![],
+            }],
+            message: None,
+        }
+        .validate()
+        .expect("line-synced lyrics");
+        paint_karaoke_line(&plain_labels, &untimed, 0, 500, &mut plain_fill);
+        assert_eq!(plain.text().as_str(), "No words");
+        let remembered = plain_fill;
+        paint_karaoke_line(&plain_labels, &untimed, 0, 900, &mut plain_fill);
+        assert_eq!(plain_fill, remembered, "a line-synced row must not repaint");
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn past_lines_are_tagged_at_the_boundary_and_retagged_after_a_seek() {
+        gtk4::init().expect("GTK display");
+        let labels: Vec<gtk4::Label> = (0..6).map(|_| gtk4::Label::new(Some("line"))).collect();
+        let tagged = |value: &gtk4::Label| value.css_classes().iter().any(|c| c.as_str() == "past");
+        let mut marked = 0usize;
+
+        mark_past_lines(&labels, Some(0), &mut marked);
+        mark_past_lines(&labels, Some(3), &mut marked);
+        assert!(tagged(&labels[2]), "a passed line recedes");
+        assert!(!tagged(&labels[3]), "the line being sung does not");
+        assert!(!tagged(&labels[4]), "and neither does what is coming");
+        assert_eq!(marked, 3);
+
+        // Seeking back is the only case that walks the sheet, and it has to
+        // clear the tags or the second verse would stay dimmed.
+        mark_past_lines(&labels, Some(1), &mut marked);
+        assert_eq!(marked, 1);
+        assert!(!tagged(&labels[2]), "a line ahead of the playhead is upcoming again");
+        assert!(tagged(&labels[0]));
+
+        mark_past_lines(&labels, None, &mut marked);
+        assert_eq!(marked, 0);
+        assert!(!tagged(&labels[0]), "before the first line nothing is past");
     }
 
     #[test]
