@@ -28,6 +28,7 @@ from .library_catalog import (
 from .cover_image import MAX_COVER_BYTES as MAX_COVER_BYTES
 from .cover_image import normalize as normalize_cover
 from .replaygain import SIDECAR_NAME, measure_row
+from .soulseek_service import SoulseekError, fetch_recording
 from .config import Settings
 from .lastfm_service import LastFM
 from .library_store import LibraryError, LibraryStore
@@ -66,6 +67,8 @@ ART_ALIAS_ROUTE = re.compile(r"^/art/([0-9a-f]{16})$", re.ASCII)
 LOCAL_TRACKS_ROUTE = re.compile(r"^/v1/local/tracks$", re.ASCII)
 LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
 LOCAL_IMPORT_ROUTE = re.compile(r"^/v1/local/import$", re.ASCII)
+# Ask the second source for a recording the library does not hold.
+LOCAL_FETCH_ROUTE = re.compile(r"^/v1/local/fetch$", re.ASCII)
 # One uploaded recording. FLACs stay well under this; the cap bounds the
 # disk before the first byte is written.
 MAX_IMPORT_BYTES = 256 * 1024 * 1024
@@ -495,6 +498,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         local_import = LOCAL_IMPORT_ROUTE.fullmatch(route_path)
         if local_import:
             return self._local_import()
+        local_fetch = LOCAL_FETCH_ROUTE.fullmatch(route_path)
+        if local_fetch:
+            return self._local_fetch()
         if self.command not in ("GET", "HEAD"):
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
@@ -1226,6 +1232,77 @@ class ApiHandler(BaseHTTPRequestHandler):
             temp.unlink(missing_ok=True)
             self._send_error(500, "import_failed", "The upload could not be stored.")
             return 500
+
+    def _local_fetch(self) -> int:
+        """Find one missing recording on the second source and import it."""
+        catalog = self.server.local
+        if catalog is None:
+            self._send_error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "library_unavailable",
+                "The local music library is not configured on this server.",
+            )
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        settings = self.server.settings
+        if not settings.soulseek_url or not settings.soulseek_api_key:
+            self._send_error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "No second source is configured on this server.",
+            )
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        try:
+            body = self._library_body()
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        if not isinstance(body, dict):
+            self._send_error(400, "invalid_body", "Expected a JSON object.")
+            return 400
+        title = body.get("title")
+        artist = body.get("artist")
+        if not isinstance(title, str) or not title.strip() or not isinstance(artist, str) or not artist.strip():
+            self._send_error(400, "invalid_track", "A title and an artist are required.")
+            return 400
+        duration = body.get("durationMs")
+        if duration is not None and (type(duration) is not int or duration < 0):
+            self._send_error(400, "invalid_track", "durationMs must be a whole number.")
+            return 400
+        if not self._begin_job():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        try:
+            result = fetch_recording(
+                title=title.strip(),
+                artist=artist.strip(),
+                duration_ms=duration or 0,
+                catalog=catalog,
+                settings=settings,
+            )
+        except SoulseekError as error:
+            self._send_error(HTTPStatus.BAD_GATEWAY, "source_failed", str(error))
+            return HTTPStatus.BAD_GATEWAY
+        except Exception:
+            logger.exception("The second source could not deliver a recording")
+            self._send_error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "source_failed",
+                "The second source could not deliver that recording.",
+            )
+            return HTTPStatus.INTERNAL_SERVER_ERROR
+        finally:
+            self.server.jobs.release()
+        entry = result.get("entry")
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "matched": bool(result.get("matched")),
+                "reason": result.get("reason", ""),
+                "source": "soulseek",
+                "existing": not bool(result.get("created")),
+                "track": track_row(entry, self._request_base()) if entry is not None else None,
+            },
+        )
+        return HTTPStatus.OK
 
     def _audio(self, track_id: str) -> int:
         if self.command not in ("GET", "HEAD"):

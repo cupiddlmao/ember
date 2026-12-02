@@ -62,6 +62,15 @@ class Settings:
     # Discord client runs on a web origin and reads the playback roster to
     # show what is playing, so it needs one.
     cors_origins: frozenset = frozenset(DEFAULT_CORS_ORIGINS)
+    # The Soulseek daemon that serves the recordings the music catalog
+    # lacks. Without an address there is no second source and nothing
+    # tries to reach one.
+    soulseek_url: str = ""
+    soulseek_api_key: str = field(default="", repr=False)
+    # Where the daemon writes finished downloads, shared with this server.
+    soulseek_downloads_dir: Path = Path("/slskd-downloads")
+    # How long one fetch may wait for the network, in seconds.
+    soulseek_timeout: int = 180
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -97,4 +106,10 @@ class Settings:
                 ).split(",")
                 if item.strip()
             ),
+            soulseek_url=os.environ.get("EMBER_SOULSEEK_URL", "").strip().rstrip("/"),
+            soulseek_api_key=os.environ.get("EMBER_SOULSEEK_API_KEY", "").strip(),
+            soulseek_downloads_dir=Path(
+                os.environ.get("EMBER_SOULSEEK_DOWNLOADS_DIR", "/slskd-downloads")
+            ),
+            soulseek_timeout=_positive_int("EMBER_SOULSEEK_TIMEOUT", 180),
         )

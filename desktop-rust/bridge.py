@@ -873,12 +873,47 @@ def store_fetch(command: dict) -> dict:
         raise ValueError(str(error)) from None
     hit = store_best_hit({"title": title, "artist": artist})
     if hit is None:
+        section = second_source_fetch(title, artist)
+        if section is not None:
+            return {"matched": True, **section}
         return {"matched": False, "added": [], "existing": [], "failed": []}
     from library_client import connection
 
     server, key = connection()
     section = _download_row(store_item(hit, 1), server, key)
     return {"matched": True, **section}
+
+
+def second_source_fetch(title: str, artist: str) -> dict | None:
+    """Ask the server's second source for a recording the catalog lacks.
+
+    The catalog covers the mainstream; a shared playlist also holds
+    recordings no streaming catalog carries. The server owns that source,
+    so the desktop asks it. Returns None when the server has no second
+    source or does not have the recording.
+    """
+    from library_client import connection, request_json
+
+    try:
+        server, key = connection()
+        _, payload = request_json(
+            server,
+            key,
+            "POST",
+            "/v1/local/fetch",
+            {"title": title, "artist": artist},
+            timeout=240,
+        )
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or not payload.get("matched"):
+        return None
+    track = payload.get("track")
+    if not isinstance(track, dict):
+        return None
+    if payload.get("existing"):
+        return {"added": [], "existing": [track], "failed": []}
+    return {"added": [track], "existing": [], "failed": []}
 
 
 def store_action(command: object, real_stdout) -> None:
