@@ -1,6 +1,7 @@
 """Focused tests for the in-memory playback coordinator (no network access)."""
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import json
 import tempfile
@@ -694,6 +695,32 @@ class PlaybackApiTests(unittest.TestCase):
 
     def error_code(self, body):
         return json.loads(body)["error"]["code"]
+
+    def test_devices_mint_public_artwork_urls_when_configured(self):
+        # Rich presence images are fetched by Discord's own servers, so
+        # the roster points covers at the public art alias, never at a
+        # URL only the tailnet can reach.
+        self.server.settings = dataclasses.replace(
+            self.server.settings, public_art_base="https://art.example/art"
+        )
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body()
+        )
+        self.assertEqual(status, 200)
+        status, raw = self.request("/v1/playback/devices")
+        self.assertEqual(status, 200)
+        track = json.loads(raw)["devices"][0]["track"]
+        self.assertEqual(track["artworkUrl"], f"https://art.example/art/{TRACK_ID}")
+
+    def test_devices_omit_artwork_urls_without_a_public_art_base(self):
+        status, raw = self.request(
+            "/v1/playback/heartbeat", method="POST", body=heartbeat_body()
+        )
+        self.assertEqual(status, 200)
+        status, raw = self.request("/v1/playback/devices")
+        self.assertEqual(status, 200)
+        track = json.loads(raw)["devices"][0]["track"]
+        self.assertNotIn("artworkUrl", track)
 
     def test_every_playback_route_requires_the_bearer_key(self):
         for path, method, body in (
