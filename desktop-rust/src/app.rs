@@ -263,6 +263,7 @@ fn activate(application: &gtk4::Application) {
         library_revision_pending: false,
         library_revision_inflight: false,
         library_background_load: false,
+        library_retry_after: None,
         csv_import_seq: 0,
         store_queue: Vec::new(),
         store_receipt: crate::store::StoreReceipt::default(),
@@ -1641,6 +1642,9 @@ struct AppUi {
     /// The in-flight Library job came from the revision poll, so its success
     /// must not steal focus with a status line.
     library_background_load: bool,
+    /// A failed background refresh waits before the next attempt, so a busy
+    /// or broken server is not hammered with one refresh every few seconds.
+    library_retry_after: Option<Instant>,
     csv_import_seq: u64,
     /// Store downloads run one item at a time; each entry is its command
     /// item and the label used to report failures.
@@ -1836,6 +1840,13 @@ impl AppUi {
         if self.main_stack.visible_child_name().as_deref() != Some("library") {
             return;
         }
+        // A background refresh that failed backs off for a while.
+        if self
+            .library_retry_after
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
         if self.library_revision_pending {
             self.sync_library_from_revision();
         }
@@ -1892,7 +1903,17 @@ impl AppUi {
                         if !state.revision.is_empty() {
                             self.library_revision = Some(state.revision.clone());
                         }
-                        if !background || !state.error.is_empty() {
+                        if background {
+                            if state.error.is_empty() {
+                                self.library_retry_after = None;
+                            } else {
+                                // Forget the token so the next poll tries
+                                // again, and wait before it does.
+                                self.library_revision = None;
+                                self.library_retry_after =
+                                    Some(Instant::now() + Duration::from_secs(15));
+                            }
+                        } else {
                             if !state.error.is_empty() {
                                 self.set_status(&state.error, false);
                             } else {
@@ -1901,7 +1922,19 @@ impl AppUi {
                         }
                         Ok(state)
                     }
-                    _ => Err("Shared library request failed.".to_owned()),
+                    _failed => {
+                        if background {
+                            // A background refresh is an optimization: keep
+                            // the library on screen, say nothing, and retry
+                            // later rather than every few seconds.
+                            self.library_revision = None;
+                            self.library_retry_after =
+                                Some(Instant::now() + Duration::from_secs(15));
+                            Err("Shared library request failed.".to_owned())
+                        } else {
+                            Err("Shared library request failed.".to_owned())
+                        }
+                    }
                 };
                 crate::library::LibraryPane::apply(&self.library, result);
                 // Suggestions are a separate, unqueued fetch: this reply already
