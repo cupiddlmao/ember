@@ -286,6 +286,21 @@ fn valid_name(value: &str) -> bool {
 /// is skipped. `error` and `acknowledged` are receipts shown in labels and
 /// dialogs; `online` and `pending` are included because the row menus bind
 /// their sensitivity to them.
+/// Whether a reply may replace what the pane is showing.
+///
+/// A background refresh is an optimization the user never asked for: if it
+/// failed, the library on screen stays as it is and stays quiet. A refresh
+/// the user asked for always applies, error or not.
+fn should_apply(background: bool, state: &LibraryState) -> bool {
+    !background || state.error.is_empty()
+}
+
+/// Whether an incoming library reply changes what the widgets draw.
+///
+/// The rows are reused when nothing visible changed: the playlists, the
+/// open playlist's tracks, the recommendations and the pending save. A
+/// reply that only carries the server's change token is not a change to
+/// draw, so it must not rebuild the page.
 fn needs_rebuild(shown: &LibraryState, incoming: &LibraryState) -> bool {
     shown.playlists != incoming.playlists
         || shown.detail != incoming.detail
@@ -1756,27 +1771,41 @@ impl LibraryPane {
         let (queued, rebuild) = {
             let mut p = pane.borrow_mut();
             p.busy = false;
+            let background = p.background_refresh;
             p.background_refresh = false;
             let rebuild = match result {
                 Ok(state) => {
-                    let acknowledged = state.acknowledged;
-                    let rebuild = needs_rebuild(&p.state, &state);
-                    p.state = state;
-                    if acknowledged
-                        && let Some((window, _)) = p.popup.take() {
+                    if should_apply(background, &state) {
+                        let acknowledged = state.acknowledged;
+                        let rebuild = needs_rebuild(&p.state, &state);
+                        p.state = state;
+                        if acknowledged
+                            && let Some((window, _)) = p.popup.take() {
                             window.close();
                         }
-                    rebuild
+                        rebuild
+                    } else {
+                        // A background refresh is an optimization. If it
+                        // failed, keep the library we already have: the
+                        // page must not blank out and must not show an
+                        // error the user did not ask for.
+                        false
+                    }
                 }
                 Err(_) => {
-                    // Losing the connection has to re-disable the row menus;
-                    // an already-offline pane only needs its status refreshed.
-                    let rebuild = p.state.online;
-                    p.state.online = false;
-                    p.state.error =
-                        "Library request interrupted. Refresh to recover any pending save before editing."
-                            .into();
-                    rebuild
+                    if background {
+                        // Same here: keep what is on screen and stay quiet.
+                        false
+                    } else {
+                        // Losing the connection has to re-disable the row menus;
+                        // an already-offline pane only needs its status refreshed.
+                        let rebuild = p.state.online;
+                        p.state.online = false;
+                        p.state.error =
+                            "Library request interrupted. Refresh to recover any pending save before editing."
+                                .into();
+                        rebuild
+                    }
                 }
             };
             if let Some((window, status)) = &p.popup {
@@ -4015,6 +4044,14 @@ mod tests {
     fn unchanged_library_replies_do_not_force_a_rebuild() {
         let shown = state();
         assert!(!needs_rebuild(&shown, &shown.clone()));
+
+        // A background refresh that failed keeps the library on screen and
+        // stays quiet; a refresh the user asked for always applies.
+        let mut failed = shown.clone();
+        failed.error = "The library server is busy right now.".into();
+        assert!(!should_apply(true, &failed));
+        assert!(should_apply(false, &failed));
+        assert!(should_apply(true, &shown));
 
         // Receipts and status lines only touch labels and dialogs.
         let mut receipt = shown.clone();

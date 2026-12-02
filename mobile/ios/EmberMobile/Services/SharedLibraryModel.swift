@@ -92,15 +92,17 @@ final class SharedLibraryModel: ObservableObject {
     /// own edits were just acknowledged. The tiny revision token rides
     /// along so the next poll knows whether anything moved.
     func refresh() async {
-        await loadLibrary(knownRevision: nil)
+        await loadLibrary(knownRevision: nil, quiet: false)
     }
 
     /// The reload itself. `knownRevision` is the token the caller already
-    /// read; nil means "read it yourself". Reading the token before the
-    /// list, and adopting it only after the list was applied, keeps a
-    /// failed read from marking the server as unchanged and stranding the
-    /// next poll.
-    private func loadLibrary(knownRevision: String?) async {
+    /// read; nil means "read it yourself". `quiet` marks a reload nobody
+    /// asked for: a poll-triggered reload that fails keeps the library on
+    /// screen and stays quiet instead of claiming the app is offline.
+    /// Reading the token before the list, and adopting it only after the
+    /// list was applied, keeps a failed read from marking the server as
+    /// unchanged and stranding the next poll.
+    private func loadLibrary(knownRevision: String?, quiet: Bool) async {
         guard let api, !isRefreshing, !isSaving else { return }
         let ticket = epoch
         isRefreshing = true
@@ -125,6 +127,11 @@ final class SharedLibraryModel: ObservableObject {
             await replayQueue()
         } catch {
             guard epoch == ticket else { return }
+            if quiet {
+                // A background reload that failed keeps what is on screen.
+                // The next poll tries again.
+                return
+            }
             isOnline = false
             if case APIError.server(404, _, _) = error {
                 errorMessage = "Shared playlists need Ember backend 0.3.0 or newer. Update the laptop server."
@@ -179,7 +186,7 @@ final class SharedLibraryModel: ObservableObject {
         // The token was already read: reload with it instead of asking
         // for it a second time. An unchanged token still reloads when the
         // app was offline, because the cached list is then behind.
-        await loadLibrary(knownRevision: revision)
+        await loadLibrary(knownRevision: revision, quiet: true)
         return true
     }
 

@@ -261,6 +261,11 @@ class EmberServer(ThreadingHTTPServer):
         # budget would starve library reads, Last.fm calls and uploads -
         # the traffic a person actually waits for.
         self.playback_limiter = RateLimiter(settings.rate_limit_per_minute * 4)
+        # The shared-library revision token is polled by every client that
+        # has the library open. It is one tiny read, but polling it on the
+        # owner's budget would starve the reads a person actually waits
+        # for, so it keeps its own allowance and spends none of theirs.
+        self.revision_limiter = RateLimiter(settings.rate_limit_per_minute * 4)
         # Failed sign-ins are limited on their own, so unauthenticated traffic can
         # never use up the budget of the signed-in owner (all clients share one
         # address behind a reverse proxy).
@@ -438,6 +443,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         limiter = (
             self.server.playback_limiter
             if self._route_path(parsed.path).startswith("/v1/playback/")
+            else self.server.revision_limiter
+            if self._route_path(parsed.path) == LIBRARY_REVISION_ROUTE
             else self.server.limiter
         )
         if authorized and not limiter.allow(client):
