@@ -25,6 +25,9 @@ services:
       # Minted artwork URLs must match the address clients reach us on,
       # including any proxy path prefix (for example https://host/ember).
       EMBER_PUBLIC_BASE: ${EMBER_PUBLIC_BASE:-}
+      # Where the art alias is publicly reachable (its /art path included),
+      # for cover URLs that outside servers must fetch.
+      EMBER_PUBLIC_ART_BASE: ${EMBER_PUBLIC_ART_BASE:-}
       # The local music collection mounted below; /music when unset.
       EMBER_MUSIC_ROOT: ${EMBER_MUSIC_ROOT:-/music}
     ports:
