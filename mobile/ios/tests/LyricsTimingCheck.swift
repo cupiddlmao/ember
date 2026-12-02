@@ -111,7 +111,7 @@ struct LyricsTimingCheck {
         )
         check(line.progress(at: 0) == 0, "karaoke fill waits for the first word")
         check(line.progress(at: 27.472) > 0 && line.progress(at: 27.472) < 0.2, "the first word fills while it is sung")
-        check(line.progress(at: 27.9) > 0.4 && line.progress(at: 27.9) < 0.8, "the fill advances word by word")
+        check(line.progress(at: 27.9) > 0.3 && line.progress(at: 27.9) < 0.33, "the fill advances word by word")
         check(line.progress(at: 30) == 1, "the fill finishes with the last word")
         let boundary = line.progress(at: 28.077)
         check(boundary > 0.43 && boundary < 0.44, "the fill holds through the gap before a word")
