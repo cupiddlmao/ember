@@ -17,6 +17,7 @@ from mobile.backend.soulseek_service import (
     fetch_recording,
     parse_file_name,
     pick_candidate,
+    rank_candidates,
     safe_name,
     score_candidate,
 )
@@ -90,6 +91,18 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(parse_file_name("Music\\Folder\\Apathy - C 18hzr breakcore.flac"), ("C 18hzr breakcore", "Apathy"))
         self.assertEqual(parse_file_name("Untitled Recording.mp3"), ("Untitled Recording", ""))
 
+    def test_a_shared_path_is_read_as_title_and_artist(self):
+        # Peers share paths like "music\Artist\Album\Artist - Album - 01 -
+        # Title.flac": the title is the last piece and the artist may be
+        # a folder along the way.
+        candidate = Candidate(
+            "peer",
+            "music\\Secondhand Serenade\\Fall For You (2008)\\Secondhand Serenade - Fall For You - 01 - Fall For You.flac",
+            1000,
+            0,
+        )
+        self.assertGreater(score_candidate(candidate, "Fall For You", "Secondhand Serenade"), 0)
+
     def test_the_right_recording_scores_above_the_wrong_one(self):
         wanted = Candidate("peer", "Secondhand Serenade - Fall For You.mp3", 1000, 184_000)
         other = Candidate("peer", "Someone Else - Fall For You.mp3", 1000, 184_000)
@@ -98,19 +111,37 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(score_candidate(other, "Fall For You", "Secondhand Serenade"), 0)
         self.assertEqual(score_candidate(live, "Fall For You", "Secondhand Serenade"), 0)
 
+    def test_another_take_of_the_same_song_is_refused(self):
+        acoustic = Candidate("peer", "Secondhand Serenade - Fall for You (Acoustic).mp3", 1000, 176_000)
+        self.assertEqual(score_candidate(acoustic, "Fall For You", "Secondhand Serenade"), 0)
+        # The row that names the acoustic take still matches it.
+        self.assertGreater(
+            score_candidate(acoustic, "Fall For You (Acoustic)", "Secondhand Serenade"), 0
+        )
+
     def test_a_different_length_is_not_the_same_recording(self):
-        candidate = Candidate("peer", "Artist - Song.mp3", 1000, 300_000)
-        self.assertEqual(score_candidate(candidate, "Song", "Artist", 184_000), 0)
+        # The network reports no length for a shared file, so the length
+        # is checked on the file itself once it has arrived.
+        candidate = Candidate("peer", "Artist - Song.mp3", 1000, 0)
+        self.assertGreater(score_candidate(candidate, "Song", "Artist"), 0)
 
     def test_the_best_candidate_wins(self):
         candidates = [
-            Candidate("peer", "Secondhand Serenade - Fall For You (Acoustic).mp3", 1000, 176_000),
-            Candidate("peer", "Secondhand Serenade - Fall For You.mp3", 1000, 184_000),
+            Candidate("peer", "Secondhand Serenade - Fall For You (Acoustic).mp3", 1000, 0),
+            Candidate("peer", "Secondhand Serenade - Fall For You.mp3", 1000, 0),
         ]
         picked = pick_candidate(candidates, "Fall For You", "Secondhand Serenade")
         self.assertIsNotNone(picked)
         candidate, _ = picked
         self.assertEqual(candidate.filename, "Secondhand Serenade - Fall For You.mp3")
+
+    def test_a_lossless_file_is_preferred_over_a_lossy_one(self):
+        candidates = [
+            Candidate("peer", "Artist - Song.mp3", 9_000_000, 0, extension="mp3"),
+            Candidate("peer", "Artist - Song.flac", 20_000_000, 0, extension="flac"),
+        ]
+        ranked = rank_candidates(candidates, "Song", "Artist")
+        self.assertEqual(ranked[0][0].extension, "flac")
 
     def test_a_shared_name_cannot_escape_the_library(self):
         candidate = Candidate("peer", "..\\..\\etc\\passwd.mp3", 10, 1000)
@@ -159,22 +190,22 @@ class FetchRecordingTests(unittest.TestCase):
         return target
 
     def test_a_matching_file_is_brought_into_the_library(self):
+        written = self.write_download("Secondhand Serenade - Fall For You.wav")
         FakeDaemon.files = [
             {
                 "filename": "Secondhand Serenade - Fall For You.wav",
-                "size": 9,
+                "size": written.stat().st_size,
                 "extension": "wav",
-                "duration": 184.0,
+                "duration": 1.0,
                 "bitRate": 320,
             }
         ]
         FakeDaemon.downloaded = []
         FakeDaemon.fail = False
-        self.write_download("Secondhand Serenade - Fall For You.wav")
         result = fetch_recording(
             title="Fall For You",
             artist="Secondhand Serenade",
-            duration_ms=184_000,
+            duration_ms=1_000,
             catalog=self.catalog,
             settings=self.settings,
         )
@@ -206,6 +237,35 @@ class FetchRecordingTests(unittest.TestCase):
         self.assertFalse(result["matched"])
         self.assertEqual(result["reason"], "no_match")
         self.assertEqual(FakeDaemon.downloaded, [])
+
+    def test_a_file_of_another_length_is_thrown_away(self):
+        # The network reports no length, so the file itself is the proof.
+        # A recording that is not the length that was asked for is not
+        # the recording, however well its name matches.
+        written = self.write_download("Secondhand Serenade - Fall For You.wav")
+        FakeDaemon.files = [
+            {
+                "filename": "Secondhand Serenade - Fall For You.wav",
+                "size": written.stat().st_size,
+                "extension": "wav",
+                "duration": 184.0,
+            }
+        ]
+        FakeDaemon.downloaded = []
+        FakeDaemon.fail = False
+        result = fetch_recording(
+            title="Fall For You",
+            artist="Secondhand Serenade",
+            duration_ms=184_000,
+            catalog=self.catalog,
+            settings=self.settings,
+        )
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["reason"], "wrong_length")
+        self.assertFalse(
+            (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
+        )
+        self.assertFalse(written.exists())
 
     def test_a_daemon_that_refuses_is_reported(self):
         FakeDaemon.fail = True

@@ -24,7 +24,13 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from .library_catalog import TrackEntry, row_score
+from .library_catalog import (
+    MIN_MATCH_SCORE,
+    QUALIFIERS,
+    TrackEntry,
+    clean_text,
+    row_score,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +38,13 @@ logger = logging.getLogger(__name__)
 # reports exactly what the peer shared, so every shape is accepted. Any
 # trailing marker stays in the title: the version check needs to see it.
 FILE_TITLE = re.compile(r"^(?P<artist>.+?)\s+-\s+(?P<title>.+)$")
+# The version markers the catalog's own matcher refuses, plus the ones
+# that name a different take of the same song.
+EXTRA_QUALIFIERS = ("acoustic", "unplugged", "rework")
 AUDIO_SUFFIXES = {".mp3", ".flac", ".ogg", ".oga", ".m4a", ".aac", ".wav", ".aiff", ".opus", ".wma"}
+LOSSLESS_EXTENSIONS = {"flac", "wav", "aiff", "alac", "ape"}
+# How many candidates one fetch may try before giving up.
+MAX_ATTEMPTS = 4
 # A recording's length is the strongest signal that a file is the same
 # recording; a few seconds of slack covers encoder differences.
 DURATION_SLACK_MS = 12_000
@@ -201,45 +213,90 @@ def parse_file_name(filename: str) -> tuple[str, str]:
     return match.group("title").strip(), match.group("artist").strip()
 
 
+def name_parts(filename: str) -> tuple[list[str], list[str]]:
+    """The titles and artists a shared path can be read as.
+
+    A peer shares paths like "music\\Artist\\Album\\Artist - Album - 01 -
+    Title.flac": the title is the last piece, the artist may be the
+    first piece or any folder along the way. Both are offered, and the
+    best reading wins.
+    """
+    path = filename.replace("\\", "/")
+    segments = [part for part in path.split("/") if part]
+    if not segments:
+        return [], []
+    stem = Path(segments[-1]).stem
+    pieces = [piece.strip() for piece in stem.split(" - ") if piece.strip()]
+    titles = pieces[-1:] + pieces
+    titles.append(stem)
+    artists = [Path(part).stem for part in segments[:-1]] + pieces[:1]
+    return titles, artists
+
+
+def _ratio(wanted: str, candidate: str) -> float:
+    from difflib import SequenceMatcher
+
+    from .library_catalog import clean_text
+
+    return SequenceMatcher(None, clean_text(wanted), clean_text(candidate)).ratio()
+
+
 def score_candidate(candidate: Candidate, title: str, artist: str, duration_ms: int = 0) -> float:
-    """How likely this file is the recording that was asked for."""
-    file_title, file_artist = parse_file_name(candidate.filename)
-    entry = TrackEntry(
-        id="",
-        title=file_title,
-        artist=file_artist,
-        album="",
-        track_no=None,
-        duration_ms=candidate.duration_ms,
-        size=candidate.size,
-        format=candidate.extension,
-        has_art=False,
-        path="",
-    )
-    row = {"title": title, "artist": artist, "durationMs": duration_ms}
-    score = row_score(row, entry)
-    if score <= 0:
+    """How likely this file is the recording that was asked for.
+
+    The network reports no length for a shared file, so the name is all
+    there is at this point; the length is checked on the file itself once
+    it has arrived.
+    """
+    titles, artists = name_parts(candidate.filename)
+    wanted_title = clean_text(title)
+    wanted_artist = clean_text(artist)
+    if not wanted_title or not wanted_artist:
         return 0.0
-    if duration_ms and candidate.duration_ms:
-        skew = abs(candidate.duration_ms - duration_ms)
-        if skew > DURATION_SLACK_MS:
+    # A marker that names another take must appear on both sides or on
+    # neither: "Fall for You" is not "Fall for You (Acoustic)".
+    markers = QUALIFIERS + EXTRA_QUALIFIERS
+    for word in markers:
+        if (word in wanted_title.split()) != any(word in clean_text(part).split() for part in titles):
             return 0.0
-    return score
+    title_score = max((_ratio(title, part) for part in titles), default=0.0)
+    artist_score = max((_ratio(artist, part) for part in artists), default=0.0)
+    if title_score < MIN_MATCH_SCORE or artist_score < MIN_MATCH_SCORE:
+        return 0.0
+    return round((title_score + artist_score) / 2, 3)
 
 
 def pick_candidate(
     candidates: list[Candidate], title: str, artist: str, duration_ms: int = 0
 ) -> tuple[Candidate, float] | None:
     """The best candidate for the recording, or None when nothing fits."""
-    ranked = [
-        (score_candidate(candidate, title, artist, duration_ms), candidate)
-        for candidate in candidates
-    ]
-    ranked = [pair for pair in ranked if pair[0] > 0]
+    ranked = rank_candidates(candidates, title, artist)
     if not ranked:
         return None
-    score, candidate = max(ranked, key=lambda pair: (pair[0], -pair[1].size))
-    return candidate, score
+    return ranked[0]
+
+
+def rank_candidates(
+    candidates: list[Candidate], title: str, artist: str
+) -> list[tuple[Candidate, float]]:
+    """Every candidate that could be the recording, best first.
+
+    A lossless file is preferred over a lossy one of the same name, and
+    a smaller file over a bigger one: the same recording, sooner.
+    """
+    scored = [
+        (score_candidate(candidate, title, artist), candidate)
+        for candidate in candidates
+    ]
+    scored = [pair for pair in scored if pair[0] > 0]
+    scored.sort(
+        key=lambda pair: (
+            -pair[0],
+            0 if pair[1].extension in LOSSLESS_EXTENSIONS else 1,
+            pair[1].size,
+        )
+    )
+    return [(candidate, score) for score, candidate in scored]
 
 
 def find_downloaded(directory: Path, candidate: Candidate, deadline: float) -> Path | None:
@@ -296,34 +353,78 @@ def fetch_recording(title: str, artist: str, duration_ms: int, catalog, settings
     """
     client = SoulseekClient(settings.soulseek_url, settings.soulseek_api_key)
     candidates = client.search(f"{artist} {title}")
-    picked = pick_candidate(candidates, title, artist, duration_ms)
-    if picked is None:
+    ranked = rank_candidates(candidates, title, artist)
+    if not ranked:
         return {"matched": False, "reason": "no_match", "entry": None}
-    candidate, score = picked
-    logger.info("Soulseek candidate for %s - %s: %s", artist, title, candidate.filename)
-    client.download(candidate)
     deadline = time.monotonic() + max(30, settings.soulseek_timeout)
-    path = find_downloaded(settings.soulseek_downloads_dir, candidate, deadline)
-    if path is None:
-        return {"matched": False, "reason": "not_downloaded", "entry": None}
-    try:
-        entry, created = import_file(catalog, path, safe_name(candidate))
-    except ValueError:
-        return {"matched": False, "reason": "not_playable", "entry": None}
-    except OSError:
-        logger.exception("Could not move the downloaded recording into the library")
-        return {"matched": False, "reason": "not_stored", "entry": None}
-    if entry.gain_db is None:
-        from .replaygain import measure_row
+    reason = "not_downloaded"
+    for candidate, score in ranked[:MAX_ATTEMPTS]:
+        logger.info("Soulseek candidate for %s - %s: %s", artist, title, candidate.filename)
+        try:
+            client.download(candidate)
+        except SoulseekError as error:
+            logger.warning("The network refused that file: %s", error)
+            reason = "refused"
+            continue
+        path = find_downloaded(
+            settings.soulseek_downloads_dir,
+            candidate,
+            min(deadline, time.monotonic() + 120),
+        )
+        if path is None:
+            reason = "not_downloaded"
+            continue
+        # The network reports no length for a shared file, so the file
+        # itself is the only proof: a recording of another length is not
+        # the one that was asked for.
+        if path.stat().st_size != candidate.size:
+            path.unlink(missing_ok=True)
+            reason = "incomplete"
+            continue
+        actual = read_duration(path)
+        if duration_ms and actual and abs(actual - duration_ms) > DURATION_SLACK_MS:
+            logger.info(
+                "Discarding %s: %dms against the %dms that was asked for",
+                candidate.filename,
+                actual,
+                duration_ms,
+            )
+            path.unlink(missing_ok=True)
+            reason = "wrong_length"
+            continue
+        try:
+            entry, created = import_file(catalog, path, safe_name(candidate))
+        except ValueError:
+            path.unlink(missing_ok=True)
+            reason = "not_playable"
+            continue
+        except OSError:
+            logger.exception("Could not move the downloaded recording into the library")
+            reason = "not_stored"
+            continue
+        if entry.gain_db is None:
+            from .replaygain import measure_row
 
-        row = measure_row(catalog.root / entry.path)
-        if row is not None:
-            entry = catalog.set_gain(entry.id, row)
-    return {
-        "matched": True,
-        "reason": "",
-        "entry": entry,
-        "created": created,
-        "score": score,
-        "source": "soulseek",
-    }
+            row = measure_row(catalog.root / entry.path)
+            if row is not None:
+                entry = catalog.set_gain(entry.id, row)
+        return {
+            "matched": True,
+            "reason": "",
+            "entry": entry,
+            "created": created,
+            "score": score,
+            "source": "soulseek",
+        }
+    return {"matched": False, "reason": reason, "entry": None}
+
+
+def read_duration(path: Path) -> int:
+    """The playing time of a file, or 0 when it cannot be read."""
+    from .library_catalog import read_tags
+
+    try:
+        _, duration_ms, _ = read_tags(path)
+    except Exception:
+        return 0
+    return duration_ms
