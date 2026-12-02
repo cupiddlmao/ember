@@ -75,8 +75,14 @@ class Candidate:
     upload_speed: int = 0
 
     def remote_name(self) -> str:
-        """The path the daemon expects, with the peer's own directory."""
-        return f"{self.username}\\{self.filename}"
+        """The path the daemon asks the peer for.
+
+        The daemon passes this straight to the network, and a search
+        result already carries the peer's whole path, so nothing is added
+        to it: prefixing it with the peer's name would ask for a path
+        that does not exist, and the peer would refuse.
+        """
+        return self.filename
 
     def local_name(self) -> str:
         return self.filename.replace("\\", "/").rsplit("/", 1)[-1]
