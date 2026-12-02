@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import http.server
 import json
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -24,6 +26,7 @@ from mobile.backend.soulseek_service import (
 
 TOKEN = "test-token-that-is-long-enough-1234"
 TRACK_ID = "0123456789abcdef"
+HAVE_FFMPEG = shutil.which("ffmpeg") is not None
 
 
 class FakeDaemon(http.server.BaseHTTPRequestHandler):
@@ -345,6 +348,52 @@ class FetchRecordingTests(unittest.TestCase):
         self.assertFalse(result["matched"])
         self.assertEqual(result["reason"], "no_match")
         self.assertEqual(FakeDaemon.downloaded, [])
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg writes the test audio")
+    def test_a_file_by_another_artist_is_thrown_away(self):
+        # The path a file arrives under says nothing about who recorded
+        # it; its own tags do.
+        tagged = self.tagged_audio("Secondhand Serenade - Fall For You.flac", "Someone Else Entirely")
+        FakeDaemon.payloads = {"Secondhand Serenade - Fall For You.flac": tagged}
+        FakeDaemon.files = [
+            {
+                "filename": "Secondhand Serenade - Fall For You.flac",
+                "size": len(tagged),
+                "extension": "flac",
+                "duration": 1.0,
+            }
+        ]
+        FakeDaemon.downloaded = []
+        FakeDaemon.refused = set()
+        FakeDaemon.fail = False
+        result = fetch_recording(
+            title="Fall For You",
+            artist="Secondhand Serenade",
+            duration_ms=1_000,
+            catalog=self.catalog,
+            settings=self.settings,
+        )
+        self.assertFalse(result["matched"])
+        self.assertEqual(result["reason"], "wrong_recording")
+        self.assertFalse(
+            (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.flac").exists()
+        )
+
+    def tagged_audio(self, name: str, artist: str) -> bytes:
+        """One second of audio that says who recorded it."""
+        path = self.root / name
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-metadata", "title=Fall For You",
+                "-metadata", f"artist={artist}",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return path.read_bytes()
 
     def test_a_file_of_another_length_is_thrown_away(self):
         # The network reports no length, so the file itself is the proof.
