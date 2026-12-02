@@ -72,6 +72,58 @@ class LyricBridgeTests(unittest.TestCase):
         self.assertTrue(all(line["start_ms"] is not None for line in result["lines"]))
         self.assertIsNone(result["lines"][1]["end_ms"])
 
+    def test_word_timings_are_normalized_and_checked_against_the_line(self):
+        payload = {
+            "source": "lrclib",
+            "kind": "synced",
+            "lines": [
+                {
+                    "text": "I been tryna call",
+                    "startMs": 27395,
+                    "endMs": 28960,
+                    "words": [
+                        {"text": "I ", "startMs": 27395, "endMs": 27549},
+                        {"text": "been ", "startMs": 27549, "endMs": 27740},
+                        {"text": "tryna ", "startMs": 27740, "endMs": 28077},
+                        {"text": "call ", "startMs": 28077, "endMs": 28960},
+                    ],
+                },
+                {"text": "No words here", "startMs": 30000, "endMs": 31000},
+                {
+                    "text": "mismatched words",
+                    "startMs": 32000,
+                    "endMs": 33000,
+                    "words": [
+                        {"text": "mismatched", "startMs": 32000, "endMs": 32100},
+                        {"text": "lyrics", "startMs": 32100, "endMs": 33000},
+                    ],
+                },
+                {
+                    "text": "bad timings",
+                    "startMs": 34000,
+                    "endMs": 35000,
+                    "words": [
+                        {"text": "bad", "startMs": 34000, "endMs": 34100},
+                        {"text": "timings", "startMs": 35000, "endMs": 34000},
+                    ],
+                },
+            ],
+        }
+        result = normalize_lyrics_payload(payload, TRACK["id"])
+        first = result["lines"][0]
+        self.assertEqual(
+            [word["text"] for word in first["words"]],
+            ["I ", "been ", "tryna ", "call"],
+        )
+        self.assertEqual(first["words"][0]["start_ms"], 27395)
+        self.assertEqual(first["words"][3]["end_ms"], 28960)
+        # A line with no provider words and a line whose words do not rebuild
+        # it both keep line-level painting. A reversed word interval is
+        # dropped rather than shown.
+        self.assertEqual(result["lines"][1]["words"], [])
+        self.assertEqual(result["lines"][2]["words"], [])
+        self.assertEqual(result["lines"][3]["words"], [])
+
     def test_plain_instrumental_and_missing_states_are_explicit(self):
         plain = normalize_lyrics_payload(
             {

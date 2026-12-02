@@ -810,10 +810,53 @@ label.lyric-text {
   color: @text-3;
   font-size: 15px;
   font-weight: 600;
+  transition: color 180ms ease-out;
 }
 
 label.lyric-text.active {
   color: @text;
+}
+
+/* Word-by-word karaoke fill. The row carries the line state; each word
+   carries how far the sung fill has travelled. */
+.lyric-words {
+  background: transparent;
+}
+
+label.lyric-word {
+  color: @text-3;
+  font-weight: 600;
+  transition:
+    color 140ms ease-out,
+    text-shadow 140ms ease-out;
+}
+
+.lyric-line.active label.lyric-word.sung,
+.lyric-fullscreen-row.active label.lyric-word.sung {
+  color: @text;
+}
+
+.lyric-line.active label.lyric-word.current,
+.lyric-fullscreen-row.active label.lyric-word.current {
+  color: @accent-hover;
+  text-shadow: 0 0 12px alpha(@accent, 0.55);
+}
+
+.lyric-line.active label.lyric-word.upcoming,
+.lyric-fullscreen-row.active label.lyric-word.upcoming {
+  color: alpha(@text, 0.42);
+}
+
+/* Past and upcoming lines sit behind the active one, the way a karaoke
+   screen recedes. Text only; the row geometry never moves. */
+.lyric-line:not(.active) label.lyric-text,
+.lyric-fullscreen-row:not(.active) label.lyric-text {
+  color: alpha(@text, 0.30);
+}
+
+.lyric-line label.lyric-text,
+.lyric-fullscreen-row label.lyric-text {
+  transition: color 220ms ease-out;
 }
 
 label.lyric-plain {
@@ -919,6 +962,14 @@ button.lyrics-exit:focus-visible {
 
 .lyrics-fullscreen-lines label.lyric-text.active {
   color: @text;
+}
+
+.lyrics-fullscreen-lines label.lyric-word {
+  font-size: 34px;
+}
+
+.lyrics-fullscreen-lines .lyric-line.active label.lyric-word.current {
+  text-shadow: 0 0 22px alpha(@accent, 0.62);
 }
 
 .lyrics-fullscreen-lines label.lyric-plain {
