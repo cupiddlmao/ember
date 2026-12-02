@@ -27,10 +27,9 @@ struct KaraokeLine: Equatable {
     /// span, so gaps between words do not make it creep.
     func progress(at time: Double) -> Double {
         guard !words.isEmpty else { return time >= start ? 1 : 0 }
+        let total = words.reduce(0) { $0 + $1.duration }
         var elapsed: Double = 0
-        var total: Double = 0
         for word in words {
-            total += word.duration
             if time >= word.end {
                 elapsed += word.duration
             } else if time > word.start {
@@ -41,7 +40,7 @@ struct KaraokeLine: Equatable {
             }
         }
         guard total > 0 else {
-            return time >= end ? 1 : (time >= start ? 0 : 0)
+            return time >= end ? 1 : 0
         }
         return min(1, max(0, elapsed / total))
     }
