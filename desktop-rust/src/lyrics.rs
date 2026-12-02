@@ -214,21 +214,118 @@ impl LyricsData {
         }
     }
 
-    /// The word a playback position is inside, as an index into the line's
-    /// word list. A position in a gap stays on the previous word.
-    pub fn karaoke_word_at(&self, line: usize, position_ms: u64) -> Option<usize> {
-        let words = self.karaoke_words(line)?;
-        let mut selected = None;
-        for (index, word) in words.iter().enumerate() {
+    /// The line as Pango markup with a karaoke fill, or `None` when the line
+    /// has no usable word timings and the caller should show plain text.
+    ///
+    /// The fill is character-quantized: inside the word being sung, the lit
+    /// part advances one character at a time. That is the finest resolution a
+    /// text label can paint without moving anything, and it keeps the markup
+    /// stable between characters so the caller can skip unchanged work.
+    pub fn karaoke_markup(
+        &self,
+        index: usize,
+        position_ms: u64,
+        palette: &LyricPalette,
+    ) -> Option<String> {
+        let words = self.karaoke_words(index)?;
+        let mut markup = String::with_capacity(self.lines[index].text.len() + words.len() * 48);
+        for word in words {
             let start = word.start_ms?;
-            if start <= position_ms {
-                selected = Some(index);
+            let end = word.end_ms.unwrap_or(start);
+            let characters: Vec<char> = word.text.chars().collect();
+            let lit = if position_ms >= end {
+                characters.len()
+            } else if position_ms < start {
+                0
+            } else if end > start {
+                // Round up so a word is fully lit at its own end time, and at
+                // least one character lights as soon as the word starts.
+                let elapsed = position_ms - start;
+                let span = end - start;
+                (((characters.len() as u64 * elapsed) + span - 1) / span).min(characters.len() as u64) as usize
             } else {
-                break;
+                characters.len()
+            };
+            if lit > 0 {
+                markup.push_str("<span color=\"");
+                markup.push_str(if lit == characters.len() {
+                    palette.sung
+                } else {
+                    palette.current
+                });
+                markup.push_str("\">");
+                markup.push_str(&escape_pango(&characters[..lit].iter().collect::<String>()));
+                markup.push_str("</span>");
+            }
+            if lit < characters.len() {
+                markup.push_str("<span color=\"");
+                markup.push_str(palette.upcoming);
+                markup.push_str("\">");
+                markup.push_str(&escape_pango(&characters[lit..].iter().collect::<String>()));
+                markup.push_str("</span>");
             }
         }
-        selected
+        Some(markup)
     }
+
+    /// A stable fingerprint of what `karaoke_markup` would paint. Comparing it
+    /// across ticks is how the renderer avoids re-parsing unchanged markup.
+    pub fn karaoke_signature(&self, index: usize, position_ms: u64) -> Option<u64> {
+        let words = self.karaoke_words(index)?;
+        let mut signature: u64 = 0;
+        for word in words {
+            let start = word.start_ms?;
+            let end = word.end_ms.unwrap_or(start);
+            let characters = word.text.chars().count() as u64;
+            let lit = if position_ms >= end {
+                characters
+            } else if position_ms < start {
+                0
+            } else if end > start {
+                let elapsed = position_ms - start;
+                let span = end - start;
+                (((characters * elapsed) + span - 1) / span).min(characters)
+            } else {
+                characters
+            };
+            signature = signature.wrapping_mul(131).wrapping_add(lit);
+        }
+        Some(signature)
+    }
+}
+
+/// Colours a karaoke line is painted with. Pango markup needs literal values,
+/// so these mirror the `@text`, `@accent` and `@text-3` entries in
+/// `style.css`; the CSS keeps the same numbers for the surrounding chrome.
+/// The three states of a karaoke line. The trail is the Ember accent, the
+/// leading edge is a lighter pink so the sweep has a visible head, and what
+/// has not been sung yet sits back in grey. These are the `@accent`,
+/// `@accent-hover`-adjacent and `@text-3` values from `style.css`; Pango
+/// markup needs literals, so the numbers are repeated here on purpose.
+pub const LYRIC_PALETTE: LyricPalette = LyricPalette {
+    sung: "#ef5367",
+    current: "#ff8fa6",
+    upcoming: "#8a8a94",
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LyricPalette {
+    pub sung: &'static str,
+    pub current: &'static str,
+    pub upcoming: &'static str,
+}
+
+fn escape_pango(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -256,6 +353,22 @@ mod tests {
                 LyricWord { text: "call".to_owned(), start_ms: Some(28_077), end_ms: Some(28_960) },
             ],
         }
+    }
+
+    fn strip_markup(markup: &str) -> String {
+        let mut text = String::new();
+        let mut inside_tag = false;
+        for character in markup.chars() {
+            match character {
+                '<' => inside_tag = true,
+                '>' => inside_tag = false,
+                _ if inside_tag => {}
+                other => text.push(other),
+            }
+        }
+        text.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
     }
 
     fn synced() -> LyricsData {
@@ -328,9 +441,8 @@ mod tests {
         assert!(invalid.validate().is_err());
     }
 
-    #[test]
-    fn keeps_word_timings_only_when_they_rebuild_the_line() {
-        let data = LyricsData {
+    fn karaoke() -> LyricsData {
+        LyricsData {
             track_id: "0123456789abcdef".to_owned(),
             source: "lrclib".to_owned(),
             kind: LyricsKind::Synced,
@@ -338,19 +450,83 @@ mod tests {
             message: None,
         }
         .validate()
-        .expect("valid word timings");
+        .expect("valid word timings")
+    }
+
+    #[test]
+    fn keeps_word_timings_only_when_they_rebuild_the_line() {
+        let data = karaoke();
         let words = data.karaoke_words(0).expect("words line up");
         assert_eq!(words.len(), 4);
         assert_eq!(words[0].text, "I ");
-        assert_eq!(data.karaoke_word_at(0, 27_500), Some(0));
-        assert_eq!(data.karaoke_word_at(0, 28_000), Some(2));
-        assert_eq!(data.karaoke_word_at(0, 28_960), Some(3));
-        assert_eq!(data.karaoke_word_at(0, 1_000), None);
+        assert_eq!(
+            words.iter().map(|word| word.text.as_str()).collect::<String>(),
+            "I been tryna call"
+        );
 
         let mut mismatched = data;
         mismatched.lines[0].words[3].text = "called".to_owned();
         let mismatched = mismatched.validate().expect("valid line");
         assert!(mismatched.karaoke_words(0).is_none(), "must not paint a mismatched line");
+        assert!(mismatched.karaoke_markup(0, 28_000, &LYRIC_PALETTE).is_none());
+        assert!(mismatched.karaoke_signature(0, 28_000).is_none());
+    }
+
+    #[test]
+    fn karaoke_markup_rebuilds_the_line_and_tracks_the_fill() {
+        let data = karaoke();
+        let palette = LYRIC_PALETTE;
+
+        // Before the line: nothing is lit, and the markup still reads exactly
+        // as the provider wrote it.
+        let plain = data.karaoke_markup(0, 1_000, &palette).expect("karaoke markup");
+        assert!(plain.starts_with("<span color=\""));
+        assert_eq!(strip_markup(&plain), "I been tryna call");
+        assert!(!plain.contains(palette.current));
+        assert!(!plain.contains(palette.sung));
+
+        // Mid-word: the word being sung splits at a character boundary, so the
+        // fill sweeps across it instead of blinking on whole.
+        let mid = data.karaoke_markup(0, 28_500, &palette).expect("mid-word markup");
+        assert_eq!(strip_markup(&mid), "I been tryna call");
+        assert!(mid.contains(&format!("<span color=\"{}\">tryna </span>", palette.sung)));
+        assert!(mid.contains(&format!("<span color=\"{}\">ca</span>", palette.current)));
+        assert!(mid.contains(&format!("<span color=\"{}\">ll</span>", palette.upcoming)));
+
+        // Past the line: everything is sung.
+        let done = data.karaoke_markup(0, 30_000, &palette).expect("finished markup");
+        assert_eq!(done.matches(palette.sung).count(), 4);
+        assert!(!done.contains(palette.upcoming));
+    }
+
+    #[test]
+    fn karaoke_markup_is_escaped_and_the_signature_only_moves_with_the_fill() {
+        let mut data = karaoke();
+        data.lines[0].text = "A & B <3>".to_owned();
+        data.lines[0].words = vec![
+            LyricWord { text: "A ".to_owned(), start_ms: Some(0), end_ms: Some(100) },
+            LyricWord { text: "&".to_owned(), start_ms: Some(100), end_ms: Some(200) },
+            LyricWord { text: "B ".to_owned(), start_ms: Some(200), end_ms: Some(300) },
+            LyricWord { text: "<3>".to_owned(), start_ms: Some(300), end_ms: Some(400) },
+        ];
+        let data = data.validate().expect("escaped line");
+        let markup = data.karaoke_markup(0, 400, &LYRIC_PALETTE).expect("markup");
+        assert!(markup.contains("&amp;"));
+        assert!(markup.contains("&lt;3&gt;"));
+        assert_eq!(strip_markup(&markup), "A & B <3>");
+
+        // The signature is what lets the renderer skip unchanged markup: it is
+        // stable inside a character and changes when the fill advances.
+        let data = karaoke();
+        assert_eq!(
+            data.karaoke_signature(0, 28_100),
+            data.karaoke_signature(0, 28_150)
+        );
+        assert_ne!(
+            data.karaoke_signature(0, 28_100),
+            data.karaoke_signature(0, 28_900)
+        );
+        assert_eq!(data.karaoke_signature(0, 30_000), data.karaoke_signature(0, 40_000));
     }
 
     #[test]

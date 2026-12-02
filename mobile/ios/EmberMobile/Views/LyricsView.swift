@@ -8,7 +8,8 @@ struct LyricsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var session: LyricsSession
-    @StateObject private var playhead = LyricsPlayhead()
+    @State private var clock = LyricsClock()
+    @State private var lineTicker = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
     @State private var retryToken = 0
     @State private var showingFullscreen = false
     @ScaledMetric(relativeTo: .title2) private var lyricSize: CGFloat = 28
@@ -35,7 +36,7 @@ struct LyricsView: View {
                             LyricsContentView(
                                 session: session,
                                 player: player,
-                                playhead: playhead,
+                                clock: clock,
                                 lyricSize: lyricSize,
                                 compact: verticalSizeClass == .compact
                             ) {
@@ -60,7 +61,7 @@ struct LyricsView: View {
                 }
                 .onAppear {
                     session.sync(time: player.currentTime)
-                    playhead.sync(to: player.currentTime, playing: player.state == .playing)
+                    clock.sync(to: player.currentTime, playing: player.state == .playing)
                     if session.following {
                         scrollLyrics(proxy, to: session.activeIndex, animated: false)
                     }
@@ -70,15 +71,15 @@ struct LyricsView: View {
                     scrollLyrics(proxy, to: index, animated: !reduceMotion)
                 }
                 .onChange(of: player.currentTime) { _, time in
-                    playhead.sync(to: time, playing: player.state == .playing)
+                    clock.sync(to: time, playing: player.state == .playing)
                     guard !showingFullscreen else { return }
-                    session.sync(time: time)
+                    session.sync(time: clock.now)
                 }
                 .onChange(of: player.state) { _, state in
-                    playhead.sync(to: player.currentTime, playing: state == .playing)
+                    clock.sync(to: player.currentTime, playing: state == .playing)
                 }
                 .onChange(of: showingFullscreen) { _, expanded in
-                    playhead.sync(to: player.currentTime, playing: player.state == .playing)
+                    clock.sync(to: player.currentTime, playing: player.state == .playing)
                     guard !expanded else { return }
                     session.sync(time: player.currentTime)
                     if session.following {
@@ -86,7 +87,16 @@ struct LyricsView: View {
                     }
                 }
                 .onDisappear {
-                    playhead.stop()
+                    clock.stop()
+                }
+                // Which line is active is decided off the interpolated clock at
+                // 5 Hz, so a new line lights within 200 ms instead of waiting up
+                // to a second for the player's next sample. The fill itself is
+                // display-rate; this only picks the row. The immersive sheet
+                // shares the same session, so one ticker covers both.
+                .onReceive(lineTicker) { _ in
+                    guard session.isSynced, player.state == .playing else { return }
+                    session.sync(time: clock.now)
                 }
             }
         }
@@ -107,7 +117,7 @@ struct LyricsView: View {
             ImmersiveLyricsView(
                 session: session,
                 player: player,
-                playhead: playhead,
+                clock: clock,
                 onClose: { showingFullscreen = false },
                 onRetry: { retryToken += 1 }
             )
@@ -350,7 +360,7 @@ final class LyricsSession: ObservableObject {
 private struct LyricsContentView: View {
     @ObservedObject var session: LyricsSession
     @ObservedObject var player: PlayerController
-    let playhead: LyricsPlayhead
+    let clock: LyricsClock
     @EnvironmentObject private var model: AppModel
     let lyricSize: CGFloat
     let compact: Bool
@@ -403,7 +413,6 @@ private struct LyricsContentView: View {
                         line: lyrics.lines[index],
                         state: .plain,
                         fontSize: lyricSize,
-                        time: 0,
                         offset: session.timingOffset,
                         centered: centered
                     )
@@ -436,7 +445,6 @@ private struct LyricsContentView: View {
                         line: line,
                         state: .upcoming,
                         fontSize: lyricSize,
-                        time: 0,
                         offset: session.timingOffset,
                         centered: centered
                     )
@@ -474,20 +482,19 @@ private struct LyricsContentView: View {
     private func lyricRow(_ line: LyricsLine, index: Int) -> some View {
         let state = lineState(for: index)
         if state == .current {
-            ActiveLyricLine(
-                playhead: playhead,
+            LyricLineText(
                 line: line,
                 state: state,
                 fontSize: lyricSize,
                 offset: session.timingOffset,
-                centered: centered
+                centered: centered,
+                clock: clock
             )
         } else {
             LyricLineText(
                 line: line,
                 state: state,
                 fontSize: lyricSize,
-                time: 0,
                 offset: session.timingOffset,
                 centered: centered
             )
@@ -553,61 +560,36 @@ private struct LyricLineText: View {
     let line: LyricsLine
     let state: LyricLineState
     let fontSize: CGFloat
-    let time: Double
     let offset: Double
     var centered = false
+    var clock: LyricsClock? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isCurrent: Bool { state == .current }
 
+    /// Only the line being sung is broken into words, and only when there is a
+    /// clock to drive them. Everything else is one plain text run.
     private var karaoke: KaraokeLine? {
-        guard state == .current else { return nil }
-        guard let karaoke = KaraokeLine.from(line, offset: offset), karaoke.hasWordTiming else {
-            return nil
-        }
-        return karaoke
+        guard state == .current, clock != nil else { return nil }
+        return KaraokeLine.from(line, offset: offset)
     }
 
     var body: some View {
-        let karaoke = self.karaoke
-        return Group { content(karaoke) }
-            .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .shadow(
-                color: isCurrent && karaoke != nil ? EmberTheme.pink.opacity(0.30) : .clear,
-                radius: isCurrent && karaoke != nil ? 22 : 0
-            )
-        .scaleEffect(
-            isCurrent || state == .plain ? 1 : 0.965,
-            anchor: centered ? .center : .leading
-        )
-        .animation(
-            reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86),
-            value: state
-        )
-    }
-
-    @ViewBuilder
-    private func content(_ karaoke: KaraokeLine?) -> some View {
-        if let karaoke {
-            KaraokeLineText(
-                line: karaoke,
-                time: time,
-                fontSize: fontSize,
-                centered: centered
-            )
-        } else {
-            Text(attributed)
-                .font(.system(size: fontSize, weight: .semibold, design: .rounded))
-                .tracking(-0.3)
-                .multilineTextAlignment(centered ? .center : .leading)
+        Group {
+            if let karaoke, let clock {
+                KaraokeLineView(line: karaoke, clock: clock, fontSize: fontSize, centered: centered)
+            } else {
+                Text(line.text)
+                    .font(.system(size: fontSize, weight: isCurrent ? .bold : .semibold, design: .rounded))
+                    .tracking(-0.3)
+                    .foregroundStyle(baseColor)
+                    .multilineTextAlignment(centered ? .center : .leading)
+            }
         }
-    }
-
-    private var attributed: AttributedString {
-        var attributed = AttributedString(line.text)
-        attributed.foregroundColor = baseColor
-        return attributed
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .scaleEffect(isCurrent || state == .plain ? 1 : 0.965, anchor: centered ? .center : .leading)
+        .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: state)
     }
 
     private var baseColor: Color {
@@ -624,101 +606,144 @@ private struct LyricLineText: View {
     }
 }
 
-/// The active row is the only place the frame clock is observed, so a
-/// 60 fps karaoke fill doesn't re-lay-out the whole lyric sheet.
-private struct ActiveLyricLine: View {
-    @ObservedObject var playhead: LyricsPlayhead
-    let line: LyricsLine
-    let state: LyricLineState
+/// The karaoke line. One word at a time is lit, and only the word being sung
+/// changes between frames, so the fill costs a mask width and nothing else:
+/// no text is re-measured, no attributed string is rebuilt, and the sheet
+/// around it does not re-render.
+private struct KaraokeLineView: View {
+    let line: KaraokeLine
+    let clock: LyricsClock
     let fontSize: CGFloat
-    let offset: Double
     let centered: Bool
 
     var body: some View {
-        LyricLineText(
-            line: line,
-            state: state,
-            fontSize: fontSize,
-            time: playhead.time,
-            offset: offset,
-            centered: centered
-        )
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !clock.isRunning)) { context in
+            let fill = line.fill(at: clock.time(at: context.date))
+            WordFlow(centered: centered) {
+                ForEach(Array(line.words.enumerated()), id: \.offset) { index, word in
+                    KaraokeWordView(word: word, fraction: fraction(of: index, fill: fill), fontSize: fontSize)
+                }
+            }
+        }
+    }
+
+    private func fraction(of index: Int, fill: KaraokeFill?) -> Double {
+        guard let fill else { return 0 }
+        if index < fill.index { return 1 }
+        if index > fill.index { return 0 }
+        return fill.fraction
     }
 }
 
-/// The Spicy-style fill: each word is drawn twice, once dim and once in the
-/// sung colour, and the colour copy is revealed from the leading edge in
-/// proportion to how much of the word has been sung. The line is laid out as
-/// one Text so wrapping stays natural.
-private struct KaraokeLineText: View {
-    let line: KaraokeLine
-    let time: Double
+/// One word: grey until it is sung, bright pink while it is being sung with
+/// the colour sweeping across it from the leading edge, Ember pink behind it.
+private struct KaraokeWordView: View {
+    let word: KaraokeWord
+    let fraction: Double
     let fontSize: CGFloat
-    let centered: Bool
 
     var body: some View {
-        let progress = line.progress(at: time)
-        Text(attributed(progress))
-            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
-            .tracking(-0.3)
-            .multilineTextAlignment(centered ? .center : .leading)
-    }
-
-    private func attributed(_ progress: Double) -> AttributedString {
-        var result = AttributedString()
-        let total = max(line.words.reduce(0) { $0 + $1.duration }, 0.0001)
-        var sungUnits = progress * total
-        for word in line.words {
-            let fraction: Double
-            if sungUnits <= 0 {
-                fraction = 0
-            } else if sungUnits >= word.duration {
-                fraction = 1
-            } else if word.duration > 0 {
-                fraction = sungUnits / word.duration
-            } else {
-                fraction = 1
+        switch fraction {
+        case ..<0.001:
+            text.foregroundStyle(KaraokeColors.upcoming)
+        case 0.999...:
+            text.foregroundStyle(KaraokeColors.sung)
+        default:
+            ZStack(alignment: .leading) {
+                text.foregroundStyle(KaraokeColors.upcoming)
+                text
+                    .foregroundStyle(KaraokeColors.current)
+                    .mask(alignment: .leading) {
+                        GeometryReader { proxy in
+                            Rectangle()
+                                .frame(width: proxy.size.width * fraction)
+                        }
+                    }
             }
-            result.append(piece(for: word.text, fraction: fraction))
-            sungUnits -= word.duration
         }
-        return result
     }
 
-    private func piece(for text: String, fraction: Double) -> AttributedString {
-        let clamped = min(1, max(0, fraction))
-        if clamped <= 0 {
-            return colored(text, upcoming)
-        }
-        if clamped >= 1 {
-            return colored(text, sung)
-        }
-        // Split the word at the fill edge so a held word sweeps from its
-        // first letter to its last instead of blinking on at once.
-        let characters = Array(text)
-        let edge = max(1, min(characters.count, Int((Double(characters.count) * clamped).rounded(.up))))
-        var result = colored(String(characters[..<edge]), current)
-        if edge < characters.count {
-            result.append(colored(String(characters[edge...]), upcoming))
-        }
-        return result
+    private var text: Text {
+        // A trailing space can be trimmed out of a measured run, which would
+        // glue the words together in the flow. A no-break space is always
+        // counted, and the row still reads as written.
+        Text(verbatim: word.text.replacingOccurrences(of: " ", with: "\u{00A0}"))
+            .font(.system(size: fontSize, weight: .bold, design: .rounded))
+            .tracking(-0.3)
+    }
+}
+
+/// The karaoke colours, matched to the desktop palette so both apps read the
+/// same way: a pink trail, a lighter head, grey for what has not been sung.
+private enum KaraokeColors {
+    static let sung = EmberTheme.pink
+    static let current = EmberTheme.pinkSoft
+    static let upcoming = Color.white.opacity(0.55)
+}
+
+/// Words laid out left to right and wrapped. This runs when the line changes,
+/// never on a frame: the fill only moves a mask inside an already-placed word.
+private struct WordFlow: Layout {
+    var centered = false
+
+    private struct Row {
+        var frames: [CGRect] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
     }
 
-    private func colored(_ text: String, _ color: Color) -> AttributedString {
-        var piece = AttributedString(text)
-        piece.foregroundColor = color
-        return piece
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        let laid = arrange(subviews: subviews, width: proposal.width ?? .infinity)
+        let height = laid.reduce(0) { $0 + $1.height }
+        let width = laid.reduce(0) { max($0, $1.width) }
+        if let proposed = proposal.width {
+            return CGSize(width: proposed, height: height)
+        }
+        return CGSize(width: width, height: height)
     }
 
-    private var sung: Color { EmberTheme.pinkSoft }
-    private var current: Color { EmberTheme.pink }
-    private var upcoming: Color { Color.white.opacity(0.42) }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        var index = 0
+        var y = bounds.minY
+        for row in arrange(subviews: subviews, width: bounds.width) {
+            let offset = centered ? max(0, (bounds.width - row.width) / 2) : 0
+            for frame in row.frames {
+                guard index < subviews.count else { break }
+                subviews[index].place(
+                    at: CGPoint(x: bounds.minX + offset + frame.minX, y: y),
+                    anchor: .topLeading,
+                    proposal: .unspecified
+                )
+                index += 1
+            }
+            y += row.height
+        }
+    }
+
+    private func arrange(subviews: Subviews, width: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        var row = Row()
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if row.width + size.width > width, !row.frames.isEmpty {
+                rows.append(row)
+                row = Row()
+            }
+            row.frames.append(CGRect(x: row.width, y: 0, width: size.width, height: size.height))
+            row.width += size.width
+            row.height = max(row.height, size.height)
+        }
+        if !row.frames.isEmpty {
+            rows.append(row)
+        }
+        return rows
+    }
 }
 
 private struct ImmersiveLyricsView: View {
     @ObservedObject var session: LyricsSession
     @ObservedObject var player: PlayerController
-    @ObservedObject var playhead: LyricsPlayhead
+    let clock: LyricsClock
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .title) private var lyricSize: CGFloat = 38
@@ -752,18 +777,18 @@ private struct ImmersiveLyricsView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             session.sync(time: player.currentTime)
-            playhead.sync(to: player.currentTime, playing: player.state == .playing)
+            clock.sync(to: player.currentTime, playing: player.state == .playing)
         }
         .onChange(of: player.currentTime) { _, time in
-            playhead.sync(to: time, playing: player.state == .playing)
-            session.sync(time: time)
+            clock.sync(to: time, playing: player.state == .playing)
+            session.sync(time: clock.now)
         }
         .onChange(of: player.state) { _, state in
-            playhead.sync(to: player.currentTime, playing: state == .playing)
+            clock.sync(to: player.currentTime, playing: state == .playing)
         }
         .onChange(of: session.track.id) { _, _ in
-            playhead.sync(to: player.currentTime, playing: player.state == .playing)
-            session.sync(time: player.currentTime)
+            clock.sync(to: player.currentTime, playing: player.state == .playing)
+            session.sync(time: clock.now)
         }
     }
 
@@ -831,7 +856,7 @@ private struct ImmersiveLyricsView: View {
                         LyricsContentView(
                             session: session,
                             player: player,
-                            playhead: playhead,
+                            clock: clock,
                             lyricSize: min(lyricSize, compact ? 40 : 46),
                             compact: compact,
                             centered: true

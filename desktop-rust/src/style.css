@@ -790,15 +790,23 @@ button.lyrics-follow {
 
 button.lyric-line {
   min-height: 36px;
-  padding: 7px 9px;
+  padding: 7px 10px;
   background: transparent;
   border: none;
   box-shadow: none;
   border-radius: 10px;
 }
 
+/* The line being sung is marked by a hairline bar and nothing else: the
+   karaoke fill inside the text is the highlight, and a colour wash behind it
+   only smears. No blur anywhere in here either — a text-shadow on a label that
+   repaints every tick is the one thing that will cost frames. */
+button.lyric-line.active {
+  box-shadow: inset 2px 0 @accent;
+}
+
 button.lyric-line:hover {
-  background: @hairline;
+  background-color: @hairline;
 }
 
 button.lyric-line:focus-visible {
@@ -807,62 +815,36 @@ button.lyric-line:focus-visible {
 }
 
 label.lyric-text {
-  color: @text-3;
+  color: alpha(@text, 0.34);
   font-size: 15px;
   font-weight: 600;
-  transition: color 180ms ease-out;
+  transition:
+    color 160ms ease-out,
+    opacity 160ms ease-out;
+}
+
+/* What has already been sung sits further back than what is still coming, the
+   way a karaoke sheet recedes behind the line you are on. */
+label.lyric-text.past {
+  color: alpha(@text, 0.17);
 }
 
 label.lyric-text.active {
   color: @text;
 }
 
-/* Word-by-word karaoke fill. The row carries the line state; each word
-   carries how far the sung fill has travelled. */
-.lyric-words {
-  background: transparent;
-}
-
-label.lyric-word {
-  color: @text-3;
+/* A line being sung carries its colours in the markup instead. GTK applies a
+   CSS `color` over Pango span colours, so this class deliberately declares
+   none: the karaoke fill is the only thing painting the text. */
+label.lyric-karaoke {
+  font-size: 15px;
   font-weight: 600;
-  transition:
-    color 140ms ease-out,
-    text-shadow 140ms ease-out;
-}
-
-.lyric-line.active label.lyric-word.sung,
-.lyric-fullscreen-row.active label.lyric-word.sung {
-  color: @text;
-}
-
-.lyric-line.active label.lyric-word.current,
-.lyric-fullscreen-row.active label.lyric-word.current {
-  color: @accent-hover;
-  text-shadow: 0 0 12px alpha(@accent, 0.55);
-}
-
-.lyric-line.active label.lyric-word.upcoming,
-.lyric-fullscreen-row.active label.lyric-word.upcoming {
-  color: alpha(@text, 0.42);
-}
-
-/* Past and upcoming lines sit behind the active one, the way a karaoke
-   screen recedes. Text only; the row geometry never moves. */
-.lyric-line:not(.active) label.lyric-text,
-.lyric-fullscreen-row:not(.active) label.lyric-text {
-  color: alpha(@text, 0.30);
-}
-
-.lyric-line label.lyric-text,
-.lyric-fullscreen-row label.lyric-text {
-  transition: color 220ms ease-out;
 }
 
 label.lyric-plain {
-  color: @text-2;
+  color: alpha(@text, 0.72);
   font-size: 15px;
-  padding: 5px 9px;
+  padding: 5px 10px;
 }
 
 .lyrics-message {
@@ -954,37 +936,52 @@ button.lyrics-exit:focus-visible {
   background: transparent;
 }
 
-.lyrics-fullscreen-lines label.lyric-text {
-  color: @text-3;
-  font-size: 34px;
-  font-weight: 600;
+.lyrics-fullscreen-lines label.lyric-text.past {
+  color: alpha(@text, 0.14);
 }
 
-.lyrics-fullscreen-lines label.lyric-text.active {
+.lyrics-fullscreen-lines label.lyric-text {
+  color: alpha(@text, 0.30);
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  transition:
+    color 200ms ease-out,
+    opacity 200ms ease-out;
+}
+
+.lyrics-fullscreen-lines /* What has already been sung sits further back than what is still coming, the
+   way a karaoke sheet recedes behind the line you are on. */
+label.lyric-text.past {
+  color: alpha(@text, 0.17);
+}
+
+label.lyric-text.active {
   color: @text;
 }
 
-.lyrics-fullscreen-lines label.lyric-word {
+.lyrics-fullscreen-lines label.lyric-karaoke {
   font-size: 34px;
-}
-
-.lyrics-fullscreen-lines .lyric-line.active label.lyric-word.current {
-  text-shadow: 0 0 22px alpha(@accent, 0.62);
+  font-weight: 600;
+  letter-spacing: -0.5px;
 }
 
 .lyrics-fullscreen-lines label.lyric-plain {
-  color: @text-2;
+  color: alpha(@text, 0.68);
   font-size: 26px;
 }
 
 button.lyric-fullscreen-row {
   min-height: 52px;
   padding: 10px 12px;
-  border-radius: 10px;
+  border-radius: 12px;
 }
 
+/* Nothing extra marks the fullscreen line: the karaoke fill inside the text is
+   the marker, and a rule across the row only competes with it. */
+
 button.lyric-fullscreen-row:hover {
-  background: @hairline;
+  background-color: @hairline;
 }
 
 button.lyrics-transport {
