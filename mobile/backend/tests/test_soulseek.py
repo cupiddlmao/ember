@@ -33,6 +33,9 @@ class FakeDaemon(http.server.BaseHTTPRequestHandler):
     downloaded: list[dict] = []
     refused: set = set()
     fail: bool = False
+    # Where the daemon writes what it fetches, and what each file holds.
+    downloads_dir = None
+    payloads: dict = {}
 
     def log_message(self, *args):
         return
@@ -87,7 +90,17 @@ class FakeDaemon(http.server.BaseHTTPRequestHandler):
             self._send(200, {"id": "search-1"})
             return
         if self.path.startswith("/api/v0/transfers/downloads/"):
-            self.downloaded.extend(json.loads(raw or b"[]"))
+            requests = json.loads(raw or b"[]")
+            self.downloaded.extend(requests)
+            for request in requests:
+                name = request.get("filename", "")
+                base = name.rsplit("\\", 1)[-1]
+                if base in self.refused or self.downloads_dir is None:
+                    continue
+                # The daemon writes what it fetched, mirroring the peer's path.
+                target = self.downloads_dir / "peer" / base
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(self.payloads.get(base, b""))
             self._send(201, {})
             return
         self._send(404, {"error": "not found"})
@@ -194,31 +207,38 @@ class FetchRecordingTests(unittest.TestCase):
             soulseek_downloads_dir=self.downloads,
             soulseek_timeout=30,
         )
+        FakeDaemon.downloads_dir = self.downloads
+        FakeDaemon.payloads = {}
+        FakeDaemon.refused = set()
+
+    def audio_bytes(self) -> bytes:
+        """One second of silence, as bytes."""
+        path = self.root / "sample.wav"
+        with wave.open(str(path), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(44100)
+            handle.writeframes(b"\x00\x00" * 44100)
+        return path.read_bytes()
 
     def write_download(self, name: str, payload: bytes = None) -> Path:
-        # The daemon mirrors the peer's own path under its downloads
-        # directory, so the file arrives with the remote name.
+        """A file the daemon has already written."""
         path = self.downloads / "peer"
         path.mkdir(parents=True, exist_ok=True)
         target = path / name
         if payload is None:
-            # A second of silence: the catalog refuses anything that is
-            # not real audio.
-            with wave.open(str(target), "wb") as handle:
-                handle.setnchannels(1)
-                handle.setsampwidth(2)
-                handle.setframerate(44100)
-                handle.writeframes(b"\x00\x00" * 44100)
+            target.write_bytes(self.audio_bytes())
         else:
             target.write_bytes(payload)
         return target
 
     def test_a_matching_file_is_brought_into_the_library(self):
-        written = self.write_download("Secondhand Serenade - Fall For You.wav")
+        payload = self.audio_bytes()
+        FakeDaemon.payloads = {"Secondhand Serenade - Fall For You.wav": payload}
         FakeDaemon.files = [
             {
                 "filename": "Secondhand Serenade - Fall For You.wav",
-                "size": written.stat().st_size,
+                "size": len(payload),
                 "extension": "wav",
                 "duration": 1.0,
                 "bitRate": 320,
@@ -238,30 +258,52 @@ class FetchRecordingTests(unittest.TestCase):
         self.assertTrue(
             (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
         )
+        self.assertEqual(
+            FakeDaemon.downloaded[0]["filename"],
+            "Secondhand Serenade - Fall For You.wav",
+        )
+
+    def test_a_file_that_already_arrived_is_picked_up(self):
+        # A peer queues a download, so the file can arrive after the
+        # fetch that asked for it gave up. It is still the recording.
+        payload = self.audio_bytes()
+        FakeDaemon.payloads = {}
+        written = self.write_download("Secondhand Serenade - Fall For You.wav", payload)
+        FakeDaemon.files = []
+        FakeDaemon.downloaded = []
+        FakeDaemon.fail = False
+        result = fetch_recording(
+            title="Fall For You",
+            artist="Secondhand Serenade",
+            duration_ms=1_000,
+            catalog=self.catalog,
+            settings=self.settings,
+        )
+        self.assertTrue(result["matched"])
+        self.assertEqual(FakeDaemon.downloaded, [])
+        self.assertFalse(written.exists())
         self.assertTrue(
-            FakeDaemon.downloaded[0]["filename"]
-            == "Secondhand Serenade - Fall For You.wav"
+            (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
         )
 
     def test_a_peer_that_refuses_is_left_for_the_next_candidate(self):
         # A shared file often disappears before it can be fetched. The
         # peer says so at once, so the next candidate is tried instead of
         # waiting out the whole deadline.
-        first = self.write_download("Secondhand Serenade - Fall For You.wav")
-        second = self.write_download("Secondhand Serenade - Fall For You (2).wav")
-        # The first candidate is never delivered: the peer refuses it.
-        first_size = first.stat().st_size
-        first.unlink()
+        payload = self.audio_bytes()
+        first = "Secondhand Serenade - Fall For You.wav"
+        second = "Secondhand Serenade - Fall For You (2).wav"
+        FakeDaemon.payloads = {second: payload}
         FakeDaemon.files = [
             {
-                "filename": "Secondhand Serenade - Fall For You.wav",
-                "size": first_size,
+                "filename": first,
+                "size": len(payload),
                 "extension": "wav",
                 "duration": 1.0,
             },
             {
-                "filename": "Secondhand Serenade - Fall For You (2).wav",
-                "size": second.stat().st_size,
+                "filename": second,
+                "size": len(payload),
                 "extension": "wav",
                 "duration": 1.0,
             },
@@ -308,11 +350,12 @@ class FetchRecordingTests(unittest.TestCase):
         # The network reports no length, so the file itself is the proof.
         # A recording that is not the length that was asked for is not
         # the recording, however well its name matches.
-        written = self.write_download("Secondhand Serenade - Fall For You.wav")
+        payload = self.audio_bytes()
+        FakeDaemon.payloads = {"Secondhand Serenade - Fall For You.wav": payload}
         FakeDaemon.files = [
             {
                 "filename": "Secondhand Serenade - Fall For You.wav",
-                "size": written.stat().st_size,
+                "size": len(payload),
                 "extension": "wav",
                 "duration": 184.0,
             }
@@ -331,7 +374,9 @@ class FetchRecordingTests(unittest.TestCase):
         self.assertFalse(
             (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
         )
-        self.assertFalse(written.exists())
+        self.assertFalse(
+            (self.downloads / "peer" / "Secondhand Serenade - Fall For You.wav").exists()
+        )
 
     def test_a_daemon_that_refuses_is_reported(self):
         FakeDaemon.fail = True
