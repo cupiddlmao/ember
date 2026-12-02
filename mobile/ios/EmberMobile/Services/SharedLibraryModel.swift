@@ -87,21 +87,30 @@ final class SharedLibraryModel: ObservableObject {
         }
     }
 
+    /// A full, explicit reload: the list is always re-read, whether the
+    /// user pulled to refresh, the app returned to the foreground, or our
+    /// own edits were just acknowledged. The tiny revision token rides
+    /// along so the next poll knows whether anything moved.
     func refresh() async {
+        await loadLibrary(knownRevision: nil)
+    }
+
+    /// The reload itself. `knownRevision` is the token the caller already
+    /// read; nil means "read it yourself". Reading the token before the
+    /// list, and adopting it only after the list was applied, keeps a
+    /// failed read from marking the server as unchanged and stranding the
+    /// next poll.
+    private func loadLibrary(knownRevision: String?) async {
         guard let api, !isRefreshing, !isSaving else { return }
         let ticket = epoch
         isRefreshing = true
         defer { if epoch == ticket { isRefreshing = false } }
         do {
-            // Ask for the tiny revision first. Keeping it before the list
-            // lets a scheduled poll skip the full read entirely; if the
-            // endpoint is absent on an older server, fall back to a normal
-            // refresh rather than breaking compatibility.
-            let revision = try? await api.libraryRevision()
-            if revision == serverRevision, serverRevision != nil {
-                isOnline = true
-                errorMessage = nil
-                return
+            let revision: String?
+            if let knownRevision {
+                revision = knownRevision
+            } else {
+                revision = try? await api.libraryRevision()
             }
             let result = try await api.libraryPlaylists()
             guard epoch == ticket else { return }
@@ -137,7 +146,7 @@ final class SharedLibraryModel: ObservableObject {
         revisionTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.epoch == ticket else { return }
-                await self.pollRevision()
+                await self.pollForChanges()
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -149,18 +158,29 @@ final class SharedLibraryModel: ObservableObject {
         revisionTask = nil
     }
 
-    private func pollRevision() async {
-        guard let api, !isSaving, !isRefreshing else { return }
+    /// The cheap half of live refresh: read the tiny token and reload the
+    /// list only when it moved. An unchanged token costs one small request
+    /// and no list read at all. Returns true when a reload happened.
+    @discardableResult
+    func pollForChanges() async -> Bool {
+        guard let api, !isSaving, !isRefreshing else { return false }
         let ticket = epoch
         guard let revision = try? await api.libraryRevision(),
-              epoch == ticket, !revision.isEmpty else { return }
+              epoch == ticket, !revision.isEmpty else { return false }
         if serverRevision == nil {
+            // First probe: establish the baseline. The list itself was
+            // already read by the refresh that started the watcher.
             serverRevision = revision
-            return
+            return false
         }
-        if revision != serverRevision {
-            await refresh()
+        if revision == serverRevision, isOnline {
+            return false
         }
+        // The token was already read: reload with it instead of asking
+        // for it a second time. An unchanged token still reloads when the
+        // app was offline, because the cached list is then behind.
+        await loadLibrary(knownRevision: revision)
+        return true
     }
 
     @discardableResult
@@ -287,10 +307,9 @@ final class SharedLibraryModel: ObservableObject {
         isSaving = false
         guard epoch == ticket else { return false }
         if queue.isEmpty, isOnline {
-            // Re-read the list and opened playlists after our own writes,
-            // then record the post-write revision so the watcher does not
-            // turn this same change into an extra refresh.
-            serverRevision = nil
+            // Re-read the list and opened playlists after our own writes.
+            // The reload re-reads the server's token too, so the watcher
+            // does not turn this same change into an extra refresh.
             await refresh()
             for id in touched.sorted() where details[id] != nil {
                 _ = await load(id)

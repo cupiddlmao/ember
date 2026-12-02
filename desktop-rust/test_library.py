@@ -393,6 +393,10 @@ class LibraryTests(unittest.TestCase):
         self.call("rename", id=detail["id"], revision=detail["revision"], name="Renamed")
         self.assertNotEqual(self.call("revision")["revision"], first)
         self.assertFalse(self.call("revision").get("error"))
+        # The snapshot's token already includes our own write, so the next
+        # poll does not come back as an extra refresh.
+        renamed = self.call("refresh")
+        self.assertEqual(renamed["revision"], self.call("revision")["revision"])
 
     def test_refresh_and_load_never_request_recommendations(self):
         detail = self.create()

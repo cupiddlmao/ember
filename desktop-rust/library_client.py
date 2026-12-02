@@ -755,6 +755,7 @@ def execute(command):
             elif action not in {"refresh", "load"}:
                 raise ValueError("Unknown library operation.")
 
+            refresh_detail = None
             if action == "retry" or action in {"create", "rename", "delete", "add", "remove", "move"}:
                 pending = state["pending"]
                 receipt = request(server, key, pending["method"], pending["suffix"], pending["body"])
@@ -771,7 +772,9 @@ def execute(command):
                 if pending["method"] == "DELETE":
                     state["detail"] = None
                 else:
-                    state["detail"] = request(server, key, "GET", "/" + pending["id"])
+                    # Re-read the detail below, after the change token, so the
+                    # token is never newer than the data it describes.
+                    refresh_detail = pending["id"]
             elif action == "load":
                 # Opening a playlist is a plain read. Suggestions arrive from
                 # the separate recommendations action, whose 25-second Last.fm
@@ -781,7 +784,22 @@ def execute(command):
                     state["detail"] = None
                     state["recommendations"] = []
                     state["recommendationError"] = ""
-                state["detail"] = request(server, key, "GET", "/" + pid)
+                refresh_detail = pid
+            # Read the change token before the data. If the server changes
+            # while this read is in flight, the next poll sees the newer
+            # token and reloads; reading it afterwards could instead adopt
+            # a token newer than the data and miss that change entirely.
+            # After a write the token already includes that write, so our
+            # own edit does not come back as an extra refresh.
+            revision = ""
+            try:
+                revision = library_revision()
+            except (Rejected, OSError, ValueError, TypeError):
+                # The revision is only a polling optimization; a server that
+                # does not serve it yet must not break the library itself.
+                revision = ""
+            if refresh_detail is not None:
+                state["detail"] = request(server, key, "GET", "/" + refresh_detail)
             state["playlists"] = request(server, key, "GET")["playlists"]
             ids = {p["id"] for p in state["playlists"]}
             if state.get("detail") and state["detail"]["id"] not in ids:
@@ -789,17 +807,7 @@ def execute(command):
             if action == "refresh" and state.get("detail"):
                 state["detail"] = request(server, key, "GET", "/" + state["detail"]["id"])
             state["online"] = True
-            try:
-                state["revision"] = library_revision()
-            except Rejected:
-                # A pre-revision server has no such route. The token is only a
-                # polling optimization: never let it look like a rejected save
-                # or turn a good refresh into an error banner.
-                state["revision"] = ""
-            except (OSError, ValueError, TypeError):
-                # The revision is only a polling optimization; a server that
-                # does not serve it yet must not break the library itself.
-                state["revision"] = ""
+            state["revision"] = revision
             private_save(path, state)
         except Rejected as error:
             # A server rejection never proves the mutation was safe to forget.

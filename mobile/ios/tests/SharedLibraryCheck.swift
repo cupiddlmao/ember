@@ -97,12 +97,16 @@ struct SharedLibraryCheck {
         script.enqueue(200, ["playlists": []])
         await model.refresh()
         assert(model.canEdit)
-        // An unchanged token is a cheap no-op: no list request follows.
+        // An unchanged token is a cheap no-op: the poll reads only the
+        // token and never asks for the list.
         script.enqueue(200, ["revision": "test-revision-1"])
-        await model.refresh()
+        let unchanged = await model.pollForChanges()
+        assert(!unchanged)
+        // A moved token reloads the list.
         script.enqueue(200, ["revision": "test-revision-2"])
         script.enqueue(200, ["playlists": []])
-        await model.refresh()
+        let changed = await model.pollForChanges()
+        assert(changed)
 
         let track = Track(id: "d0d0d0d0d0d0d0d0", title: "Song", artist: "Artist", album: "", durationMs: 1000, artworkUrl: nil)
         let accented = Track(id: "d0d0d0d0d0d0d0d0", title: "Élan", artist: "Saosin", album: "Translating the Name", durationMs: 1000, artworkUrl: nil)
