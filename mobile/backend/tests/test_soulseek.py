@@ -238,7 +238,10 @@ class FetchRecordingTests(unittest.TestCase):
         self.assertTrue(
             (self.catalog.root / "downloads" / "Secondhand Serenade - Fall For You.wav").exists()
         )
-        self.assertTrue(FakeDaemon.downloaded[0]["filename"].startswith("peer\\"))
+        self.assertTrue(
+            FakeDaemon.downloaded[0]["filename"]
+            == "Secondhand Serenade - Fall For You.wav"
+        )
 
     def test_a_peer_that_refuses_is_left_for_the_next_candidate(self):
         # A shared file often disappears before it can be fetched. The
