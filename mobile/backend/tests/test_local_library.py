@@ -12,7 +12,13 @@ from pathlib import Path
 
 from mobile.backend.config import Settings
 from mobile.backend.http_api import create_server
-from mobile.backend.library_catalog import LibraryCatalog, parse_filename, track_id
+from mobile.backend.library_catalog import (
+    LibraryCatalog,
+    TrackEntry,
+    parse_filename,
+    row_score,
+    track_id,
+)
 
 TOKEN = "test-token-that-is-long-enough-1234"
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None
@@ -403,6 +409,67 @@ class LocalLibraryRoutes(unittest.TestCase):
     def test_unknown_tracks_are_404(self):
         status, _, _ = self.request("/v1/tracks/0123456789abcdef/audio")
         self.assertEqual(status, 404)
+
+
+class RowScoreTests(unittest.TestCase):
+    """The row-to-catalog matcher: credits, casing, version markers."""
+
+    def entry(self, title, artist="Artist", duration=100_000):
+        return TrackEntry(
+            id="0123456789abcdef",
+            title=title,
+            artist=artist,
+            album="",
+            track_no=None,
+            duration_ms=duration,
+            size=0,
+            format="",
+            has_art=False,
+            path="",
+        )
+
+    def test_artist_parts_split_the_same_whatever_the_case(self):
+        # The row's "away with words" splits on " with ", and so must the
+        # file's "Away With Words": casing may not decide who a band is.
+        row = {"title": "Heaven Sent", "artist": "away with words", "durationMs": 183_962}
+        self.assertGreater(
+            row_score(row, self.entry("Heaven Sent", "Away With Words", 184_000)), 0
+        )
+
+    def test_a_feat_credit_is_not_a_different_title(self):
+        row = {
+            "title": "Caviar (feat. Chino Moreno)",
+            "artist": "Dance Gavin Dance",
+            "durationMs": 256_346,
+        }
+        self.assertGreater(
+            row_score(row, self.entry("Caviar", "Dance Gavin Dance", 256_000)), 0
+        )
+
+    def test_a_feat_credit_on_the_file_matches_too(self):
+        row = {
+            "title": "r u kitten me right meow?",
+            "artist": "Catalyst, Lucideadlimb",
+            "durationMs": 137_757,
+        }
+        self.assertGreater(
+            row_score(
+                row,
+                self.entry("r u kitten me right meow? (feat. Lucideadlimb)", "Catalyst", 138_000),
+            ),
+            0,
+        )
+
+    def test_version_markers_still_refuse(self):
+        row = {"title": "Fall For You", "artist": "Secondhand Serenade", "durationMs": 184_000}
+        self.assertEqual(
+            row_score(row, self.entry("Fall for You (Acoustic)", "Secondhand Serenade", 176_000)),
+            0,
+        )
+        row = {"title": "Sheets", "artist": "quannnic", "durationMs": 198_000}
+        self.assertEqual(
+            row_score(row, self.entry("Sheets (Demo)", "quannnic", 198_000)), 0
+        )
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg generates the test audio")
