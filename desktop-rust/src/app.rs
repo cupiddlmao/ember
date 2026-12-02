@@ -3,7 +3,7 @@ use crate::bridge::{normalize_query, BridgePayload, BridgeService, JobKind, JobR
 use crate::config::BridgeConfig;
 use crate::home::{SessionGroup, group_session};
 use crate::lastfm::LastFmReporter;
-use crate::lyrics::{LyricsData, LyricsKind};
+use crate::lyrics::{LyricWord, LyricsData, LyricsKind};
 use crate::model::{ResolveData, Track};
 use crate::mpris::{
     Command as MprisCommand, Mpris, Playback as MprisPlayback, State as MprisState,
@@ -359,7 +359,9 @@ fn activate(application: &gtk4::Application) {
         lyrics_track_id: None,
         lyrics_following: true,
         lyrics_active: None,
+        lyrics_active_word: None,
         lyrics_line_labels: Vec::new(),
+        lyrics_word_labels: Vec::new(),
         lyrics_line_widgets: Vec::new(),
         lyrics_suppress_scroll: Rc::new(Cell::new(false)),
         lyrics_scroll_animation: None,
@@ -1290,8 +1292,10 @@ struct FullscreenLyrics {
     tint_layer: gtk4::Box,
     content: gtk4::Box,
     line_labels: Vec<gtk4::Label>,
+    word_labels: Vec<Vec<gtk4::Label>>,
     line_widgets: Vec<gtk4::Widget>,
     active: Option<usize>,
+    active_word: Option<usize>,
     following: bool,
     suppress_scroll: Rc<Cell<bool>>,
     scroll_animation: Option<glib::SourceId>,
@@ -1508,8 +1512,10 @@ fn build_fullscreen_lyrics() -> FullscreenLyrics {
         tint_layer,
         content,
         line_labels: Vec::new(),
+        word_labels: Vec::new(),
         line_widgets: Vec::new(),
         active: None,
+        active_word: None,
         following: true,
         suppress_scroll: Rc::new(Cell::new(false)),
         scroll_animation: None,
@@ -1530,7 +1536,9 @@ impl FullscreenLyrics {
         }
         self.line_widgets.clear();
         self.line_labels.clear();
+        self.word_labels.clear();
         self.active = None;
+        self.active_word = None;
     }
 
     fn set_active(&mut self, active: Option<usize>) -> bool {
@@ -1546,6 +1554,7 @@ impl FullscreenLyrics {
             }
         }
         self.active = active;
+        self.active_word = None;
         if let Some(index) = active {
             if let Some(label) = self.line_labels.get(index) {
                 label.add_css_class("active");
@@ -1554,6 +1563,28 @@ impl FullscreenLyrics {
                 widget.add_css_class("active");
             }
         }
+        true
+    }
+
+    fn set_active_word(&mut self, data: &LyricsData, position: u64) -> bool {
+        let Some(index) = self.active else {
+            return false;
+        };
+        let Some(words) = self.word_labels.get(index) else {
+            return false;
+        };
+        if words.is_empty() {
+            return false;
+        }
+        let Some(timings) = data.karaoke_words(index) else {
+            return false;
+        };
+        let active = data.karaoke_word_at(index, position);
+        if self.active_word == active {
+            return false;
+        }
+        self.active_word = active;
+        paint_word_states(words, timings, active, position);
         true
     }
 }
@@ -1573,8 +1604,8 @@ fn build_fullscreen_lyric_rows(
             button.set_hexpand(true);
             button.set_can_focus(true);
             set_accessible_label(&button, &format!("Seek to {}", line.text));
-            let text = lyric_label(&line.text, "lyric-text");
-            button.set_child(Some(&text));
+            let (content, text, words) = lyric_line_content(data, index, "lyric-text");
+            button.set_child(Some(&content));
             let weak = weak.clone();
             button.connect_clicked(move |_| {
                 if let Some(app) = weak.upgrade() {
@@ -1584,11 +1615,13 @@ fn build_fullscreen_lyric_rows(
             fullscreen.lines.append(&button);
             fullscreen.line_widgets.push(button.upcast());
             fullscreen.line_labels.push(text);
+            fullscreen.word_labels.push(words);
         } else {
             let text = lyric_label(&line.text, "lyric-plain");
             fullscreen.lines.append(&text);
             fullscreen.line_widgets.push(text.clone().upcast());
             fullscreen.line_labels.push(text);
+            fullscreen.word_labels.push(Vec::new());
         }
     }
 }
@@ -1747,7 +1780,9 @@ struct AppUi {
     lyrics_track_id: Option<String>,
     lyrics_following: bool,
     lyrics_active: Option<usize>,
+    lyrics_active_word: Option<usize>,
     lyrics_line_labels: Vec<gtk4::Label>,
+    lyrics_word_labels: Vec<Vec<gtk4::Label>>,
     lyrics_line_widgets: Vec<gtk4::Widget>,
     lyrics_suppress_scroll: Rc<Cell<bool>>,
     lyrics_scroll_animation: Option<glib::SourceId>,
@@ -4237,7 +4272,7 @@ impl AppUi {
     }
 
     fn update_fullscreen_highlight(&mut self, position: u64) {
-        let Some(data) = self.lyrics_data.as_ref() else {
+        let Some(data) = self.lyrics_data.clone() else {
             return;
         };
         if data.kind != LyricsKind::Synced {
@@ -4248,6 +4283,7 @@ impl AppUi {
             return;
         };
         let changed = fullscreen.set_active(active);
+        fullscreen.set_active_word(&data, position);
         if changed && active.is_some() && fullscreen.following {
             self.schedule_fullscreen_scroll();
         }
@@ -4502,8 +4538,8 @@ impl AppUi {
                 button.set_hexpand(true);
                 button.set_can_focus(true);
                 set_accessible_label(&button, &format!("Seek to {}", line.text));
-                let text = lyric_label(&line.text, "lyric-text");
-                button.set_child(Some(&text));
+                let (content, text, words) = lyric_line_content(data, index, "lyric-text");
+                button.set_child(Some(&content));
                 let weak = self.self_weak.clone();
                 button.connect_clicked(move |_| {
                     if let Some(app) = weak.upgrade() {
@@ -4513,11 +4549,13 @@ impl AppUi {
                 self.lyrics_lines.append(&button);
                 self.lyrics_line_widgets.push(button.upcast());
                 self.lyrics_line_labels.push(text);
+                self.lyrics_word_labels.push(words);
             } else {
                 let text = lyric_label(&line.text, "lyric-plain");
                 self.lyrics_lines.append(&text);
                 self.lyrics_line_widgets.push(text.clone().upcast());
                 self.lyrics_line_labels.push(text);
+                self.lyrics_word_labels.push(Vec::new());
             }
         }
     }
@@ -4529,6 +4567,8 @@ impl AppUi {
         }
         self.lyrics_line_widgets.clear();
         self.lyrics_line_labels.clear();
+        self.lyrics_word_labels.clear();
+        self.lyrics_active_word = None;
     }
 
     fn update_lyrics_highlight_from_player(&mut self) {
@@ -4569,6 +4609,7 @@ impl AppUi {
         }
         let active = data.active_index(position);
         if active == self.lyrics_active {
+            self.update_lyrics_word_highlight(position);
             return;
         }
         if let Some(previous) = self.lyrics_active {
@@ -4580,6 +4621,7 @@ impl AppUi {
             }
         }
         self.lyrics_active = active;
+        self.lyrics_active_word = None;
         if let Some(index) = active {
             if let Some(label) = self.lyrics_line_labels.get(index) {
                 label.add_css_class("active");
@@ -4591,6 +4633,34 @@ impl AppUi {
                 self.scroll_to_active_lyric();
             }
         }
+        self.update_lyrics_word_highlight(position);
+    }
+
+    /// Paint the sung/current/upcoming state of the active line's words. The
+    /// 40 ms UI tick drives this, so a word fills smoothly instead of
+    /// jumping once per line.
+    fn update_lyrics_word_highlight(&mut self, position: u64) {
+        let Some(index) = self.lyrics_active else {
+            return;
+        };
+        let Some(words) = self.lyrics_word_labels.get(index) else {
+            return;
+        };
+        if words.is_empty() {
+            return;
+        }
+        let Some(data) = self.lyrics_data.as_ref() else {
+            return;
+        };
+        let Some(timings) = data.karaoke_words(index) else {
+            return;
+        };
+        let active = data.karaoke_word_at(index, position);
+        if self.lyrics_active_word == active {
+            return;
+        }
+        self.lyrics_active_word = active;
+        paint_word_states(words, timings, active, position);
     }
 
     fn suppress_lyrics_scroll_for(&self, duration: Duration) {
@@ -5724,6 +5794,76 @@ fn queue_row(
     outer.append(&controls);
     row.set_child(Some(&outer));
     row
+}
+
+/// Paint sung/current/upcoming word classes for a line. A word stays current
+/// until its interval ends, so a held word is not marked sung early.
+fn paint_word_states(
+    words: &[gtk4::Label],
+    timings: &[LyricWord],
+    active: Option<usize>,
+    position: u64,
+) {
+    for (word_index, label) in words.iter().enumerate() {
+        let state = match active {
+            Some(active) if word_index < active => "sung",
+            Some(active) if word_index == active => {
+                let ended = timings
+                    .get(word_index)
+                    .and_then(|word| word.end_ms)
+                    .is_some_and(|end| position >= end);
+                if ended { "sung" } else { "current" }
+            }
+            _ => "upcoming",
+        };
+        for class in ["sung", "current", "upcoming"] {
+            label.remove_css_class(class);
+        }
+        label.add_css_class(state);
+    }
+}
+
+/// One lyric line: plain text, or a row of word labels when the provider
+/// supplied timings that rebuild the line exactly. Word labels are the pieces
+/// a karaoke highlight paints, so they are kept in order alongside the line.
+fn lyric_line_content(
+    data: &LyricsData,
+    index: usize,
+    class: &str,
+) -> (gtk4::Widget, gtk4::Label, Vec<gtk4::Label>) {
+    let Some(line) = data.lines.get(index) else {
+        let label = lyric_label("", class);
+        return (label.clone().upcast(), label, Vec::new());
+    };
+    let Some(words) = data.karaoke_words(index) else {
+        let label = lyric_label(&line.text, class);
+        return (label.clone().upcast(), label, Vec::new());
+    };
+    let row = gtk4::FlowBox::new();
+    row.set_selection_mode(gtk4::SelectionMode::None);
+    row.set_activate_on_single_click(false);
+    row.set_halign(gtk4::Align::Start);
+    row.set_hexpand(true);
+    row.set_max_children_per_line(200);
+    row.set_row_spacing(2);
+    row.set_column_spacing(0);
+    row.add_css_class("lyric-words");
+    let mut labels = Vec::with_capacity(words.len());
+    for word in words {
+        let text = word.text.clone();
+        let label = gtk4::Label::new(Some(&text));
+        label.set_xalign(0.0);
+        label.set_yalign(0.5);
+        label.add_css_class(class);
+        label.add_css_class("lyric-word");
+        row.insert(&label, -1);
+        labels.push(label);
+    }
+    // The row carries the line-level state; a hidden label keeps the existing
+    // bookkeeping (which is also used for plain rows) out of the painting.
+    let marker = lyric_label("", class);
+    marker.set_visible(false);
+    (row.upcast(), marker, labels)
 }
 
 fn lyric_label(text: &str, class: &str) -> gtk4::Label {

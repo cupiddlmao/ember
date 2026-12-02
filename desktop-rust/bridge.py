@@ -33,6 +33,7 @@ MAX_QUERY_CHARS = 200
 MAX_TRACKS = 20
 MAX_LYRIC_LINES = 800
 MAX_LYRIC_TEXT_CHARS = 500
+MAX_LYRIC_WORDS = 500
 MAX_LYRIC_TIMESTAMP_MS = 24 * 60 * 60 * 1000
 MAX_ARTWORK_URL_CHARS = 2048
 # How long the section waits for catalog covers, and how many lookups run
@@ -269,6 +270,48 @@ def lyric_text(value: object) -> str:
     return " ".join(text.split())[:MAX_LYRIC_TEXT_CHARS]
 
 
+def lyric_words(value: object, line_text: str) -> list[dict]:
+    """Bounded word timings for a synchronized line.
+
+    The provider's Lyricsfile supplies real per-word timestamps. A line whose
+    words are missing or malformed keeps an empty list, so the desktop paints
+    its line-level state exactly as before instead of inventing timings.
+
+    Words arrive with the spaces that separate them, while the line text is
+    trimmed and normalized. They are normalized to single spaces; the caller
+    joins them with one space and drops the set unless it rebuilds the line
+    exactly, so a mismatch can never paint the wrong part of a line.
+    """
+    if not isinstance(value, list) or len(value) > MAX_LYRIC_WORDS:
+        return []
+    words = []
+    for item in value:
+        if not isinstance(item, dict):
+            return []
+        raw = item.get("text")
+        if not isinstance(raw, str):
+            return []
+        cleaned = "".join(character if character.isprintable() else " " for character in raw)
+        text = " ".join(cleaned.split())
+        if not text:
+            return []
+        start = bounded_milliseconds(item.get("startMs"))
+        if start is None:
+            return []
+        end = bounded_milliseconds(item.get("endMs"))
+        if end is not None and end < start:
+            return []
+        words.append({"text": text[:MAX_LYRIC_TEXT_CHARS], "start_ms": start, "end_ms": end})
+    if " ".join(word["text"] for word in words) != line_text:
+        return []
+    starts = [word["start_ms"] for word in words]
+    if any(later < earlier for earlier, later in zip(starts, starts[1:])):
+        return []
+    for word in words[:-1]:
+        word["text"] += " "
+    return words
+
+
 def normalize_lyrics_payload(payload: object, track_id: str) -> dict:
     """Bound and validate the LRCLIB service's line data.
 
@@ -305,7 +348,10 @@ def normalize_lyrics_payload(payload: object, track_id: str) -> dict:
                 continue
             text = lyric_text(item.get("text"))
             if text:
-                lines.append({"text": text, "start_ms": start, "end_ms": end})
+                words = lyric_words(item.get("words"), text)
+                lines.append(
+                    {"text": text, "start_ms": start, "end_ms": end, "words": words}
+                )
         lines.sort(key=lambda line: line["start_ms"])
         if not lines:
             kind = "missing"
@@ -314,7 +360,7 @@ def normalize_lyrics_payload(payload: object, track_id: str) -> dict:
         for item in raw_lines:
             text = lyric_text(item.get("text") if isinstance(item, dict) else item)
             if text:
-                lines.append({"text": text, "start_ms": None, "end_ms": None})
+                lines.append({"text": text, "start_ms": None, "end_ms": None, "words": []})
         if not lines:
             kind = "missing"
             message = "LRCLIB returned no usable plain lyrics for this recording."
