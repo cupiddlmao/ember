@@ -201,6 +201,22 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("/v1/playback/heartbeat", method="POST", body=body)[0], 429)
         self.assertEqual(self.request("/v1/health")[0], 200)
 
+    def test_the_revision_poll_keeps_its_own_rate_budget(self):
+        # Clients poll the revision token while the library is open. That
+        # tiny read must not spend the budget the owner spends on library
+        # reads, audio and uploads -- and the owner's traffic must not
+        # starve the poll either.
+        self.server.limiter = RateLimiter(2, window=60)
+        self.server.revision_limiter = RateLimiter(2, window=60)
+        self.assertEqual(self.request("/v1/library/revision")[0], 200)
+        # The owner's budget is untouched by the poll.
+        self.assertEqual(self.request("/v1/health")[0], 200)
+        self.assertEqual(self.request("/v1/health")[0], 200)
+        # ...and is now spent, while the poll still has its own allowance.
+        self.assertEqual(self.request("/v1/health")[0], 429)
+        self.assertEqual(self.request("/v1/library/revision")[0], 200)
+        self.assertEqual(self.request("/v1/library/revision")[0], 429)
+
     def test_forwarded_for_is_trusted_only_from_a_trusted_proxy(self):
         self.server.limiter = RateLimiter(1, window=60)
         headers = {"X-Forwarded-For": "203.0.113.7, 198.51.100.1"}

@@ -253,6 +253,20 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("connection file cannot be read", state["error"])
         self.assertEqual(connection.read_text(), "{broken")
 
+    def test_a_busy_server_does_not_tell_the_user_to_discard_a_save(self):
+        # A read that hits the rate limit is not a rejected save. Telling
+        # the user to discard their pending edit would lose work.
+        self.create()
+        original = client.request
+        def busy(server, key, method, suffix="", body=None):
+            if method == "GET":
+                raise client.Rejected(429)
+            return original(server, key, method, suffix, body)
+        with patch.object(client, "request", side_effect=busy):
+            state = self.call("refresh")
+        self.assertIn("busy", state["error"].lower())
+        self.assertNotIn("discard", state["error"].lower())
+
     def test_rejected_save_stays_pending_until_explicit_discard(self):
         detail = self.create()
         original = client.request

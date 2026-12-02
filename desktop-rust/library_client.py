@@ -823,6 +823,11 @@ def execute(command):
                 409: "Playlist changed on another device. Refresh, then use Discard pending save to reapply your edit.",
                 413: "This save is too large for the server. Discard the pending save before trying again.",
                 415: "The server rejected this save format. Discard the pending save before trying again.",
+                429: "The library server is busy right now. Try again in a moment.",
+                500: "The library server had a problem. Try again shortly.",
+                502: "The library server could not be reached. Try again shortly.",
+                503: "The library server is temporarily unavailable. Try again shortly.",
+                504: "The library server took too long to answer. Try again shortly.",
             }
             state["error"] = messages.get(error.status, "Library request rejected. Retry or discard the pending save.")
         except Exception:
