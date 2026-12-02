@@ -69,6 +69,25 @@ pub struct StoreMatchData {
     pub matches: Vec<StoreMatchRow>,
 }
 
+/// One file a person may take from the second source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreSourceHit {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub extension: String,
+    pub size: u64,
+    pub username: String,
+    pub filename: String,
+    pub free: bool,
+    pub queue: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoreSourceData {
+    pub hits: Vec<StoreSourceHit>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreReceipt {
     pub added: Vec<crate::library::LibraryTrack>,
@@ -222,6 +241,68 @@ fn library_row(row: &crate::library::LibraryTrack) -> bool {
         && row.artist.chars().count() <= MAX_TEXT
         && !row.artist.chars().any(char::is_control)
         && row.duration_ms <= MAX_DURATION_MS
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSourceHit {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    extension: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    free: bool,
+    #[serde(default)]
+    queue: u64,
+}
+
+#[derive(Deserialize)]
+struct RawSourceSearch {
+    #[serde(default)]
+    hits: Vec<RawSourceHit>,
+}
+
+impl StoreSourceData {
+    pub fn parse(value: serde_json::Value) -> Result<Self, ()> {
+        let raw: RawSourceSearch = serde_json::from_value(value).map_err(|_| ())?;
+        if raw.hits.len() > MAX_HITS {
+            return Err(());
+        }
+        let mut hits = Vec::with_capacity(raw.hits.len());
+        for hit in raw.hits {
+            if hit.id.is_empty()
+                || hit.id.len() > 4096
+                || hit.id.chars().any(char::is_control)
+                || hit.extension.len() > 12
+                || hit.size > 4 * 1024 * 1024 * 1024
+                || hit.queue > 1_000_000
+            {
+                return Err(());
+            }
+            hits.push(StoreSourceHit {
+                id: hit.id,
+                title: optional_text(&hit.title, MAX_TEXT)?,
+                artist: optional_text(&hit.artist, MAX_TEXT)?,
+                extension: hit.extension,
+                size: hit.size,
+                username: optional_text(&hit.username, MAX_TEXT)?,
+                filename: optional_text(&hit.filename, 4096)?,
+                free: hit.free,
+                queue: hit.queue,
+            });
+        }
+        Ok(Self { hits })
+    }
 }
 
 impl StoreSearchData {
@@ -395,6 +476,26 @@ mod tests {
         // the catalog named a foreign host.
         assert_eq!(data.hits[1].duration_ms, 0);
         assert!(data.hits[1].artwork_url.is_none());
+    }
+
+    #[test]
+    fn parses_second_source_hits() {
+        let data = StoreSourceData::parse(json!({"hits": [
+            {"id": "{\"u\":\"peer\",\"f\":\"Artist - Song.flac\",\"s\":123}",
+             "title": "Song", "artist": "Artist", "extension": "flac",
+             "size": 123, "username": "peer", "filename": "Artist - Song.flac",
+             "free": true, "queue": 0}
+        ]}))
+        .expect("valid source hits");
+        assert_eq!(data.hits.len(), 1);
+        assert_eq!(data.hits[0].title, "Song");
+        assert_eq!(data.hits[0].extension, "flac");
+        assert!(data.hits[0].free);
+        // An unknown shape fails closed instead of reaching the UI.
+        assert!(StoreSourceData::parse(json!({"hits": [
+            {"id": "", "title": "Song"}
+        ]}))
+        .is_err());
     }
 
     #[test]

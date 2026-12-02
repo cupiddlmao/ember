@@ -192,6 +192,17 @@ class CandidateTests(unittest.TestCase):
         self.assertTrue(name.endswith(".mp3"))
 
 
+def audio_bytes() -> bytes:
+    """One second of silence, as bytes."""
+    with tempfile.NamedTemporaryFile(suffix=".wav") as tmp:
+        with wave.open(tmp.name, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(44100)
+            handle.writeframes(b"\x00\x00" * 44100)
+        return Path(tmp.name).read_bytes()
+
+
 class FetchRecordingTests(unittest.TestCase):
     def setUp(self):
         self.daemon = FakeDaemonServer()
@@ -214,16 +225,6 @@ class FetchRecordingTests(unittest.TestCase):
         FakeDaemon.payloads = {}
         FakeDaemon.refused = set()
 
-    def audio_bytes(self) -> bytes:
-        """One second of silence, as bytes."""
-        path = self.root / "sample.wav"
-        with wave.open(str(path), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(44100)
-            handle.writeframes(b"\x00\x00" * 44100)
-        return path.read_bytes()
-
     def write_download(self, name: str, payload: bytes = None) -> Path:
         """A file the daemon has already written."""
         path = self.downloads / "peer"
@@ -236,7 +237,7 @@ class FetchRecordingTests(unittest.TestCase):
         return target
 
     def test_a_matching_file_is_brought_into_the_library(self):
-        payload = self.audio_bytes()
+        payload = audio_bytes()
         FakeDaemon.payloads = {"Secondhand Serenade - Fall For You.wav": payload}
         FakeDaemon.files = [
             {
@@ -269,7 +270,7 @@ class FetchRecordingTests(unittest.TestCase):
     def test_a_file_that_already_arrived_is_picked_up(self):
         # A peer queues a download, so the file can arrive after the
         # fetch that asked for it gave up. It is still the recording.
-        payload = self.audio_bytes()
+        payload = audio_bytes()
         FakeDaemon.payloads = {}
         written = self.write_download("Secondhand Serenade - Fall For You.wav", payload)
         FakeDaemon.files = []
@@ -293,7 +294,7 @@ class FetchRecordingTests(unittest.TestCase):
         # A shared file often disappears before it can be fetched. The
         # peer says so at once, so the next candidate is tried instead of
         # waiting out the whole deadline.
-        payload = self.audio_bytes()
+        payload = audio_bytes()
         first = "Secondhand Serenade - Fall For You.wav"
         second = "Secondhand Serenade - Fall For You (2).wav"
         FakeDaemon.payloads = {second: payload}
@@ -399,7 +400,7 @@ class FetchRecordingTests(unittest.TestCase):
         # The network reports no length, so the file itself is the proof.
         # A recording that is not the length that was asked for is not
         # the recording, however well its name matches.
-        payload = self.audio_bytes()
+        payload = audio_bytes()
         FakeDaemon.payloads = {"Secondhand Serenade - Fall For You.wav": payload}
         FakeDaemon.files = [
             {
@@ -456,6 +457,10 @@ class FetchRouteTests(unittest.TestCase):
             soulseek_api_key="probe-key",
             soulseek_downloads_dir=self.downloads,
         )
+        FakeDaemon.downloads_dir = self.downloads
+        FakeDaemon.payloads = {}
+        FakeDaemon.refused = set()
+        FakeDaemon.downloaded = []
         self.server = create_server(settings, address=("127.0.0.1", 0), local_library=self.catalog)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -501,6 +506,69 @@ class FetchRouteTests(unittest.TestCase):
         status, payload = self.request("/v1/local/fetch", {"title": "Only A Title"})
         self.assertEqual(status, 400)
         self.assertEqual(payload["error"]["code"], "invalid_track")
+
+    def test_the_second_source_can_be_searched(self):
+        FakeDaemon.files = [
+            {
+                "filename": "Secondhand Serenade - Fall For You.flac",
+                "size": 12345,
+                "extension": "flac",
+            }
+        ]
+        FakeDaemon.fail = False
+        status, payload = self.request(
+            "/v1/local/sources/search?q=Secondhand%20Serenade%20Fall%20For%20You",
+            None,
+            method="GET",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["source"], "soulseek")
+        self.assertEqual(len(payload["results"]), 1)
+        row = payload["results"][0]
+        self.assertEqual(row["title"], "Fall For You")
+        self.assertEqual(row["artist"], "Secondhand Serenade")
+        self.assertEqual(row["username"], "peer")
+        self.assertTrue(row["id"])
+        # The search asks the network; it does not fetch anything.
+        self.assertEqual(len(FakeDaemon.downloaded), 0)
+
+    def test_a_chosen_file_is_downloaded_from_the_second_source(self):
+        payload_bytes = audio_bytes()
+        FakeDaemon.payloads = {"Secondhand Serenade - Fall For You.wav": payload_bytes}
+        FakeDaemon.files = [
+            {
+                "filename": "Secondhand Serenade - Fall For You.wav",
+                "size": len(payload_bytes),
+                "extension": "wav",
+            }
+        ]
+        FakeDaemon.refused = set()
+        FakeDaemon.downloaded = []
+        FakeDaemon.fail = False
+        status, payload = self.request(
+            "/v1/local/sources/search?q=fall%20for%20you",
+            None,
+            method="GET",
+        )
+        self.assertEqual(status, 200)
+        identifier = payload["results"][0]["id"]
+        status, payload = self.request(
+            "/v1/local/sources/download", {"id": identifier}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["matched"])
+        self.assertEqual(payload["track"]["title"], "Fall For You")
+        self.assertTrue(FakeDaemon.downloaded)
+    def test_the_second_source_search_needs_the_bearer_key(self):
+        status, _ = self.request(
+            "/v1/local/sources/search?q=anything", None, token=None, method="GET"
+        )
+        self.assertEqual(status, 401)
+
+    def test_the_second_source_download_needs_a_result(self):
+        status, payload = self.request("/v1/local/sources/download", {})
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"]["code"], "invalid_body")
 
 
 if __name__ == "__main__":

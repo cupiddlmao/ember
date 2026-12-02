@@ -916,6 +916,59 @@ def second_source_fetch(title: str, artist: str) -> dict | None:
     return {"added": [track], "existing": [], "failed": []}
 
 
+def second_source_search(query: str) -> dict:
+    """Files the second source offers for a song.
+
+    The store's search field names a recording; the network answers with
+    what peers share. The server owns that source, so the desktop asks it.
+    """
+    from library_client import connection, request_json
+
+    server, key = connection()
+    _, payload = request_json(
+        server,
+        key,
+        "GET",
+        "/v1/local/sources/search?q=" + urllib.parse.quote(query, safe=""),
+        timeout=60,
+    )
+    rows = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("The second source returned invalid data.")
+    return {"hits": [row for row in rows if isinstance(row, dict)]}
+
+
+def second_source_download(identifier: str) -> dict:
+    """Fetch one file chosen from the second source into the library."""
+    from library_client import connection, request_json
+
+    server, key = connection()
+    _, payload = request_json(
+        server,
+        key,
+        "POST",
+        "/v1/local/sources/download",
+        {"id": identifier},
+        timeout=600,
+    )
+    if not isinstance(payload, dict):
+        raise ValueError("The second source returned invalid data.")
+    track = payload.get("track")
+    added, existing, failed = [], [], []
+    if payload.get("matched") and isinstance(track, dict):
+        (existing if payload.get("existing") else added).append(track)
+    elif not payload.get("matched"):
+        reason = payload.get("reason")
+        message = {
+            "refused": "The file was not shared.",
+            "not_downloaded": "The file did not arrive.",
+            "no_match": "The network could not provide that recording.",
+            "not_playable": "The file is not playable audio.",
+        }.get(reason, "The second source could not add that recording.")
+        failed.append({"item": "", "message": message})
+    return {"added": added, "existing": existing, "failed": failed}
+
+
 def store_action(command: object, real_stdout) -> None:
     """Search and download from the music store; stdout stays protocol-only."""
     if not isinstance(command, dict):
@@ -948,6 +1001,29 @@ def store_action(command: object, real_stdout) -> None:
         try:
             payload = store_fetch(command)
         except ValueError as error:
+            raise RequestError(str(error)) from None
+        emit(real_stdout, {"ok": True, "data": payload})
+        return
+    if operation == "source_search":
+        query = command.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise RequestError("Enter a song or artist.")
+        query = query.strip()
+        if len(query) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in query):
+            raise RequestError("Enter a song or artist (200 characters max).")
+        try:
+            payload = second_source_search(query)
+        except Exception as error:
+            raise RequestError(str(error)) from None
+        emit(real_stdout, {"ok": True, "data": payload})
+        return
+    if operation == "source_download":
+        identifier = command.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            raise RequestError("Choose a file from the second source.")
+        try:
+            payload = second_source_download(identifier)
+        except Exception as error:
             raise RequestError(str(error)) from None
         emit(real_stdout, {"ok": True, "data": payload})
         return

@@ -87,6 +87,8 @@ pub enum JobKind {
     StoreDownload,
     StoreMatch,
     StoreFetch,
+    StoreSourceSearch,
+    StoreSourceDownload,
 }
 
 #[derive(Debug)]
@@ -106,6 +108,8 @@ pub enum BridgePayload {
     StoreDownload(crate::store::StoreReceipt),
     StoreMatch(crate::store::StoreMatchData),
     StoreFetch(crate::store::StoreFetchData),
+    StoreSourceSearch(crate::store::StoreSourceData),
+    StoreSourceDownload(crate::store::StoreReceipt),
 }
 
 #[derive(Debug)]
@@ -685,6 +689,8 @@ impl Worker {
             JobKind::StoreDownload => "ember-bridge-store-download",
             JobKind::StoreMatch => "ember-bridge-store-match",
             JobKind::StoreFetch => "ember-bridge-store-fetch",
+            JobKind::StoreSourceSearch => "ember-bridge-store-source-search",
+            JobKind::StoreSourceDownload => "ember-bridge-store-source-download",
         };
         thread::Builder::new()
             .name(name.to_owned())
@@ -756,7 +762,10 @@ fn worker_loop(
                     } else if kind == JobKind::CsvImport {
                         // A large import uploads and verifies against the tailnet.
                         Duration::from_secs(300)
-                    } else if matches!(kind, JobKind::StoreDownload | JobKind::StoreFetch) {
+                    } else if matches!(
+                        kind,
+                        JobKind::StoreDownload | JobKind::StoreFetch | JobKind::StoreSourceDownload
+                    ) {
                         // One downloaded recording: streamrip runs, then the
                         // file uploads to the shared library.
                         Duration::from_secs(600)
@@ -862,6 +871,26 @@ fn worker_loop(
                     .map_err(|_| BridgeError::invalid_response())
                     .map(BridgePayload::StoreDownload)
                 }),
+                JobKind::StoreSourceSearch => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    crate::store::StoreSourceData::parse(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())
+                    .map(BridgePayload::StoreSourceSearch)
+                }),
+                JobKind::StoreSourceDownload => parse_envelope(&bytes).and_then(|envelope| {
+                    if !envelope.ok {
+                        return Err(decode_error(envelope.error));
+                    }
+                    crate::store::StoreReceipt::parse(
+                        envelope.data.ok_or_else(BridgeError::invalid_response)?,
+                    )
+                    .map_err(|_| BridgeError::invalid_response())
+                    .map(BridgePayload::StoreSourceDownload)
+                }),
                 JobKind::StoreMatch => parse_envelope(&bytes).and_then(|envelope| {
                     if !envelope.ok {
                         return Err(decode_error(envelope.error));
@@ -905,6 +934,8 @@ pub struct BridgeService {
     store_download: WorkerControl,
     store_match: WorkerControl,
     store_fetch: WorkerControl,
+    store_source_search: WorkerControl,
+    store_source_download: WorkerControl,
     shutdown: Arc<AtomicBool>,
     next_sequence: AtomicU64,
 }
@@ -1034,6 +1065,47 @@ impl BridgeService {
         };
         // Store search and download run apart from everything else: a long
         // download must never cancel the search the user just typed.
+        let store_source_search = match Worker::spawn(
+            config.clone(),
+            JobKind::StoreSourceSearch,
+            tx.clone(),
+            Arc::clone(&shutdown),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                lastfm.cancel();
+                csv_import.cancel();
+                return Err(error);
+            }
+        };
+        let store_source_download = match Worker::spawn(
+            config.clone(),
+            JobKind::StoreSourceDownload,
+            tx.clone(),
+            Arc::clone(&shutdown),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                shutdown.store(true, Ordering::SeqCst);
+                search.cancel();
+                resolve.cancel();
+                lyrics.cancel();
+                cache.cancel();
+                library.cancel();
+                recommendations.cancel();
+                lastfm.cancel();
+                csv_import.cancel();
+                store_source_search.cancel();
+                return Err(error);
+            }
+        };
         let store_search = match Worker::spawn(
             config.clone(),
             JobKind::StoreSearch,
@@ -1051,6 +1123,8 @@ impl BridgeService {
                 recommendations.cancel();
                 lastfm.cancel();
                 csv_import.cancel();
+                store_source_search.cancel();
+                store_source_download.cancel();
                 return Err(error);
             }
         };
@@ -1072,6 +1146,8 @@ impl BridgeService {
                 lastfm.cancel();
                 csv_import.cancel();
                 store_search.cancel();
+                store_source_search.cancel();
+                store_source_download.cancel();
                 return Err(error);
             }
         };
@@ -1089,6 +1165,8 @@ impl BridgeService {
                 csv_import.cancel();
                 store_search.cancel();
                 store_download.cancel();
+                store_source_search.cancel();
+                store_source_download.cancel();
                 return Err(error);
             }
         };
@@ -1107,6 +1185,8 @@ impl BridgeService {
                 store_search.cancel();
                 store_download.cancel();
                 store_match.cancel();
+                store_source_search.cancel();
+                store_source_download.cancel();
                 return Err(error);
             }
         };
@@ -1123,6 +1203,8 @@ impl BridgeService {
             store_download,
             store_match,
             store_fetch,
+            store_source_search,
+            store_source_download,
             shutdown,
             next_sequence: AtomicU64::new(0),
         })
@@ -1261,6 +1343,36 @@ impl BridgeService {
         Ok(seq)
     }
 
+    /// Ask the second source for files matching a song.
+    pub fn submit_store_source_search(&self, query: &str) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.store_source_search.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Store(
+                serde_json::json!({"op": "source_search", "query": query}),
+            ),
+        });
+        Ok(seq)
+    }
+
+    /// Fetch one file chosen from the second source into the library.
+    pub fn submit_store_source_download(&self, id: &str) -> Result<u64, BridgeError> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(BridgeError::cancelled());
+        }
+        let seq = self.next();
+        self.store_source_download.submit(QueuedJob {
+            seq,
+            request: QueuedRequest::Store(
+                serde_json::json!({"op": "source_download", "id": id}),
+            ),
+        });
+        Ok(seq)
+    }
+
     /// Find the catalog's best guess for each missing playlist row.
     pub fn submit_store_match(&self, items: Value) -> Result<u64, BridgeError> {
         if self.shutdown.load(Ordering::SeqCst) {
@@ -1337,6 +1449,8 @@ impl BridgeService {
         self.store_search.cancel();
         self.store_download.cancel();
         self.store_match.cancel();
+        self.store_source_search.cancel();
+        self.store_source_download.cancel();
     }
 
     fn next(&self) -> u64 {

@@ -1879,6 +1879,36 @@ impl AppUi {
                 }
                 self.store_run_next();
             }
+            JobKind::StoreSourceSearch => {
+                let result = match job.result {
+                    Ok(BridgePayload::StoreSourceSearch(data)) => Ok(data),
+                    Err(error) => Err(error.message().to_owned()),
+                    Ok(_) => Err("The network search did not return a result.".to_owned()),
+                };
+                crate::library::LibraryPane::store_source_search_result(&self.library, result);
+            }
+            JobKind::StoreSourceDownload => {
+                let result = match job.result {
+                    Ok(BridgePayload::StoreSourceDownload(receipt)) => receipt,
+                    Err(error) => crate::store::StoreReceipt {
+                        added: Vec::new(),
+                        existing: Vec::new(),
+                        failed: vec![crate::store::StoreFailure {
+                            item: String::new(),
+                            message: error.message().to_owned(),
+                        }],
+                    },
+                    Ok(_) => crate::store::StoreReceipt {
+                        added: Vec::new(),
+                        existing: Vec::new(),
+                        failed: vec![crate::store::StoreFailure {
+                            item: String::new(),
+                            message: "The network download did not return a result.".to_owned(),
+                        }],
+                    },
+                };
+                crate::library::LibraryPane::store_download_result(&self.library, result);
+            }
             JobKind::StoreFetch => {
                 let intent = self.store_fetch_queue.finish();
                 let result = match job.result {
@@ -5093,6 +5123,53 @@ fn install_callbacks(
                                     &ui.library,
                                     Err("Music bridge unavailable.".into()),
                                 ),
+                            }
+                        }
+                        Some("source_search") => {
+                            let query = command
+                                .get("query")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            match ui
+                                .bridge
+                                .as_ref()
+                                .map(|bridge| bridge.submit_store_source_search(&query))
+                            {
+                                Some(Ok(_)) => {}
+                                _ => crate::library::LibraryPane::store_source_search_result(
+                                    &ui.library,
+                                    Err("Music bridge unavailable.".into()),
+                                ),
+                            }
+                        }
+                        Some("source_download") => {
+                            let id = command
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            let failure = match ui
+                                .bridge
+                                .as_ref()
+                                .map(|bridge| bridge.submit_store_source_download(&id))
+                            {
+                                Some(Ok(_)) => None,
+                                Some(Err(error)) => Some(error.message().to_owned()),
+                                None => Some("Music bridge unavailable.".to_owned()),
+                            };
+                            if let Some(message) = failure {
+                                crate::library::LibraryPane::store_download_result(
+                                    &ui.library,
+                                    crate::store::StoreReceipt {
+                                        added: Vec::new(),
+                                        existing: Vec::new(),
+                                        failed: vec![crate::store::StoreFailure {
+                                            item: String::new(),
+                                            message,
+                                        }],
+                                    },
+                                );
                             }
                         }
                         Some("download") => {
