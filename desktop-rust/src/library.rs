@@ -4,7 +4,7 @@ use gtk4::{gdk, glib, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::mpsc,
@@ -487,12 +487,24 @@ struct ImportDialogState {
     paths: Rc<RefCell<Option<String>>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StoreMode {
+    Catalog,
+    Source,
+}
+
 struct StoreDialogState {
     status: glib::WeakRef<gtk4::Label>,
     rows: glib::WeakRef<gtk4::Box>,
     download: glib::WeakRef<gtk4::Button>,
     /// The catalog hits behind the check marks in the rows list.
     hits: Rc<RefCell<Vec<(crate::store::StoreHit, bool)>>>,
+    /// The second source's answers, when the network was searched.
+    source_hits: Rc<RefCell<Vec<(crate::store::StoreSourceHit, bool)>>>,
+    /// The check buttons for those answers, so only one stays chosen.
+    source_checks: Rc<RefCell<Vec<glib::WeakRef<gtk4::CheckButton>>>>,
+    /// Which kind of answer the rows hold.
+    mode: Cell<StoreMode>,
     /// The last download summary, kept through a library refresh.
     message: RefCell<String>,
 }
@@ -2997,10 +3009,16 @@ impl LibraryPane {
         let search = button("Search");
         search.add_css_class("accent");
         search.add_css_class("library-play");
+        let source_search = button("Search network");
+        source_search.add_css_class("library-secondary");
+        source_search.set_tooltip_text(Some(
+            "Ask the second source (Soulseek) for this recording",
+        ));
         let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         entry.set_hexpand(true);
         search_row.append(&entry);
         search_row.append(&search);
+        search_row.append(&source_search);
         search_row.set_visible(!filling);
         content.append(&search_row);
 
@@ -3049,6 +3067,9 @@ impl LibraryPane {
             rows: rows.downgrade(),
             download: download.downgrade(),
             hits: Rc::new(RefCell::new(Vec::new())),
+            source_hits: Rc::new(RefCell::new(Vec::new())),
+            source_checks: Rc::new(RefCell::new(Vec::new())),
+            mode: Cell::new(StoreMode::Catalog),
             message: RefCell::new(String::new()),
         });
 
@@ -3057,6 +3078,14 @@ impl LibraryPane {
         search.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
                 Self::store_search(&p, &entry_search);
+            }
+        });
+
+        let weak = Rc::downgrade(pane);
+        let entry_source_search = entry.clone();
+        source_search.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                Self::store_source_search(&p, &entry_source_search);
             }
         });
         let weak = Rc::downgrade(pane);
@@ -3103,12 +3132,152 @@ impl LibraryPane {
         if query.is_empty() {
             return;
         }
-        if let Some(dialog) = pane.borrow().store_dialog.clone()
-            && let Some(status) = dialog.status.upgrade()
-        {
-            status.set_text("Searching the music catalog…");
+        if let Some(dialog) = pane.borrow().store_dialog.clone() {
+            dialog.mode.set(StoreMode::Catalog);
+            if let Some(status) = dialog.status.upgrade() {
+                status.set_text("Searching the music catalog…");
+            }
         }
         Self::store_command(pane, json!({"op": "search", "query": query}));
+    }
+
+    fn store_source_search(pane: &Rc<RefCell<Self>>, entry: &gtk4::Entry) {
+        let query = entry.text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(dialog) = pane.borrow().store_dialog.clone() {
+            dialog.mode.set(StoreMode::Source);
+            if let Some(status) = dialog.status.upgrade() {
+                status.set_text("Searching the network for that recording…");
+            }
+        }
+        Self::store_command(pane, json!({"op": "source_search", "query": query}));
+    }
+
+    /// Renders the second source's answers as checkable files.
+    pub fn store_source_search_result(
+        pane: &Rc<RefCell<Self>>,
+        result: Result<crate::store::StoreSourceData, String>,
+    ) {
+        let Some(dialog) = pane.borrow().store_dialog.clone() else {
+            return;
+        };
+        dialog.mode.set(StoreMode::Source);
+        if let Some(rows) = dialog.rows.upgrade() {
+            clear(&rows);
+        }
+        let hits = match result {
+            Ok(data) => data.hits,
+            Err(message) => {
+                *dialog.source_hits.borrow_mut() = Vec::new();
+                dialog.source_checks.borrow_mut().clear();
+                if let Some(status) = dialog.status.upgrade() {
+                    status.set_text(&message);
+                }
+                if let Some(download) = dialog.download.upgrade() {
+                    download.set_sensitive(false);
+                }
+                return;
+            }
+        };
+        *dialog.source_hits.borrow_mut() =
+            hits.iter().cloned().map(|hit| (hit, false)).collect();
+        dialog.source_checks.borrow_mut().clear();
+        if let Some(rows) = dialog.rows.upgrade() {
+            for (index, hit) in hits.iter().enumerate() {
+                rows.append(&Self::source_hit_row(&dialog, hit, index));
+            }
+        }
+        if let Some(status) = dialog.status.upgrade() {
+            status.set_text(&if hits.is_empty() {
+                "The network had no files for that search.".to_owned()
+            } else {
+                format!(
+                    "{} file(s) from the network. Pick one to add.",
+                    hits.len()
+                )
+            });
+        }
+        *dialog.message.borrow_mut() = String::new();
+    }
+
+    /// One checkable file from the second source.
+    fn source_hit_row(
+        dialog: &Rc<StoreDialogState>,
+        hit: &crate::store::StoreSourceHit,
+        hit_index: usize,
+    ) -> gtk4::Box {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.add_css_class("library-row");
+        let check = gtk4::CheckButton::new();
+        row.append(&check);
+        dialog.source_checks.borrow_mut().push(check.downgrade());
+        let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let title = if hit.title.is_empty() {
+            hit.filename.clone()
+        } else if hit.artist.is_empty() {
+            hit.title.clone()
+        } else {
+            format!("{} — {}", hit.artist, hit.title)
+        };
+        let title = label(&title, "dialog-copy");
+        ellipsized(&title, 52);
+        text.append(&title);
+        let mut detail = hit.extension.to_uppercase();
+        if hit.size > 0 {
+            detail.push_str(&format!(" • {:.1} MB", hit.size as f64 / 1_048_576.0));
+        }
+        if !hit.username.is_empty() {
+            detail.push_str(&format!(" • {}", hit.username));
+        }
+        if !hit.free {
+            detail.push_str(" • queued");
+        }
+        let sub = label(&detail, "dialog-copy");
+        ellipsized(&sub, 52);
+        text.append(&sub);
+        row.append(&text);
+        let dialog_ref = Rc::clone(dialog);
+        let download_ref = dialog.download.clone();
+        let check_buttons = Rc::clone(&dialog.source_checks);
+        check.connect_toggled(move |button| {
+            let any = {
+                let mut hits = dialog_ref.source_hits.borrow_mut();
+                if let Some(entry) = hits.get_mut(hit_index) {
+                    entry.1 = button.is_active();
+                }
+                // One file at a time: choosing another replaces the
+                // earlier mark, so the user knows what will be fetched.
+                if button.is_active() {
+                    for (index, entry) in hits.iter_mut().enumerate() {
+                        if index != hit_index {
+                            entry.1 = false;
+                        }
+                    }
+                }
+                hits.iter().any(|(_, chosen)| *chosen)
+            };
+            if button.is_active() {
+                // Collect first: changing another check button runs its
+                // own toggle handler, which reads this same list.
+                let others: Vec<gtk4::CheckButton> = check_buttons
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != hit_index)
+                    .filter_map(|(_, other)| other.upgrade())
+                    .collect();
+                for other in others {
+                    other.set_active(false);
+                }
+            }
+            if let Some(download) = download_ref.upgrade() {
+                download.set_sensitive(any);
+            }
+        });
+        row
     }
 
     /// Renders catalog hits as checkable rows; an error becomes the status.
@@ -3119,6 +3288,7 @@ impl LibraryPane {
         let Some(dialog) = pane.borrow().store_dialog.clone() else {
             return;
         };
+        dialog.mode.set(StoreMode::Catalog);
         if let Some(rows) = dialog.rows.upgrade() {
             clear(&rows);
         }
@@ -3221,6 +3391,7 @@ impl LibraryPane {
         let Some(dialog) = pane.borrow().store_dialog.clone() else {
             return;
         };
+        dialog.mode.set(StoreMode::Catalog);
         if let Some(rows) = dialog.rows.upgrade() {
             clear(&rows);
         }
@@ -3281,6 +3452,28 @@ impl LibraryPane {
     }
 
     fn store_submit_download(pane: &Rc<RefCell<Self>>, dialog: &Rc<StoreDialogState>) {
+        if dialog.mode.get() == StoreMode::Source {
+            let chosen: Vec<String> = dialog
+                .source_hits
+                .borrow()
+                .iter()
+                .filter(|(_, chosen)| *chosen)
+                .map(|(hit, _)| hit.id.clone())
+                .collect();
+            if chosen.is_empty() {
+                return;
+            }
+            *dialog.message.borrow_mut() = String::new();
+            if let Some(status) = dialog.status.upgrade() {
+                status.set_text("Fetching the file from the network…");
+            }
+            if let Some(download) = dialog.download.upgrade() {
+                download.set_sensitive(false);
+            }
+            // One file at a time: each is a separate transfer from a peer.
+            Self::store_command(pane, json!({"op": "source_download", "id": chosen[0]}));
+            return;
+        }
         let items: Vec<Value> = dialog
             .hits
             .borrow()
@@ -3357,7 +3550,14 @@ impl LibraryPane {
         Self::request(pane, json!({"operation": "refresh"}));
         if let Some(dialog) = pane.borrow().store_dialog.clone() {
             *dialog.message.borrow_mut() = message.clone();
-            let any = dialog.hits.borrow().iter().any(|(_, chosen)| *chosen);
+            let any = match dialog.mode.get() {
+                StoreMode::Catalog => dialog.hits.borrow().iter().any(|(_, chosen)| *chosen),
+                StoreMode::Source => dialog
+                    .source_hits
+                    .borrow()
+                    .iter()
+                    .any(|(_, chosen)| *chosen),
+            };
             if let Some(download) = dialog.download.upgrade() {
                 download.set_sensitive(any);
             }

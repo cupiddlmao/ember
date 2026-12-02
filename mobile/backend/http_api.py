@@ -28,7 +28,12 @@ from .library_catalog import (
 from .cover_image import MAX_COVER_BYTES as MAX_COVER_BYTES
 from .cover_image import normalize as normalize_cover
 from .replaygain import SIDECAR_NAME, measure_row
-from .soulseek_service import SoulseekError, fetch_recording
+from .soulseek_service import (
+    SoulseekError,
+    download_source,
+    fetch_recording,
+    search_source,
+)
 from .config import Settings
 from .lastfm_service import LastFM
 from .library_store import LibraryError, LibraryStore
@@ -69,6 +74,11 @@ LOCAL_REFRESH_ROUTE = re.compile(r"^/v1/local/refresh$", re.ASCII)
 LOCAL_IMPORT_ROUTE = re.compile(r"^/v1/local/import$", re.ASCII)
 # Ask the second source for a recording the library does not hold.
 LOCAL_FETCH_ROUTE = re.compile(r"^/v1/local/fetch$", re.ASCII)
+# The second source's own search and a chosen one of its files.
+LOCAL_SOURCES_ROUTE = re.compile(r"^/v1/local/sources/search$", re.ASCII)
+LOCAL_SOURCE_DOWNLOAD_ROUTE = re.compile(
+    r"^/v1/local/sources/download$", re.ASCII
+)
 # One uploaded recording. FLACs stay well under this; the cap bounds the
 # disk before the first byte is written.
 MAX_IMPORT_BYTES = 256 * 1024 * 1024
@@ -501,6 +511,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         local_fetch = LOCAL_FETCH_ROUTE.fullmatch(route_path)
         if local_fetch:
             return self._local_fetch()
+        local_sources = LOCAL_SOURCES_ROUTE.fullmatch(route_path)
+        if local_sources:
+            return self._local_source_search(parsed)
+        local_source_download = LOCAL_SOURCE_DOWNLOAD_ROUTE.fullmatch(route_path)
+        if local_source_download:
+            return self._local_source_download()
         if self.command not in ("GET", "HEAD"):
             self._send_error(405, "method_not_allowed", "Only GET is supported for this route.", {"Allow": "GET"})
             return 405
@@ -1232,6 +1248,111 @@ class ApiHandler(BaseHTTPRequestHandler):
             temp.unlink(missing_ok=True)
             self._send_error(500, "import_failed", "The upload could not be stored.")
             return 500
+
+    def _second_source_settings(self) -> bool:
+        """Answer with a message when no second source is configured."""
+        settings = self.server.settings
+        if settings.soulseek_url and settings.soulseek_api_key:
+            return True
+        self._send_error(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            "No second source is configured on this server.",
+        )
+        return False
+
+    def _local_source_search(self, parsed) -> int:
+        """Search the second source for files to choose from."""
+        if self.command != "GET":
+            self._send_error(405, "method_not_allowed", "Use GET.", {"Allow": "GET"})
+            return 405
+        if not self._second_source_settings():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        if len(parsed.query) > MAX_RAW_QUERY_CHARS:
+            self._send_error(400, "invalid_query", "The search query is too long.")
+            return 400
+        values = parse_qs(parsed.query, keep_blank_values=True)
+        query = (values.get("q") or [""])[0].strip()
+        if (
+            not query
+            or len(query) > MAX_QUERY_CHARS
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in query)
+        ):
+            self._send_error(400, "invalid_query", "Enter a song or an artist.")
+            return 400
+        if not self._begin_job():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        try:
+            rows = search_source(query, self.server.settings)
+        except SoulseekError as error:
+            self._send_error(HTTPStatus.BAD_GATEWAY, "source_failed", str(error))
+            return HTTPStatus.BAD_GATEWAY
+        except Exception:
+            logger.exception("The second source search failed")
+            self._send_error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "source_failed",
+                "The second source could not be searched.",
+            )
+            return HTTPStatus.INTERNAL_SERVER_ERROR
+        finally:
+            self.server.jobs.release()
+        self._send_json(HTTPStatus.OK, {"source": "soulseek", "results": rows})
+        return HTTPStatus.OK
+
+    def _local_source_download(self) -> int:
+        """Fetch one file a person chose from the second source."""
+        catalog = self.server.local
+        if catalog is None:
+            self._send_error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "library_unavailable",
+                "The local music library is not configured on this server.",
+            )
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        if not self._second_source_settings():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        try:
+            body = self._library_body()
+        except LibraryError as error:
+            self._send_error(error.status, error.code, str(error))
+            return error.status
+        if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+            self._send_error(400, "invalid_body", "A search result is required.")
+            return 400
+        identifier = body["id"]
+        if len(identifier) > 4096:
+            self._send_error(400, "invalid_body", "That search result is too large.")
+            return 400
+        if not self._begin_job():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        try:
+            result = download_source(identifier, self.server.settings, catalog)
+        except SoulseekError as error:
+            self._send_error(HTTPStatus.BAD_GATEWAY, "source_failed", str(error))
+            return HTTPStatus.BAD_GATEWAY
+        except Exception:
+            logger.exception("The second source could not deliver a recording")
+            self._send_error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "source_failed",
+                "The second source could not deliver that recording.",
+            )
+            return HTTPStatus.INTERNAL_SERVER_ERROR
+        finally:
+            self.server.jobs.release()
+        entry = result.get("entry")
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "matched": bool(result.get("matched")),
+                "reason": result.get("reason", ""),
+                "source": "soulseek",
+                "existing": not bool(result.get("created")),
+                "track": track_row(entry, self._request_base()) if entry is not None else None,
+            },
+        )
+        return HTTPStatus.OK
 
     def _local_fetch(self) -> int:
         """Find one missing recording on the second source and import it."""

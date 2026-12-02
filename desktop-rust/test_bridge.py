@@ -416,6 +416,9 @@ class StoreStubServer:
                     self._json({"data": stub.search_rows})
                 elif path == "/search/album":
                     self._json({"data": stub.album_rows})
+                elif path == "/v1/local/sources/search":
+                    stub.source_searches.append(self.path)
+                    self._json({"source": "soulseek", "results": stub.source_hits})
                 else:
                     self.send_error(404)
 
@@ -444,6 +447,9 @@ class StoreStubServer:
                 elif split.path == "/v1/local/fetch":
                     stub.fetches.append(json.loads(body or b"{}"))
                     self._json(stub.fetch_reply)
+                elif split.path == "/v1/local/sources/download":
+                    stub.source_downloads.append(json.loads(body or b"{}"))
+                    self._json(stub.source_download_reply)
                 else:
                     self.send_error(404)
 
@@ -453,6 +459,16 @@ class StoreStubServer:
         self.existing = False
         self.fetches = []
         self.fetch_reply = {"matched": False, "reason": "no_match", "track": None}
+        self.source_searches = []
+        self.source_hits = []
+        self.source_downloads = []
+        self.source_download_reply = {
+            "matched": False,
+            "reason": "no_match",
+            "source": "soulseek",
+            "existing": False,
+            "track": None,
+        }
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -802,6 +818,75 @@ class StoreBridgeTests(unittest.TestCase):
             {"op": "fetch", "title": None, "artist": "Band"},
             {"op": "fetch", "title": "Song", "artist": ""},
             {"op": "fetch", "title": "bad\x01title", "artist": "Band"},
+        ):
+            with self.subTest(command=command):
+                with self.assertRaises(RequestError):
+                    store_action(command, io.StringIO())
+
+    def test_source_search_uses_the_second_source(self):
+        self.stub.source_hits = [
+            {
+                "id": "{\"u\":\"peer\",\"f\":\"Secondhand Serenade - Fall For You.flac\",\"s\":123}",
+                "title": "Fall For You",
+                "artist": "Secondhand Serenade",
+                "extension": "flac",
+                "size": 123,
+                "username": "peer",
+                "filename": "Secondhand Serenade - Fall For You.flac",
+                "free": True,
+                "queue": 0,
+            }
+        ]
+        envelope = self.run_action({"op": "source_search", "query": "fall for you"})
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(len(envelope["data"]["hits"]), 1)
+        self.assertIn("q=fall%20for%20you", self.stub.source_searches[0])
+
+    def test_source_download_adds_the_chosen_file(self):
+        self.stub.source_download_reply = {
+            "matched": True,
+            "reason": "",
+            "source": "soulseek",
+            "existing": False,
+            "track": {
+                "id": "0123456789abcdef",
+                "title": "Fall For You",
+                "artist": "Secondhand Serenade",
+                "album": "",
+                "durationMs": 184000,
+                "artworkUrl": "",
+            },
+        }
+        envelope = self.run_action(
+            {"op": "source_download", "id": "{\"u\":\"peer\",\"f\":\"x\",\"s\":1}"}
+        )
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(envelope["data"]["added"][0]["title"], "Fall For You")
+        self.assertEqual(
+            self.stub.source_downloads,
+            [{"id": "{\"u\":\"peer\",\"f\":\"x\",\"s\":1}"}],
+        )
+
+    def test_source_download_reports_a_failed_fetch(self):
+        self.stub.source_download_reply = {
+            "matched": False,
+            "reason": "refused",
+            "source": "soulseek",
+            "existing": False,
+            "track": None,
+        }
+        envelope = self.run_action(
+            {"op": "source_download", "id": "{\"u\":\"peer\",\"f\":\"x\",\"s\":1}"}
+        )
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(envelope["data"]["failed"][0]["message"], "The file was not shared.")
+
+    def test_source_ops_validate_their_input(self):
+        for command in (
+            {"op": "source_search", "query": ""},
+            {"op": "source_search", "query": "bad\x01query"},
+            {"op": "source_download", "id": ""},
+            {"op": "source_download", "id": None},
         ):
             with self.subTest(command=command):
                 with self.assertRaises(RequestError):
