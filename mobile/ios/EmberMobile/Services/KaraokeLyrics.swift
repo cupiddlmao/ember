@@ -14,6 +14,16 @@ struct KaraokeWord: Equatable {
     let end: Double
 
     var duration: Double { max(0, end - start) }
+
+    /// How far the word has sunk into the sung pink, 0..1. The word starts
+    /// settling the moment the fill leaves it, so moving on to the next word
+    /// is a fade and not a jump. A zero window settles at once, which is what
+    /// reduced motion asks for.
+    func settle(at time: Double, duration: Double) -> Double {
+        guard time > end else { return 0 }
+        guard duration > 0 else { return 1 }
+        return min(1, (time - end) / duration)
+    }
 }
 
 /// A synchronized line broken into the pieces a karaoke fill paints.
@@ -30,6 +40,10 @@ struct KaraokeLine: Equatable {
     let end: Double
     let words: [KaraokeWord]
     let hasWordTiming: Bool
+
+    /// How long a word takes to sink into the sung pink once the fill has
+    /// left it. The desktop lyrics use the same window.
+    static let settleDuration: Double = 0.4
 
     /// Where the fill is at `time`: the index of the word being sung and how
     /// far across it the fill has travelled. Before the line the index is nil
