@@ -486,6 +486,7 @@ pub struct LibraryPane {
     home_count: gtk4::Label,
     songs: gtk4::Box,
     recommendations: gtk4::Box,
+    recommendations_for: Option<String>,
     recommendations_pending: Option<String>,
     add: gtk4::Button,
     retry: gtk4::Button,
@@ -1652,6 +1653,7 @@ impl LibraryPane {
             home_count,
             songs,
             recommendations,
+            recommendations_for: None,
             recommendations_pending: None,
             add: add.clone(),
             retry: retry.clone(),
@@ -1775,8 +1777,11 @@ impl LibraryPane {
     }
 
     pub fn load(pane: &Rc<RefCell<Self>>, id: &str) {
-        if let Ok(p) = pane.try_borrow_mut() {
+        if let Ok(mut p) = pane.try_borrow_mut() {
             p.scroll.vadjustment().set_value(0.0);
+            // An explicit open asks for fresh suggestions, even when the same
+            // playlist is already on screen.
+            p.recommendations_for = None;
         }
         Self::request(pane, json!({"operation":"load","id":id}));
     }
@@ -1983,6 +1988,37 @@ impl LibraryPane {
         p.render_recommendations(pane, &detail, editable);
     }
 
+    /// Forget the current suggestions so the next library reply refetches
+    /// them: a fetch-on-demand download changes what the section should show.
+    pub fn invalidate_recommendations(pane: &Rc<RefCell<Self>>) {
+        if let Ok(mut p) = pane.try_borrow_mut() {
+            p.recommendations_for = None;
+        }
+    }
+
+    /// Fetch suggestions for the open playlist once, when it is opened.
+    ///
+    /// Called after a library reply is applied, never from the click path, so
+    /// opening a playlist costs one fast load and the suggestions arrive on
+    /// their own worker afterwards.
+    pub fn ensure_recommendations(pane: &Rc<RefCell<Self>>) {
+        let fetch = {
+            let Ok(p) = pane.try_borrow() else {
+                return;
+            };
+            let Some(detail) = p.state.detail.as_ref() else {
+                return;
+            };
+            if !p.state.online {
+                return;
+            }
+            p.recommendations_for.as_deref() != Some(detail.id.as_str())
+        };
+        if fetch {
+            Self::fetch_recommendations(pane);
+        }
+    }
+
     /// Ask for suggestions without touching `busy` or the pending command.
     ///
     /// This is a second bridge call on its own worker: the pane's request gate
@@ -2005,8 +2041,10 @@ impl LibraryPane {
             return false;
         };
         p.recommendations_pending = Some(id.clone());
+        p.recommendations_for = Some(id.clone());
         if p.tx.send(Action::Recommendations(id)).is_err() {
             p.recommendations_pending = None;
+            p.recommendations_for = None;
             return false;
         }
         true
@@ -2017,6 +2055,7 @@ impl LibraryPane {
             let mut p = pane.borrow_mut();
             p.state = LibraryState::default();
             p.cover_art.clear();
+            p.recommendations_for = None;
             p.recommendations_pending = None;
         }
         Self::render(pane);
@@ -2031,6 +2070,7 @@ impl LibraryPane {
         self.retry.set_visible(self.state.pending);
         self.discard.set_visible(self.state.pending);
         if self.state.detail.is_none() {
+            self.recommendations_for = None;
             self.recommendations_pending = None;
         }
         self.status.set_text(if !self.state.error.is_empty() {
@@ -4550,6 +4590,45 @@ mod tests {
             .unwrap();
         assert_eq!(refresh.label().as_deref(), Some("Refresh"));
         assert_eq!(refresh.parent().unwrap(), header);
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn opening_a_playlist_requests_recommendations_once() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        // A library reply carries no suggestions. Without a fetch the section
+        // stays hidden, taking its only Refresh button with it.
+        LibraryPane::apply(&pane, Ok(state()));
+        LibraryPane::ensure_recommendations(&pane);
+        let Action::Recommendations(id) = rx.try_recv().unwrap() else {
+            panic!("opening a playlist must request suggestions");
+        };
+        assert_eq!(id, state().detail.unwrap().id);
+        // Focus refreshes and polls must not refetch the same playlist.
+        LibraryPane::apply(&pane, Ok(state()));
+        LibraryPane::ensure_recommendations(&pane);
+        assert!(rx.try_recv().is_err(), "a poll must not refetch suggestions");
+        // A downloaded recording changes what should be suggested.
+        LibraryPane::invalidate_recommendations(&pane);
+        LibraryPane::ensure_recommendations(&pane);
+        assert!(
+            rx.try_recv().is_ok(),
+            "a new recording must refresh suggestions"
+        );
         parent.close();
     }
 
