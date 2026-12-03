@@ -486,7 +486,6 @@ pub struct LibraryPane {
     home_count: gtk4::Label,
     songs: gtk4::Box,
     recommendations: gtk4::Box,
-    recommendations_for: Option<String>,
     recommendations_pending: Option<String>,
     add: gtk4::Button,
     retry: gtk4::Button,
@@ -1369,12 +1368,14 @@ fn recommendation_row(
         track.title, track.artist
     ))]);
     let weak = Rc::downgrade(pane);
+    let added = track.clone();
     if remote {
         let command = fetch_command(track, Some(&detail.id));
         add.connect_clicked(move |button| {
             button.set_sensitive(false);
             if let Some(pane) = weak.upgrade() {
                 LibraryPane::store_command(&pane, command.clone());
+                LibraryPane::drop_recommendation(&pane, &added);
             }
         });
     } else {
@@ -1385,6 +1386,7 @@ fn recommendation_row(
             button.set_sensitive(false);
             if let Some(pane) = weak.upgrade() {
                 LibraryPane::request(&pane, command.clone());
+                LibraryPane::drop_recommendation(&pane, &added);
             }
         });
     }
@@ -1425,6 +1427,73 @@ fn home_rail() -> (gtk4::Box, gtk4::FlowBox, gtk4::Label) {
     flow.set_row_spacing(22);
     flow.set_valign(gtk4::Align::Start);
     (header, flow, count)
+}
+
+/// Eases mouse-wheel detents into a short glide. Trackpads and touch keep GTK's
+/// native scrolling, which is already continuous.
+fn install_wheel_inertia(scroll: &gtk4::ScrolledWindow) {
+    let controller = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+    // Capture the wheel before the scrolled window's own bubble-phase controller.
+    controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = scroll.downgrade();
+    let target = Rc::new(Cell::new(0.0));
+    let written = Rc::new(Cell::new(0.0));
+    let running = Rc::new(Cell::new(false));
+
+    controller.connect_scroll(move |controller, _, dy| {
+        if dy == 0.0
+            || controller.unit() != gdk::ScrollUnit::Wheel
+            || !crate::app::animations_enabled()
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(scroll) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let adjustment = scroll.vadjustment();
+        let lower = adjustment.lower();
+        let upper = (adjustment.upper() - adjustment.page_size()).max(lower);
+        if upper <= lower {
+            return glib::Propagation::Proceed;
+        }
+        if !running.get() {
+            // A jump-to-song or a scrollbar drag may have moved us since the last glide.
+            target.set(adjustment.value());
+        }
+        target.set((target.get() + dy * crate::motion::WHEEL_STEP).clamp(lower, upper));
+        if !running.get() {
+            running.set(true);
+            written.set(adjustment.value());
+            let glide = Rc::clone(&target);
+            let last = Rc::clone(&written);
+            let active = Rc::clone(&running);
+            scroll.add_tick_callback(move |scroll, _| {
+                let adjustment = scroll.vadjustment();
+                let lower = adjustment.lower();
+                let upper = (adjustment.upper() - adjustment.page_size()).max(lower);
+                let goal = glide.get().clamp(lower, upper);
+                // Never fight a scrollbar drag or a jump-to-song that moved the adjustment.
+                if (adjustment.value() - last.get()).abs() > 1.0 {
+                    active.set(false);
+                    return glib::ControlFlow::Break;
+                }
+                let next = if (goal - adjustment.value()).abs() < 0.5 {
+                    goal
+                } else {
+                    crate::motion::wheel_step(adjustment.value(), goal)
+                };
+                last.set(next);
+                adjustment.set_value(next);
+                if next == goal {
+                    active.set(false);
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+        glib::Propagation::Stop
+    });
+    scroll.add_controller(controller);
 }
 
 impl LibraryPane {
@@ -1500,6 +1569,7 @@ impl LibraryPane {
         songs.set_margin_end(26);
         songs.set_margin_bottom(26);
         scroll.set_child(Some(&songs));
+        install_wheel_inertia(&scroll);
         page.append(&scroll);
 
         let sidebar = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1582,7 +1652,6 @@ impl LibraryPane {
             home_count,
             songs,
             recommendations,
-            recommendations_for: None,
             recommendations_pending: None,
             add: add.clone(),
             retry: retry.clone(),
@@ -1706,11 +1775,8 @@ impl LibraryPane {
     }
 
     pub fn load(pane: &Rc<RefCell<Self>>, id: &str) {
-        if let Ok(mut p) = pane.try_borrow_mut() {
+        if let Ok(p) = pane.try_borrow_mut() {
             p.scroll.vadjustment().set_value(0.0);
-            // An explicit open asks for fresh suggestions, even when the same
-            // playlist is already on screen.
-            p.recommendations_for = None;
         }
         Self::request(pane, json!({"operation":"load","id":id}));
     }
@@ -1774,9 +1840,18 @@ impl LibraryPane {
             let background = p.background_refresh;
             p.background_refresh = false;
             let rebuild = match result {
-                Ok(state) => {
+                Ok(mut state) => {
                     if should_apply(background, &state) {
                         let acknowledged = state.acknowledged;
+                        // Routine library replies never carry suggestions. Keep
+                        // the last manual fetch for this playlist instead of
+                        // clearing the section on every focus or poll.
+                        if p.state.detail.as_ref().map(|detail| detail.id.as_str())
+                            == state.detail.as_ref().map(|detail| detail.id.as_str())
+                        {
+                            state.recommendations = p.state.recommendations.clone();
+                            state.recommendation_error = p.state.recommendation_error.clone();
+                        }
                         let rebuild = needs_rebuild(&p.state, &state);
                         p.state = state;
                         if acknowledged
@@ -1843,6 +1918,27 @@ impl LibraryPane {
         }
     }
 
+    /// Hide a suggestion as soon as its Add click is accepted. The server
+    /// receipt still decides whether the playlist actually changes.
+    fn drop_recommendation(pane: &Rc<RefCell<Self>>, track: &LibraryTrack) {
+        let track = track.clone();
+        let weak = Rc::downgrade(pane);
+        glib::idle_add_local_once(move || {
+            let Some(pane) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut p) = pane.try_borrow_mut() else {
+                return;
+            };
+            p.state.recommendations.retain(|candidate| candidate != &track);
+            let Some(detail) = p.state.detail.clone() else {
+                return;
+            };
+            let editable = p.state.online && !p.state.pending;
+            p.render_recommendations(&pane, &detail, editable);
+        });
+    }
+
     /// Apply a suggestions reply without going through the request gate.
     ///
     /// Only the two suggestion fields change, and only the section is rebuilt,
@@ -1887,37 +1983,6 @@ impl LibraryPane {
         p.render_recommendations(pane, &detail, editable);
     }
 
-    /// Forget the current suggestions so the next library reply refetches
-    /// them: a fetch-on-demand download changes what the section should show.
-    pub fn invalidate_recommendations(pane: &Rc<RefCell<Self>>) {
-        if let Ok(mut p) = pane.try_borrow_mut() {
-            p.recommendations_for = None;
-        }
-    }
-
-    /// Fetch suggestions for the open playlist once, when it is opened.
-    ///
-    /// Called after a library reply is applied, never from the click path, so
-    /// opening a playlist costs one fast load and the suggestions arrive on
-    /// their own worker afterwards.
-    pub fn ensure_recommendations(pane: &Rc<RefCell<Self>>) {
-        let fetch = {
-            let Ok(p) = pane.try_borrow() else {
-                return;
-            };
-            let Some(detail) = p.state.detail.as_ref() else {
-                return;
-            };
-            if !p.state.online {
-                return;
-            }
-            p.recommendations_for.as_deref() != Some(detail.id.as_str())
-        };
-        if fetch {
-            Self::fetch_recommendations(pane);
-        }
-    }
-
     /// Ask for suggestions without touching `busy` or the pending command.
     ///
     /// This is a second bridge call on its own worker: the pane's request gate
@@ -1940,10 +2005,8 @@ impl LibraryPane {
             return false;
         };
         p.recommendations_pending = Some(id.clone());
-        p.recommendations_for = Some(id.clone());
         if p.tx.send(Action::Recommendations(id)).is_err() {
             p.recommendations_pending = None;
-            p.recommendations_for = None;
             return false;
         }
         true
@@ -1954,7 +2017,6 @@ impl LibraryPane {
             let mut p = pane.borrow_mut();
             p.state = LibraryState::default();
             p.cover_art.clear();
-            p.recommendations_for = None;
             p.recommendations_pending = None;
         }
         Self::render(pane);
@@ -1969,7 +2031,6 @@ impl LibraryPane {
         self.retry.set_visible(self.state.pending);
         self.discard.set_visible(self.state.pending);
         if self.state.detail.is_none() {
-            self.recommendations_for = None;
             self.recommendations_pending = None;
         }
         self.status.set_text(if !self.state.error.is_empty() {
@@ -4294,6 +4355,70 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
+    fn recommendation_add_hides_the_row_immediately() {
+        gtk4::init().expect("GTK display");
+        let application = gtk4::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk4::gio::Cancellable>)
+            .unwrap();
+        let parent = gtk4::ApplicationWindow::new(&application);
+        let (tx, rx) = mpsc::channel();
+        let pane = LibraryPane::new(
+            &parent,
+            tx,
+            Rc::new(RefCell::new(ArtworkLoader::default())),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+        );
+        let mut populated = state();
+        populated.recommendations = vec![LibraryTrack {
+            id: "aaaaaaaaaaaaaaaa".into(),
+            title: "Suggested".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: local(),
+            gain_db: None,
+            peak: None,
+        }];
+        LibraryPane::apply(&pane, Ok(populated));
+        fn find(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+            if widget.has_css_class(class) {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find(&current, class) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let add = find(pane.borrow().page.upcast_ref(), "recommendation-add")
+            .expect("the suggestion row offers Add")
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        assert!(add.is_sensitive());
+        add.emit_clicked();
+        let Action::Request(command) = rx.try_recv().unwrap() else {
+            panic!("expected the suggestion to be added");
+        };
+        assert_eq!(command["operation"], "add");
+        while glib::MainContext::default().pending() {
+            glib::MainContext::default().iteration(false);
+        }
+        assert!(
+            find(pane.borrow().page.upcast_ref(), "recommendation-add").is_none(),
+            "the added suggestion must disappear from Recommended"
+        );
+        assert!(pane.borrow().state.recommendations.is_empty());
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display; run with --ignored --test-threads=1"]
     fn hero_collage_is_flush_and_recommendations_stay_in_their_section() {
         gtk4::init().expect("GTK display");
         let application = gtk4::Application::new(None::<&str>, Default::default());
@@ -4445,13 +4570,42 @@ mod tests {
             &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
             &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
         );
-        LibraryPane::apply(&pane, Ok(state()));
+        let mut initial = state();
+        initial.recommendations = vec![LibraryTrack {
+            id: "bbbbbbbbbbbbbbbb".into(),
+            title: "Earlier".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: None,
+            source: local(),
+            gain_db: None,
+            peak: None,
+        }];
+        LibraryPane::apply(&pane, Ok(initial));
         assert!(
             rx.try_recv().is_err(),
             "applying a load reply must not queue work in the pane"
         );
         let first_row = pane.borrow().rows.first_child().expect("rendered rows");
-        LibraryPane::ensure_recommendations(&pane);
+        fn find_button(widget: &gtk4::Widget, text: &str) -> Option<gtk4::Button> {
+            if let Some(button) = widget.downcast_ref::<gtk4::Button>()
+                && button.label().as_deref() == Some(text)
+            {
+                return Some(button.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find_button(&current, text) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        find_button(pane.borrow().page.upcast_ref(), "Refresh")
+            .expect("Refresh in the Recommended header")
+            .emit_clicked();
         let Action::Recommendations(id) = rx.try_recv().unwrap() else {
             panic!("expected a suggestions request");
         };
@@ -4480,6 +4634,13 @@ mod tests {
             "a suggestions reply must not rebuild the song rows"
         );
         assert!(pane.borrow().recommendations_pending.is_none());
+        // A routine library reply keeps the manual result and fetches nothing.
+        LibraryPane::apply(&pane, Ok(state()));
+        assert_eq!(pane.borrow().state.recommendations.len(), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "a library reply must not refetch recommendations"
+        );
         // A reply for a playlist that is no longer open is ignored.
         let before = pane.borrow().state.recommendations.clone();
         LibraryPane::apply_recommendations(

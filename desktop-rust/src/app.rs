@@ -1223,12 +1223,12 @@ fn build_side_panel() -> SidePanel {
         .vexpand(true)
         .build();
     lyrics_scroll.add_css_class("lyrics-scroll");
-    let lyrics_lines = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let lyrics_lines = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     lyrics_lines.add_css_class("lyrics-lines");
-    lyrics_lines.set_margin_top(4);
-    lyrics_lines.set_margin_bottom(22);
-    lyrics_lines.set_margin_start(13);
-    lyrics_lines.set_margin_end(13);
+    lyrics_lines.set_margin_top(6);
+    lyrics_lines.set_margin_bottom(28);
+    lyrics_lines.set_margin_start(12);
+    lyrics_lines.set_margin_end(12);
     lyrics_scroll.set_child(Some(&lyrics_lines));
     lyrics_stack.add_named(&lyrics_scroll, Some("lines"));
     lyrics_stack.set_visible_child_name("message");
@@ -1299,6 +1299,7 @@ struct FullscreenLyrics {
     following: bool,
     suppress_scroll: Rc<Cell<bool>>,
     scroll_animation: Option<glib::SourceId>,
+    backdrop_drift: Option<glib::SourceId>,
 }
 
 fn build_fullscreen_lyrics() -> FullscreenLyrics {
@@ -1428,11 +1429,11 @@ fn build_fullscreen_lyrics() -> FullscreenLyrics {
         .build();
     scroll.add_css_class("lyrics-scroll");
     scroll.add_css_class("lyrics-fullscreen-scroll");
-    let lines = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let lines = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     lines.add_css_class("lyrics-lines");
     lines.add_css_class("lyrics-fullscreen-lines");
-    lines.set_margin_top(42);
-    lines.set_margin_bottom(58);
+    lines.set_margin_top(56);
+    lines.set_margin_bottom(72);
     lines.set_margin_start(26);
     lines.set_margin_end(26);
     scroll.set_child(Some(&lines));
@@ -1519,6 +1520,7 @@ fn build_fullscreen_lyrics() -> FullscreenLyrics {
         following: true,
         suppress_scroll: Rc::new(Cell::new(false)),
         scroll_animation: None,
+        backdrop_drift: None,
     }
 }
 
@@ -1527,6 +1529,13 @@ impl FullscreenLyrics {
         if let Some(source) = self.scroll_animation.take() {
             source.remove();
         }
+    }
+
+    fn cancel_backdrop_drift(&mut self) {
+        if let Some(source) = self.backdrop_drift.take() {
+            source.remove();
+        }
+        self.backdrop_picture.set_opacity(1.0);
     }
 
     fn clear_rows(&mut self) {
@@ -1606,9 +1615,10 @@ fn build_fullscreen_lyric_rows(
             fullscreen.line_labels.push(text);
         }
     }
+    fade_in(&fullscreen.lines, crate::motion::STATE);
 }
 
-fn animations_enabled() -> bool {
+pub(crate) fn animations_enabled() -> bool {
     gtk4::Settings::default()
         .map(|settings| settings.is_gtk_enable_animations())
         .unwrap_or(true)
@@ -1957,9 +1967,6 @@ impl AppUi {
                     }
                 };
                 crate::library::LibraryPane::apply(&self.library, result);
-                // Suggestions are a separate, unqueued fetch: this reply already
-                // released the pane, so the section fills in when it arrives.
-                crate::library::LibraryPane::ensure_recommendations(&self.library);
             }
             JobKind::LibraryRevision => {
                 self.library_revision_inflight = false;
@@ -2179,7 +2186,6 @@ impl AppUi {
             _ => self.set_status("The download returned no recording.", true),
         }
         // The recording is part of the library now; show it.
-        crate::library::LibraryPane::invalidate_recommendations(&self.library);
         crate::library::LibraryPane::request(&self.library, serde_json::json!({"operation": "refresh"}));
     }
 
@@ -3943,6 +3949,9 @@ impl AppUi {
         self.sync_nav();
         self.suppress_lyrics_scroll_for(Duration::from_millis(180));
         self.update_lyrics_highlight_from_player();
+        if self.lyrics_lines.first_child().is_some() {
+            fade_in(&self.lyrics_lines, crate::motion::STATE);
+        }
         if self.lyrics_following {
             self.schedule_lyrics_scroll();
         }
@@ -4014,6 +4023,9 @@ impl AppUi {
         fullscreen.window.connect_close_request(move |_| {
             if let Some(app) = weak.upgrade()
                 && let Ok(mut app) = app.try_borrow_mut() {
+                    if let Some(fullscreen) = app.lyrics_fullscreen.as_mut() {
+                        fullscreen.cancel_backdrop_drift();
+                    }
                     app.lyrics_fullscreen = None;
                 }
             glib::Propagation::Proceed
@@ -4078,6 +4090,7 @@ impl AppUi {
             return;
         };
         fullscreen.cancel_scroll();
+        fullscreen.cancel_backdrop_drift();
         fullscreen.window.close();
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_remove_provider_for_display(&display, &fullscreen.tint_provider);
@@ -4113,9 +4126,21 @@ impl AppUi {
         fullscreen.tint_provider.load_from_string("");
         fullscreen.tint_layer.set_opacity(0.0);
         fullscreen.backdrop.clear();
+        fullscreen.cancel_backdrop_drift();
         let Some(url) = url else {
             return;
         };
+        if animations_enabled() {
+            let picture = fullscreen.backdrop_picture.clone();
+            let started = Instant::now();
+            fullscreen.backdrop_drift = Some(glib::timeout_add_local(
+                Duration::from_millis(100),
+                move || {
+                    picture.set_opacity(crate::motion::drift_opacity(started.elapsed(), true));
+                    glib::ControlFlow::Continue
+                },
+            ));
+        }
         let provider = fullscreen.tint_provider.clone();
         let layer = fullscreen.tint_layer.clone();
         let slot = ArtworkSlot::with_tint(
@@ -4333,12 +4358,15 @@ impl AppUi {
                     fullscreen.scroll_animation = None;
                     return glib::ControlFlow::Break;
                 }
-                let progress = (started.elapsed().as_secs_f64() / 0.26).min(1.0);
-                let eased = progress * progress * (3.0 - 2.0 * progress);
+                let eased = crate::motion::eased_progress(
+                    started.elapsed(),
+                    crate::motion::FULLSCREEN_FOLLOW,
+                    true,
+                );
                 let previous = fullscreen.suppress_scroll.replace(true);
                 adjustment.set_value(from + (target - from) * eased);
                 fullscreen.suppress_scroll.set(previous);
-                if progress >= 1.0 {
+                if eased >= 1.0 {
                     fullscreen.scroll_animation = None;
                     glib::ControlFlow::Break
                 } else {
@@ -4542,6 +4570,7 @@ impl AppUi {
                 self.lyrics_line_labels.push(text);
             }
         }
+        self.lyrics_lines.set_opacity(1.0);
     }
 
     fn clear_lyric_rows(&mut self) {
@@ -4684,6 +4713,12 @@ impl AppUi {
         let upper = (adjustment.upper() - page).max(lower);
         let target = (center - page / 2.0).clamp(lower, upper);
         self.cancel_lyrics_scroll();
+        if !animations_enabled() {
+            let previous = self.lyrics_suppress_scroll.replace(true);
+            adjustment.set_value(target);
+            self.lyrics_suppress_scroll.set(previous);
+            return;
+        }
         let from = adjustment.value();
         let started = Instant::now();
         let weak = self.self_weak.clone();
@@ -4702,12 +4737,15 @@ impl AppUi {
                     app.lyrics_scroll_animation = None;
                     return glib::ControlFlow::Break;
                 }
-                let progress = (started.elapsed().as_secs_f64() / 0.3).min(1.0);
-                let eased = progress * progress * (3.0 - 2.0 * progress);
+                let eased = crate::motion::eased_progress(
+                    started.elapsed(),
+                    crate::motion::FOLLOW,
+                    true,
+                );
                 let previous = app.lyrics_suppress_scroll.replace(true);
                 adjustment.set_value(from + (target - from) * eased);
                 app.lyrics_suppress_scroll.set(previous);
-                if progress >= 1.0 {
+                if eased >= 1.0 {
                     app.lyrics_scroll_animation = None;
                     glib::ControlFlow::Break
                 } else {
@@ -4800,6 +4838,7 @@ impl AppUi {
         self.cancel_lyrics_scroll();
         if let Some(mut fullscreen) = self.lyrics_fullscreen.take() {
             fullscreen.cancel_scroll();
+            fullscreen.cancel_backdrop_drift();
             fullscreen.window.close();
         }
         if self.closing {

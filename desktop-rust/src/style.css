@@ -789,24 +789,34 @@ button.lyrics-follow {
 }
 
 button.lyric-line {
-  min-height: 36px;
-  padding: 7px 10px;
+  min-height: 38px;
+  padding: 8px 10px;
   background: transparent;
   border: none;
   box-shadow: none;
   border-radius: 10px;
+  transition-property: background-color;
+  transition-duration: 180ms;
+  transition-timing-function: ease-out;
 }
 
-/* The line being sung is marked by a hairline bar and nothing else: the
-   karaoke fill inside the text is the highlight, and a colour wash behind it
-   only smears. No blur anywhere in here either — a text-shadow on a label that
-   repaints every tick is the one thing that will cost frames. */
+/* The line being sung is marked by a hairline bar and a whisper of colour
+   behind it: the karaoke fill inside the text is the highlight, and a heavy
+   wash would only smear it. No blur anywhere in here either — a text-shadow
+   on a label that repaints every tick is the one thing that will cost
+   frames. */
 button.lyric-line.active {
+  background-color: alpha(@accent, 0.08);
+  background-image: linear-gradient(90deg, alpha(@accent, 0.06) 0%, transparent 72%);
   box-shadow: inset 2px 0 @accent;
 }
 
 button.lyric-line:hover {
   background-color: @hairline;
+}
+
+button.lyric-line.active:hover {
+  background-color: alpha(@accent, 0.14);
 }
 
 button.lyric-line:focus-visible {
@@ -815,7 +825,7 @@ button.lyric-line:focus-visible {
 }
 
 label.lyric-text {
-  color: alpha(@text, 0.34);
+  color: alpha(@text, 0.32);
   font-size: 15px;
   font-weight: 600;
   transition:
@@ -842,7 +852,7 @@ label.lyric-karaoke {
 }
 
 label.lyric-plain {
-  color: alpha(@text, 0.72);
+  color: alpha(@text, 0.70);
   font-size: 15px;
   padding: 5px 10px;
 }
@@ -873,9 +883,10 @@ picture.lyrics-backdrop {
 .lyrics-scrim {
   background-image: linear-gradient(
     180deg,
-    alpha(@sunken, 0.4) 0%,
-    alpha(@sunken, 0.74) 46%,
-    alpha(@sunken, 0.97) 100%
+    alpha(@sunken, 0.52) 0%,
+    alpha(@sunken, 0.48) 22%,
+    alpha(@sunken, 0.82) 62%,
+    alpha(@sunken, 0.98) 100%
   );
 }
 
@@ -884,17 +895,17 @@ picture.lyrics-backdrop {
 }
 
 .lyrics-eyebrow {
-  color: @text-3;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 1.7px;
+  color: @accent;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 2.1px;
 }
 
 .lyrics-fullscreen-title {
   color: @text;
-  font-size: 26px;
-  font-weight: 600;
-  letter-spacing: -0.45px;
+  font-size: 27px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
 }
 
 .lyrics-fullscreen-artist {
@@ -941,7 +952,7 @@ button.lyrics-exit:focus-visible {
 }
 
 .lyrics-fullscreen-lines label.lyric-text {
-  color: alpha(@text, 0.30);
+  color: alpha(@text, 0.26);
   font-size: 34px;
   font-weight: 600;
   letter-spacing: -0.5px;
@@ -968,13 +979,16 @@ label.lyric-text.active {
 
 .lyrics-fullscreen-lines label.lyric-plain {
   color: alpha(@text, 0.68);
-  font-size: 26px;
+  font-size: 28px;
 }
 
 button.lyric-fullscreen-row {
-  min-height: 52px;
-  padding: 10px 12px;
+  min-height: 56px;
+  padding: 12px 14px;
   border-radius: 12px;
+  transition-property: background-color;
+  transition-duration: 220ms;
+  transition-timing-function: ease-out;
 }
 
 /* Nothing extra marks the fullscreen line: the karaoke fill inside the text is
