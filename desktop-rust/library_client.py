@@ -1,4 +1,5 @@
 """Private single-library client; never returns or logs the access key."""
+import concurrent.futures
 import contextlib
 import copy
 import fcntl
@@ -798,14 +799,23 @@ def execute(command):
                 # The revision is only a polling optimization; a server that
                 # does not serve it yet must not break the library itself.
                 revision = ""
-            if refresh_detail is not None:
-                state["detail"] = request(server, key, "GET", "/" + refresh_detail)
-            state["playlists"] = request(server, key, "GET")["playlists"]
+            # The detail and the list are independent reads, so wait for one
+            # round trip instead of two. The change token is still read
+            # before both, so it can never describe data older than itself.
+            detail_id = refresh_detail
+            if detail_id is None and action == "refresh" and state.get("detail"):
+                detail_id = state["detail"]["id"]
+            if detail_id is not None:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    detail_read = pool.submit(request, server, key, "GET", "/" + detail_id)
+                    playlists_read = pool.submit(request, server, key, "GET")
+                    state["detail"] = detail_read.result()
+                    state["playlists"] = playlists_read.result()["playlists"]
+            else:
+                state["playlists"] = request(server, key, "GET")["playlists"]
             ids = {p["id"] for p in state["playlists"]}
             if state.get("detail") and state["detail"]["id"] not in ids:
                 state["detail"] = None
-            if action == "refresh" and state.get("detail"):
-                state["detail"] = request(server, key, "GET", "/" + state["detail"]["id"])
             state["online"] = True
             state["revision"] = revision
             private_save(path, state)

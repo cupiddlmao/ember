@@ -67,7 +67,7 @@ Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
 Keywords=music;player;lyrics;playlist;radio;
 StartupNotify=true
-StartupWMClass=io.ember.RustPreview
+StartupWMClass=io.ember.Player
 DESKTOP
 mv "$desktop.tmp" "$desktop"
 chmod 644 "$desktop"

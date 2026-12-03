@@ -13,6 +13,7 @@ use crate::playback::{PauseAction, PlayAction, PlaybackState, ResolveDisposition
 use crate::playback_sync::MAX_POSITION_MS;
 use crate::player::{Player, PlayerEvent, PlayerEventKind};
 use crate::queue::{EntryId, Queue, QueueEntry};
+use gtk4::gio::prelude::ApplicationExt as _;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib, pango};
 use serde_json::{json, Value};
@@ -92,7 +93,10 @@ glib::wrapper! {
 }
 
 pub fn run() -> glib::ExitCode {
-    let mut builder = gtk4::Application::builder().application_id("io.ember.RustPreview");
+    glib::set_application_name("Ember");
+    // Matches the installed io.ember.Player.desktop entry, which is what
+    // desktop notification servers use to name and icon the notification.
+    let mut builder = gtk4::Application::builder().application_id("io.ember.Player");
     if crate::viewport::capture_size().is_some() {
         // A sized capture must not be forwarded to an already-running Ember.
         builder = builder.flags(gtk4::gio::ApplicationFlags::NON_UNIQUE);
@@ -272,6 +276,7 @@ fn activate(application: &gtk4::Application) {
         store_fetch_queue: crate::store::SuggestQueue::default(),
         recommendations_seq: 0,
         recommendations_id: String::new(),
+        last_started_track: None,
         nav_library: sidebar.library_button,
         nav_home: sidebar.home_button,
         nav_search: sidebar.search_button_nav,
@@ -1677,6 +1682,9 @@ struct AppUi {
     store_fetch_queue: crate::store::SuggestQueue,
     recommendations_seq: u64,
     recommendations_id: String,
+    /// Last recording whose playback started. Restarting the same track is
+    /// not a track change, so it does not repeat the native notification.
+    last_started_track: Option<String>,
     nav_library: gtk4::Button,
     window: gtk4::ApplicationWindow,
     search_entry: gtk4::Entry,
@@ -1934,6 +1942,9 @@ impl AppUi {
                                 // Forget the token so the next poll tries
                                 // again, and wait before it does.
                                 self.library_revision = None;
+                                if self.library_retry_after.is_none() {
+                                    self.notify_sync_failure();
+                                }
                                 self.library_retry_after =
                                     Some(Instant::now() + Duration::from_secs(15));
                             }
@@ -1941,6 +1952,7 @@ impl AppUi {
                             if !state.error.is_empty() {
                                 self.set_status(&state.error, false);
                             } else {
+                                self.library_retry_after = None;
                                 self.set_status("Shared library updated.", false);
                             }
                         }
@@ -1952,6 +1964,9 @@ impl AppUi {
                             // the library on screen, say nothing, and retry
                             // later rather than every few seconds.
                             self.library_revision = None;
+                            if self.library_retry_after.is_none() {
+                                self.notify_sync_failure();
+                            }
                             self.library_retry_after =
                                 Some(Instant::now() + Duration::from_secs(15));
                             Err("Shared library request failed.".to_owned())
@@ -2195,7 +2210,28 @@ impl AppUi {
     fn store_run_next(&mut self) {
         if self.store_queue.is_empty() {
             let receipt = std::mem::take(&mut self.store_receipt);
+            let added = receipt.added.len();
+            let failed = receipt.failed.len();
             crate::library::LibraryPane::store_download_result(&self.library, receipt);
+            if added > 0 {
+                self.notify_background(
+                    "Download complete",
+                    &format!(
+                        "Added {} {} to your library.",
+                        added,
+                        noun(added, "song", "songs")
+                    ),
+                );
+            } else if failed > 0 {
+                self.notify_background(
+                    "Download failed",
+                    &format!(
+                        "{} {} could not be added.",
+                        failed,
+                        noun(failed, "song", "songs")
+                    ),
+                );
+            }
             return;
         }
         let done = self.store_total.saturating_sub(self.store_queue.len());
@@ -2503,6 +2539,10 @@ impl AppUi {
         if let Err(message) = player.play_uri(&data.stream_url) {
             self.fail_playback(&message);
             return;
+        }
+        if self.last_started_track.as_deref() != Some(data.track.id.as_str()) {
+            self.last_started_track = Some(data.track.id.clone());
+            self.notify_background(&data.track.name, &data.track.artist_line());
         }
         if !data.stream_url.starts_with("file:")
             && let Some(bridge) = &self.bridge {
@@ -3648,6 +3688,7 @@ impl AppUi {
             self.close_side_panel();
         }
         self.main_stack.set_visible_child_name(page);
+        crate::library::LibraryPane::set_home_visible(&self.library, page == "home");
         self.sync_nav();
         if page == "search" {
             self.search_entry.grab_focus();
@@ -3665,6 +3706,7 @@ impl AppUi {
             self.close_side_panel();
         }
         self.main_stack.set_visible_child_name("library");
+        crate::library::LibraryPane::set_home_visible(&self.library, false);
         self.sync_nav();
         crate::library::LibraryPane::load(&self.library, id);
     }
@@ -3921,6 +3963,27 @@ impl AppUi {
 
     fn set_status(&mut self, text: &str, error: bool) {
         self.notice.show(text, error);
+    }
+
+    /// Native notifications are for things the listener cannot see because
+    /// Ember is not the focused window. Everything else stays in-app.
+    fn notify_background(&self, title: &str, body: &str) {
+        if self.closing || self.window.is_active() {
+            return;
+        }
+        let Some(application) = self.window.application() else {
+            return;
+        };
+        let notification = gtk4::gio::Notification::new(title);
+        notification.set_body(Some(body));
+        application.send_notification(None, &notification);
+    }
+
+    fn notify_sync_failure(&self) {
+        self.notify_background(
+            "Library sync failed",
+            "Playlists could not refresh. Ember will retry shortly.",
+        );
     }
 
     fn set_loading_status(&mut self, text: &str) {

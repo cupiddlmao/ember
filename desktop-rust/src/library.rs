@@ -60,6 +60,11 @@ impl TypeJump {
 }
 
 const MAX_COVER_ART: usize = 4;
+/// Rows built for the first frame. More arrive as the listener scrolls, so
+/// opening a long playlist never builds a thousand rows in one main-loop turn.
+const INITIAL_ROWS: usize = 40;
+/// Rows appended per scroll trigger: small enough to fit inside one frame.
+const MORE_ROWS: usize = 60;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct LibraryState {
@@ -500,6 +505,15 @@ pub struct LibraryPane {
     import_dialog: Option<Rc<ImportDialogState>>,
     store_dialog: Option<Rc<StoreDialogState>>,
     cover_art: HashMap<String, Vec<String>>,
+    /// What the sidebar rows were built from. A reply that only changes the
+    /// open playlist can update the selected row instead of rebuilding them.
+    sidebar_playlists: Vec<Playlist>,
+    sidebar_selected: Option<String>,
+    sidebar_built: bool,
+    /// The Home page draws the open playlist as a lead hero plus a rail.
+    /// Rebuilding that while the Library page is visible is wasted work.
+    home_visible: bool,
+    home_stale: bool,
     tint_token: u64,
     tint_provider: gtk4::CssProvider,
 }
@@ -1198,74 +1212,87 @@ fn playlist_song_row(
     let popover = gtk4::Popover::new();
     popover.add_css_class("track-menu");
     popover.set_has_arrow(false);
-    let choices = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-    let next = button("Play next");
-    next.add_css_class("menu-action");
-    next.set_sensitive(track.is_some());
-    let add = button("Add to queue");
-    add.add_css_class("menu-action");
-    add.set_sensitive(track.is_some());
-    let radio = button("Song radio");
-    radio.add_css_class("menu-action");
-    radio.set_sensitive(track.is_some());
-    let up = button("Move up");
-    up.add_css_class("menu-action");
-    up.set_sensitive(editable && index > 0);
-    let down = button("Move down");
-    down.add_css_class("menu-action");
-    down.set_sensitive(editable && index + 1 < total);
-    let remove = button("Remove from playlist");
-    remove.add_css_class("menu-action");
-    remove.add_css_class("destructive");
-    remove.set_sensitive(editable);
-    for item in [&next, &add, &radio, &up, &down, &remove] {
-        choices.append(item);
-    }
-    popover.set_child(Some(&choices));
-    if let Some(track) = track {
-        let radio_tx = tx.clone();
-        let radio_track = track.clone();
-        let radio_popover = popover.downgrade();
-        radio.connect_clicked(move |_| {
-            let _ = radio_tx.send(Action::Radio(radio_track.clone()));
-            close_popover(&radio_popover);
-        });
-        let next_tx = tx.clone();
-        let next_track = track.clone();
-        let next_popover = popover.downgrade();
-        next.connect_clicked(move |_| {
-            let _ = next_tx.send(Action::Queue(next_track.clone(), true));
-            close_popover(&next_popover);
-        });
-        let add_tx = tx.clone();
-        let add_track = track;
-        let add_popover = popover.downgrade();
-        add.connect_clicked(move |_| {
-            let _ = add_tx.send(Action::Queue(add_track.clone(), false));
-            close_popover(&add_popover);
-        });
-    }
-    for (button, operation, delta) in [
-        (&up, "move", -1),
-        (&down, "move", 1),
-        (&remove, "remove", 0),
-    ] {
-        let command = json!({
-            "operation": operation,
-            "id": detail_id,
-            "revision": revision,
-            "entry": entry.id,
-            "delta": delta
-        });
-        let weak = Rc::downgrade(pane);
-        let popover_weak = popover.downgrade();
-        button.connect_clicked(move |_| {
-            if let Some(pane) = weak.upgrade() {
-                LibraryPane::request(&pane, command.clone());
-            }
-            close_popover(&popover_weak);
-        });
-    }
+    // Six menu buttons are most of a row's widget cost, and most rows never
+    // open their menu. Build the choices on first show instead.
+    let weak = Rc::downgrade(pane);
+    let menu_track = track.clone();
+    let menu_tx = tx.clone();
+    let detail_id = detail_id.to_owned();
+    let entry_id = entry.id.clone();
+    let popover_weak = popover.downgrade();
+    popover.connect_show(move |popover| {
+        if popover.child().is_some() {
+            return;
+        }
+        let choices = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        let next = button("Play next");
+        next.add_css_class("menu-action");
+        next.set_sensitive(menu_track.is_some());
+        let add = button("Add to queue");
+        add.add_css_class("menu-action");
+        add.set_sensitive(menu_track.is_some());
+        let radio = button("Song radio");
+        radio.add_css_class("menu-action");
+        radio.set_sensitive(menu_track.is_some());
+        let up = button("Move up");
+        up.add_css_class("menu-action");
+        up.set_sensitive(editable && index > 0);
+        let down = button("Move down");
+        down.add_css_class("menu-action");
+        down.set_sensitive(editable && index + 1 < total);
+        let remove = button("Remove from playlist");
+        remove.add_css_class("menu-action");
+        remove.add_css_class("destructive");
+        remove.set_sensitive(editable);
+        for item in [&next, &add, &radio, &up, &down, &remove] {
+            choices.append(item);
+        }
+        if let Some(track) = menu_track.clone() {
+            let radio_tx = menu_tx.clone();
+            let radio_track = track.clone();
+            let radio_popover = popover_weak.clone();
+            radio.connect_clicked(move |_| {
+                let _ = radio_tx.send(Action::Radio(radio_track.clone()));
+                close_popover(&radio_popover);
+            });
+            let next_tx = menu_tx.clone();
+            let next_track = track.clone();
+            let next_popover = popover_weak.clone();
+            next.connect_clicked(move |_| {
+                let _ = next_tx.send(Action::Queue(next_track.clone(), true));
+                close_popover(&next_popover);
+            });
+            let add_tx = menu_tx.clone();
+            let add_track = track;
+            let add_popover = popover_weak.clone();
+            add.connect_clicked(move |_| {
+                let _ = add_tx.send(Action::Queue(add_track.clone(), false));
+                close_popover(&add_popover);
+            });
+        }
+        for (button, operation, delta) in [
+            (&up, "move", -1),
+            (&down, "move", 1),
+            (&remove, "remove", 0),
+        ] {
+            let command = json!({
+                "operation": operation,
+                "id": detail_id.clone(),
+                "revision": revision,
+                "entry": entry_id.clone(),
+                "delta": delta
+            });
+            let weak = weak.clone();
+            let popover_weak = popover_weak.clone();
+            button.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    LibraryPane::request(&pane, command.clone());
+                }
+                close_popover(&popover_weak);
+            });
+        }
+        popover.set_child(Some(&choices));
+    });
     menu.set_popover(Some(&popover));
     row.append(&menu);
     row
@@ -1667,6 +1694,11 @@ impl LibraryPane {
             import_dialog: None,
             store_dialog: None,
             cover_art: HashMap::new(),
+            sidebar_playlists: Vec::new(),
+            sidebar_selected: None,
+            sidebar_built: false,
+            home_visible: true,
+            home_stale: false,
             tint_token: 0,
             tint_provider,
         }));
@@ -1768,7 +1800,7 @@ impl LibraryPane {
                 }
                 let editable = p.state.online && !p.state.pending;
                 if let Some(detail) = p.state.detail.take() {
-                    p.append_rows(&pane, &detail, editable);
+                    p.append_rows(&pane, &detail, editable, MORE_ROWS);
                     p.state.detail = Some(detail);
                 }
             });
@@ -2098,7 +2130,12 @@ impl LibraryPane {
             )
         });
         Self::render_sidebar(&mut p, selected.as_deref(), selected_cover);
-        Self::render_home(&mut p, detail.as_ref());
+        if p.home_visible {
+            Self::render_home(&mut p, detail.as_ref());
+            p.home_stale = false;
+        } else {
+            p.home_stale = true;
+        }
         Self::render_page(&mut p, pane, detail.as_ref(), editable);
         p.state.detail = detail;
     }
@@ -2108,27 +2145,39 @@ impl LibraryPane {
         selected: Option<&str>,
         selected_cover: Option<(String, Vec<String>)>,
     ) {
-        clear(&self.sidebar_list);
         self.cover_art.retain(|id, _| {
             self.state
                 .playlists
                 .iter()
                 .any(|p| &p.id == id && p.track_count > 0)
         });
+        let mut covers_changed = false;
         if let Some((id, urls)) = selected_cover {
             if urls.is_empty() {
-                self.cover_art.remove(&id);
+                covers_changed = self.cover_art.remove(&id).is_some();
             } else {
+                covers_changed = self.cover_art.get(&id) != Some(&urls);
                 self.cover_art.insert(id, urls);
             }
         }
-        let playlists = self.state.playlists.clone();
-        if playlists.is_empty() {
+        let playlists_changed = self.sidebar_playlists != self.state.playlists;
+        if self.sidebar_built && !playlists_changed && !covers_changed {
+            if self.sidebar_selected.as_deref() != selected {
+                Self::update_sidebar_selection(self, selected);
+                self.sidebar_selected = selected.map(str::to_owned);
+            }
+            return;
+        }
+        clear(&self.sidebar_list);
+        self.sidebar_playlists = self.state.playlists.clone();
+        self.sidebar_selected = selected.map(str::to_owned);
+        self.sidebar_built = true;
+        if self.sidebar_playlists.is_empty() {
             self.sidebar_list
                 .append(&label("No playlists yet", "sidebar-empty"));
             return;
         }
-        for playlist in &playlists {
+        for playlist in &self.sidebar_playlists {
             let row = sidebar_playlist_row(
                 playlist,
                 selected == Some(playlist.id.as_str()),
@@ -2137,6 +2186,39 @@ impl LibraryPane {
                 &self.tx,
             );
             self.sidebar_list.append(&row);
+        }
+    }
+
+    /// Repaints only the selection class when the rows themselves still match.
+    fn update_sidebar_selection(&self, selected: Option<&str>) {
+        let mut child = self.sidebar_list.first_child();
+        for playlist in &self.state.playlists {
+            let Some(widget) = child else {
+                break;
+            };
+            child = widget.next_sibling();
+            if let Some(row) = widget.downcast_ref::<gtk4::Button>() {
+                if selected == Some(playlist.id.as_str()) {
+                    row.add_css_class("selected");
+                } else {
+                    row.remove_css_class("selected");
+                }
+            }
+        }
+    }
+
+    /// Tells the pane whether Home is the visible surface. While it is not,
+    /// the lead hero and rail wait for the next visit instead of rebuilding.
+    pub fn set_home_visible(pane: &Rc<RefCell<Self>>, visible: bool) {
+        let Ok(mut p) = pane.try_borrow_mut() else {
+            return;
+        };
+        p.home_visible = visible;
+        if visible && p.home_stale {
+            let detail = p.state.detail.take();
+            Self::render_home(&mut p, detail.as_ref());
+            p.state.detail = detail;
+            p.home_stale = false;
         }
     }
 
@@ -2417,7 +2499,8 @@ impl LibraryPane {
         }
         self.playlist_tracks = tracks;
         self.songs.append(&self.rows);
-        self.append_rows(pane, detail, editable);
+        self.append_rows(pane, detail, editable, INITIAL_ROWS);
+        Self::fill_viewport(pane);
         // The suggestions stay after the song list. The container is a stable
         // widget so a reply can repaint that section without touching the
         // hero or the rows the listener is looking at.
@@ -2443,6 +2526,7 @@ impl LibraryPane {
                 pane,
                 &detail,
                 self.state.online && !self.busy && !self.state.pending,
+                MORE_ROWS,
             );
             if previous == self.rendered {
                 return;
@@ -2543,9 +2627,15 @@ impl LibraryPane {
         }
     }
 
-    fn append_rows(&mut self, pane: &Rc<RefCell<Self>>, detail: &Playlist, editable: bool) {
+    fn append_rows(
+        &mut self,
+        pane: &Rc<RefCell<Self>>,
+        detail: &Playlist,
+        editable: bool,
+        limit: usize,
+    ) {
         let entries = detail.entries.as_deref().unwrap_or_default();
-        let end = (self.rendered + 100).min(entries.len());
+        let end = (self.rendered + limit).min(entries.len());
         // The playable queue skips unavailable entries, so rows need their own
         // queue position; using the playlist position would play the wrong song.
         let mut playable_index = entries[..self.rendered]
@@ -2573,6 +2663,40 @@ impl LibraryPane {
             self.rows.append(&row);
         }
         self.rendered = end;
+    }
+
+    /// Fills a window taller than the first row batch. Each turn appends one
+    /// small batch after layout, so a tall display never shows empty space
+    /// below the songs or builds the whole playlist in one frame.
+    fn fill_viewport(pane: &Rc<RefCell<Self>>) {
+        let weak = Rc::downgrade(pane);
+        glib::timeout_add_local_once(Duration::from_millis(16), move || {
+            let Some(pane) = weak.upgrade() else {
+                return;
+            };
+            let Ok(mut p) = pane.try_borrow_mut() else {
+                return;
+            };
+            if p.busy {
+                return;
+            }
+            let adjustment = p.scroll.vadjustment();
+            if adjustment.page_size() <= 0.0
+                || adjustment.value() + adjustment.page_size() + 200.0 < adjustment.upper()
+            {
+                return;
+            }
+            let Some(detail) = p.state.detail.take() else {
+                return;
+            };
+            let editable = p.state.online && !p.state.pending;
+            let previous = p.rendered;
+            p.append_rows(&pane, &detail, editable, MORE_ROWS);
+            p.state.detail = Some(detail);
+            if p.rendered > previous {
+                Self::fill_viewport(&pane);
+            }
+        });
     }
 
     fn render_overview(&mut self) {
@@ -5052,7 +5176,7 @@ mod tests {
             }
         }
         settle();
-        assert_eq!(pane.borrow().rendered, 100);
+        assert_eq!(pane.borrow().rendered, INITIAL_ROWS);
         fn find_shuffle(widget: &gtk4::Widget) -> Option<gtk4::Button> {
             if widget.has_css_class("playlist-shuffle") {
                 return widget.clone().downcast().ok();
@@ -5074,7 +5198,7 @@ mod tests {
         assert_eq!((tracks.len(), index), (205, 0));
         let first = pane.borrow().rows.first_child().unwrap();
         let adjustment = pane.borrow().scroll.vadjustment();
-        for expected in [200, 205] {
+        for expected in [100, 160, 205] {
             adjustment.set_value(adjustment.upper() - adjustment.page_size() - 200.0);
             let position = adjustment.value();
             settle();
@@ -5121,7 +5245,7 @@ mod tests {
         large.playlists[0].track_count = 205;
         LibraryPane::apply(&pane, Ok(large.validate().unwrap()));
         settle();
-        assert_eq!(pane.borrow().rendered, 100);
+        assert_eq!(pane.borrow().rendered, INITIAL_ROWS);
         let controllers = parent.observe_controllers();
         let keys = (0..controllers.n_items())
             .find_map(|i| {

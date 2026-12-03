@@ -94,7 +94,11 @@ and an overflow menu containing Play next, Add to queue, Move up, Move down and
 Remove; there are no four permanent row actions. At the minimum width the header
 stacks with the cover above the title and controls, and long names truncate with
 a full tooltip. Empty playlists retain their header, disabled Play and a clear
-empty message.
+empty message. Long playlists build their rows in small batches as the listener
+scrolls, and the sidebar and Home rail are rebuilt only when their contents
+change. While Ember is unfocused, native desktop notifications announce a new
+track, a finished download and a background sync failure; the in-app notice
+stays the focused-window path.
 
 The compact top player contains the transport controls, a bounded now-playing
 surface with current artwork and metadata, an integrated real seek bar,
