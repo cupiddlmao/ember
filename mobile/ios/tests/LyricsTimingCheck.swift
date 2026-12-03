@@ -126,6 +126,26 @@ struct LyricsTimingCheck {
         check(line.fill(at: 28.077) == boundary, "word boundaries are stable")
         check(line.fill(at: 27.74) == KaraokeFill(index: 2, fraction: 0), "gaps do not move the fill backwards")
 
+        // A word the fill has left sinks from the lead colour into the sung
+        // pink instead of snapping when the fill moves on.
+        let leaving = line.words[1]
+        check(
+            leaving.settle(at: 27.740, duration: KaraokeLine.settleDuration) == 0,
+            "a word is still bright when the fill leaves it"
+        )
+        check(
+            abs(leaving.settle(at: 27.740 + KaraokeLine.settleDuration, duration: KaraokeLine.settleDuration) - 1) < 0.0001,
+            "and has sunk into the sung pink once the settle has run"
+        )
+        check(
+            leaving.settle(at: 27.741, duration: 0) == 1,
+            "reduced motion settles a word at once"
+        )
+        check(
+            leaving.settle(at: 27.0, duration: KaraokeLine.settleDuration) == 0,
+            "a word that has not been sung has not settled"
+        )
+
         // A line the provider only timed as a whole is still swept, word by
         // word, across the line's own span.
         let lineOnly = KaraokeLine.from(

@@ -582,14 +582,19 @@ private struct LyricLineText: View {
         Group {
             if let karaoke, let clock {
                 KaraokeLineView(line: karaoke, clock: clock, fontSize: fontSize, centered: centered)
+                    .transition(.opacity)
             } else {
                 Text(line.text)
                     .font(.system(size: fontSize, weight: isCurrent ? .bold : .semibold, design: .rounded))
                     .tracking(-0.3)
                     .foregroundStyle(baseColor)
                     .multilineTextAlignment(centered ? .center : .leading)
+                    .transition(.opacity)
             }
         }
+        // The line hands over to the next one with a cross-fade, so the fill
+        // drains out of a finished line instead of vanishing in one step.
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.26), value: state)
         .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
         .fixedSize(horizontal: false, vertical: true)
         .scaleEffect(isCurrent || state == .plain ? 1 : 0.965, anchor: centered ? .center : .leading)
@@ -619,16 +624,27 @@ private struct KaraokeLineView: View {
     let clock: LyricsClock
     let fontSize: CGFloat
     let centered: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !clock.isRunning)) { context in
-            let fill = line.fill(at: clock.time(at: context.date))
+            let time = clock.time(at: context.date)
+            let fill = line.fill(at: time)
             WordFlow(centered: centered) {
                 ForEach(Array(line.words.enumerated()), id: \.offset) { index, word in
-                    KaraokeWordView(word: word, fraction: fraction(of: index, fill: fill), fontSize: fontSize)
+                    KaraokeWordView(
+                        word: word,
+                        fraction: fraction(of: index, fill: fill),
+                        settle: word.settle(at: time, duration: settleDuration),
+                        fontSize: fontSize
+                    )
                 }
             }
         }
+    }
+
+    private var settleDuration: Double {
+        reduceMotion ? 0 : KaraokeLine.settleDuration
     }
 
     private func fraction(of index: Int, fill: KaraokeFill?) -> Double {
@@ -644,27 +660,51 @@ private struct KaraokeLineView: View {
 private struct KaraokeWordView: View {
     let word: KaraokeWord
     let fraction: Double
+    let settle: Double
     let fontSize: CGFloat
 
     var body: some View {
-        switch fraction {
-        case ..<0.001:
+        if fraction <= 0.001 {
             text.foregroundStyle(KaraokeColors.upcoming)
-        case 0.999...:
-            text.foregroundStyle(KaraokeColors.sung)
-        default:
+        } else if fraction >= 0.999 {
+            // The word the fill has left sinks from the lead colour into the
+            // sung pink, so the move to the next word is a fade.
+            text.foregroundStyle(KaraokeColors.settled(settle))
+        } else {
             ZStack(alignment: .leading) {
                 text.foregroundStyle(KaraokeColors.upcoming)
                 text
                     .foregroundStyle(KaraokeColors.current)
-                    .mask(alignment: .leading) {
-                        GeometryReader { proxy in
-                            Rectangle()
-                                .frame(width: proxy.size.width * fraction)
-                        }
-                    }
+                    .mask(alignment: .leading) { fillMask }
             }
         }
+    }
+
+    /// The lit part of the word. The edge is feathered so the sweep does not
+    /// stop on a hard line.
+    private var fillMask: some View {
+        GeometryReader { proxy in
+            LinearGradient(
+                stops: maskStops(width: proxy.size.width),
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+
+    private func maskStops(width: CGFloat) -> [Gradient.Stop] {
+        let lit = width * CGFloat(fraction)
+        // The feather only fits in front of the fill, so it shrinks as the
+        // word fills up and the edge stays soft without a jump at the end.
+        let feather = min(12, (width - lit) * 0.6)
+        let solid = width > 0 ? max(0, (lit - feather) / width) : 0
+        let edge = width > 0 ? min(1, lit / width) : 0
+        return [
+            .init(color: .white, location: 0),
+            .init(color: .white, location: solid),
+            .init(color: .clear, location: edge),
+            .init(color: .clear, location: 1)
+        ]
     }
 
     private var text: Text {
@@ -680,9 +720,20 @@ private struct KaraokeWordView: View {
 /// The karaoke colours, matched to the desktop palette so both apps read the
 /// same way: a pink trail, a lighter head, grey for what has not been sung.
 private enum KaraokeColors {
-    static let sung = EmberTheme.pink
     static let current = EmberTheme.pinkSoft
     static let upcoming = Color.white.opacity(0.55)
+
+    /// The lead colour easing into the sung pink as a word finishes.
+    static func settled(_ amount: Double) -> Color {
+        let t = min(1, max(0, amount))
+        let lead = EmberTheme.pinkSoftRGB
+        let sung = EmberTheme.pinkRGB
+        return Color(
+            red: lead.red + (sung.red - lead.red) * t,
+            green: lead.green + (sung.green - lead.green) * t,
+            blue: lead.blue + (sung.blue - lead.blue) * t
+        )
+    }
 }
 
 /// Words laid out left to right and wrapped. This runs when the line changes,
