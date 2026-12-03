@@ -1,12 +1,18 @@
 use crate::model::valid_track_id;
 use serde::Deserialize;
 use std::fmt;
+use std::ops::Range;
 
 pub const MAX_LYRIC_LINES: usize = 800;
 pub const MAX_LYRIC_TEXT_CHARS: usize = 500;
 pub const MAX_LYRIC_TIMESTAMP_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_LYRIC_WORDS: usize = 500;
 pub const MAX_LYRIC_WORD_CHARS: usize = 200;
+
+/// How long a word takes to sink from the lead colour into the sung pink
+/// after the fill has left it. The iOS lyrics use the same window so both
+/// players settle a word the same way.
+pub const KARAOKE_SETTLE_MS: u64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,65 +220,15 @@ impl LyricsData {
         }
     }
 
-    /// The line as Pango markup with a karaoke fill, or `None` when the line
-    /// has no usable word timings and the caller should show plain text.
+    /// How many characters of each word are lit at `position_ms`.
     ///
     /// The fill is character-quantized: inside the word being sung, the lit
     /// part advances one character at a time. That is the finest resolution a
     /// text label can paint without moving anything, and it keeps the markup
     /// stable between characters so the caller can skip unchanged work.
-    pub fn karaoke_markup(
-        &self,
-        index: usize,
-        position_ms: u64,
-        palette: &LyricPalette,
-    ) -> Option<String> {
+    fn karaoke_lit_counts(&self, index: usize, position_ms: u64) -> Option<Vec<usize>> {
         let words = self.karaoke_words(index)?;
-        let mut markup = String::with_capacity(self.lines[index].text.len() + words.len() * 48);
-        for word in words {
-            let start = word.start_ms?;
-            let end = word.end_ms.unwrap_or(start);
-            let characters: Vec<char> = word.text.chars().collect();
-            let lit = if position_ms >= end {
-                characters.len()
-            } else if position_ms < start {
-                0
-            } else if end > start {
-                // Round up so a word is fully lit at its own end time, and at
-                // least one character lights as soon as the word starts.
-                let elapsed = position_ms - start;
-                let span = end - start;
-                (((characters.len() as u64 * elapsed) + span - 1) / span).min(characters.len() as u64) as usize
-            } else {
-                characters.len()
-            };
-            if lit > 0 {
-                markup.push_str("<span color=\"");
-                markup.push_str(if lit == characters.len() {
-                    palette.sung
-                } else {
-                    palette.current
-                });
-                markup.push_str("\">");
-                markup.push_str(&escape_pango(&characters[..lit].iter().collect::<String>()));
-                markup.push_str("</span>");
-            }
-            if lit < characters.len() {
-                markup.push_str("<span color=\"");
-                markup.push_str(palette.upcoming);
-                markup.push_str("\">");
-                markup.push_str(&escape_pango(&characters[lit..].iter().collect::<String>()));
-                markup.push_str("</span>");
-            }
-        }
-        Some(markup)
-    }
-
-    /// A stable fingerprint of what `karaoke_markup` would paint. Comparing it
-    /// across ticks is how the renderer avoids re-parsing unchanged markup.
-    pub fn karaoke_signature(&self, index: usize, position_ms: u64) -> Option<u64> {
-        let words = self.karaoke_words(index)?;
-        let mut signature: u64 = 0;
+        let mut counts = Vec::with_capacity(words.len());
         for word in words {
             let start = word.start_ms?;
             let end = word.end_ms.unwrap_or(start);
@@ -282,13 +238,115 @@ impl LyricsData {
             } else if position_ms < start {
                 0
             } else if end > start {
+                // Round up so a word is fully lit at its own end time, and at
+                // least one character lights as soon as the word starts.
                 let elapsed = position_ms - start;
                 let span = end - start;
                 (((characters * elapsed) + span - 1) / span).min(characters)
             } else {
                 characters
             };
-            signature = signature.wrapping_mul(131).wrapping_add(lit);
+            counts.push(lit as usize);
+        }
+        Some(counts)
+    }
+
+    /// The line as Pango markup with a karaoke fill, or `None` when the line
+    /// has no usable word timings and the caller should show plain text.
+    ///
+    /// A word the fill has left keeps the lead colour for a moment and then
+    /// sinks into the sung pink, so moving from one word to the next is a
+    /// fade rather than a jump. The character just ahead of the fill carries
+    /// a little of the lead colour so the sweep has a soft edge.
+    pub fn karaoke_markup(
+        &self,
+        index: usize,
+        position_ms: u64,
+        palette: &LyricPalette,
+    ) -> Option<String> {
+        let words = self.karaoke_words(index)?;
+        let counts = self.karaoke_lit_counts(index, position_ms)?;
+
+        // One colour per character: a word the fill has left settles into the
+        // sung pink, the word being sung is the lead colour, and what is
+        // still to come sits back in grey.
+        let mut characters: Vec<(char, KaraokeInk)> = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
+        let mut lit_until: Option<usize> = None;
+        for (word, &lit) in words.iter().zip(&counts) {
+            let end = word.end_ms.unwrap_or(word.start_ms?);
+            let ink = if lit >= word.text.chars().count() {
+                settled.push(mix_color(
+                    palette.current,
+                    palette.sung,
+                    settle_amount(end, position_ms),
+                ));
+                KaraokeInk::Settled(settled.len() - 1)
+            } else {
+                KaraokeInk::Current
+            };
+            let start = characters.len();
+            for (offset, character) in word.text.chars().enumerate() {
+                let ink = if offset < lit { ink } else { KaraokeInk::Upcoming };
+                characters.push((character, ink));
+            }
+            if lit > 0 {
+                lit_until = Some(start + lit - 1);
+            }
+        }
+
+        // The first character after the fill carries a little of the lead
+        // colour, so the sweep ends on a soft edge instead of a hard cut.
+        let edge = mix_color(palette.current, palette.upcoming, 0.65);
+        if let Some(lit_until) = lit_until {
+            for (character, ink) in characters.iter_mut().skip(lit_until + 1) {
+                if character.is_whitespace() {
+                    continue;
+                }
+                *ink = KaraokeInk::Edge;
+                break;
+            }
+        }
+        let colour = |ink: KaraokeInk| match ink {
+            KaraokeInk::Current => palette.current,
+            KaraokeInk::Upcoming => palette.upcoming,
+            KaraokeInk::Edge => edge.as_str(),
+            KaraokeInk::Settled(index) => settled[index].as_str(),
+        };
+
+        let mut markup = String::with_capacity(self.lines[index].text.len() + characters.len() * 24);
+        let mut run: Option<(KaraokeInk, String)> = None;
+        for (character, ink) in &characters {
+            if run.as_ref().is_some_and(|(active, _)| *active == *ink) {
+                if let Some((_, text)) = run.as_mut() {
+                    text.push(*character);
+                }
+                continue;
+            }
+            if let Some((active, text)) = run.take() {
+                push_span(&mut markup, colour(active), &text);
+            }
+            let mut text = String::new();
+            text.push(*character);
+            run = Some((*ink, text));
+        }
+        if let Some((active, text)) = run.take() {
+            push_span(&mut markup, colour(active), &text);
+        }
+        Some(markup)
+    }
+
+    /// A stable fingerprint of what `karaoke_markup` would paint. Comparing it
+    /// across ticks is how the renderer avoids re-parsing unchanged markup.
+    pub fn karaoke_signature(&self, index: usize, position_ms: u64) -> Option<u64> {
+        let words = self.karaoke_words(index)?;
+        let counts = self.karaoke_lit_counts(index, position_ms)?;
+        let mut signature: u64 = 0;
+        for (word, &lit) in words.iter().zip(&counts) {
+            let end = word.end_ms.unwrap_or(word.start_ms?);
+            let elapsed = position_ms.saturating_sub(end).min(KARAOKE_SETTLE_MS);
+            signature = signature.wrapping_mul(131).wrapping_add(lit as u64);
+            signature = signature.wrapping_mul(131).wrapping_add(elapsed);
         }
         Some(signature)
     }
@@ -313,6 +371,59 @@ pub struct LyricPalette {
     pub sung: &'static str,
     pub current: &'static str,
     pub upcoming: &'static str,
+}
+
+/// The colour a character of a karaoke line is painted with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KaraokeInk {
+    /// The word being sung.
+    Current,
+    /// What has not been sung yet.
+    Upcoming,
+    /// The character just ahead of the fill, softened towards the lead.
+    Edge,
+    /// A word the fill has left, sinking into the sung pink.
+    Settled(usize),
+}
+
+/// How far a word the fill has left has sunk into the sung pink, 0..1.
+fn settle_amount(word_end: u64, position_ms: u64) -> f64 {
+    let elapsed = position_ms.saturating_sub(word_end).min(KARAOKE_SETTLE_MS);
+    elapsed as f64 / KARAOKE_SETTLE_MS as f64
+}
+
+/// Blend two `#rrggbb` colours. `amount` is clamped to 0..1.
+fn mix_color(from: &str, to: &str, amount: f64) -> String {
+    let (from, to) = (parse_color(from), parse_color(to));
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * amount).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(from.0, to.0),
+        channel(from.1, to.1),
+        channel(from.2, to.2)
+    )
+}
+
+fn parse_color(value: &str) -> (u8, u8, u8) {
+    let hex = value.trim_start_matches('#');
+    let channel = |range: Range<usize>| {
+        hex.get(range)
+            .and_then(|part| u8::from_str_radix(part, 16).ok())
+            .unwrap_or(0)
+    };
+    (channel(0..2), channel(2..4), channel(4..6))
+}
+
+fn push_span(markup: &mut String, color: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    markup.push_str("<span color=\"");
+    markup.push_str(color);
+    markup.push_str("\">");
+    markup.push_str(&escape_pango(text));
+    markup.push_str("</span>");
 }
 
 fn escape_pango(text: &str) -> String {
@@ -489,13 +600,16 @@ mod tests {
         // fill sweeps across it instead of blinking on whole.
         let mid = data.karaoke_markup(0, 28_500, &palette).expect("mid-word markup");
         assert_eq!(strip_markup(&mid), "I been tryna call");
-        assert!(mid.contains(&format!("<span color=\"{}\">tryna </span>", palette.sung)));
         assert!(mid.contains(&format!("<span color=\"{}\">ca</span>", palette.current)));
-        assert!(mid.contains(&format!("<span color=\"{}\">ll</span>", palette.upcoming)));
+        assert!(mid.contains(&format!("<span color=\"{}\">l</span>", palette.upcoming)));
+        assert!(
+            mid.contains(palette.sung),
+            "the words behind the fill have sunk into the sung pink"
+        );
 
         // Past the line: everything is sung.
         let done = data.karaoke_markup(0, 30_000, &palette).expect("finished markup");
-        assert_eq!(done.matches(palette.sung).count(), 4);
+        assert!(done.contains(palette.sung));
         assert!(!done.contains(palette.upcoming));
     }
 
@@ -515,18 +629,59 @@ mod tests {
         assert!(markup.contains("&lt;3&gt;"));
         assert_eq!(strip_markup(&markup), "A & B <3>");
 
-        // The signature is what lets the renderer skip unchanged markup: it is
-        // stable inside a character and changes when the fill advances.
+        // The signature is what lets the renderer skip unchanged markup: it
+        // holds still once the line has settled and moves while a word is
+        // settling into the sung pink or when the fill advances.
         let data = karaoke();
-        assert_eq!(
-            data.karaoke_signature(0, 28_100),
-            data.karaoke_signature(0, 28_150)
+        assert_ne!(
+            data.karaoke_signature(0, 27_740),
+            data.karaoke_signature(0, 27_800)
         );
         assert_ne!(
             data.karaoke_signature(0, 28_100),
             data.karaoke_signature(0, 28_900)
         );
         assert_eq!(data.karaoke_signature(0, 30_000), data.karaoke_signature(0, 40_000));
+    }
+
+    #[test]
+    fn a_word_settles_from_the_lead_colour_into_the_sung_pink() {
+        let data = LyricsData {
+            track_id: "0123456789abcdef".to_owned(),
+            source: "lrclib".to_owned(),
+            kind: LyricsKind::Synced,
+            lines: vec![LyricLine {
+                text: "call".to_owned(),
+                start_ms: Some(28_077),
+                end_ms: Some(28_960),
+                words: vec![LyricWord {
+                    text: "call".to_owned(),
+                    start_ms: Some(28_077),
+                    end_ms: Some(28_960),
+                }],
+            }],
+            message: None,
+        }
+        .validate()
+        .expect("valid word timings");
+        let palette = LYRIC_PALETTE;
+
+        // The moment the fill leaves a word it is still bright, so the move
+        // to the next word is a fade and not a jump.
+        let leaving = data.karaoke_markup(0, 28_960, &palette).expect("markup");
+        assert_eq!(
+            leaving,
+            format!("<span color=\"{}\">call</span>", palette.current)
+        );
+
+        // A moment later the word has sunk into the sung pink.
+        let settled = data
+            .karaoke_markup(0, 28_960 + KARAOKE_SETTLE_MS, &palette)
+            .expect("markup");
+        assert_eq!(
+            settled,
+            format!("<span color=\"{}\">call</span>", palette.sung)
+        );
     }
 
     #[test]
