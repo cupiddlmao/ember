@@ -169,7 +169,8 @@ loading, synchronized lyrics, plain lyrics, instrumental tracks, missing lyrics
 and provider errors; errors and missing results provide a Retry button.
 
 Synchronized lines use only LRCLIB's real timestamps. The current line is
-highlighted by color without changing text or row geometry. The panel follows
+highlighted by color and a soft background wash without changing text or row
+geometry; both fade in over 180 ms when lyrics load. The panel follows
 the GStreamer playback position, suspends following on manual scrolling, and
 offers **Resume following**. Clicking a timed line seeks the active GStreamer
 stream after clamping the target to the known duration and restores following.
@@ -183,8 +184,10 @@ and error states, and adds restrained artwork, song metadata and playback
 controls. **Escape** or the visible **Exit** control closes it; the main window's
 size, panel and playback state are untouched. Manual scrolling pauses only the
 fullscreen follow position and shows **Resume following**. Both presentations
-use the same color-only active-line treatment so words never move when timing
-advances, and honor the GTK reduce-animation setting for scrolling.
+use the same non-layout active-line treatment so words never move when timing
+advances. Rows fade in, the immersive artwork breathes slowly, and follow glides
+are eased; the GTK reduce-animation setting replaces all of them with instant
+state changes.
 
 ## Temporary Python bridge
 

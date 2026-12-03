@@ -12,6 +12,7 @@ struct LyricsView: View {
     @State private var lineTicker = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
     @State private var retryToken = 0
     @State private var showingFullscreen = false
+    @State private var appeared = false
     @ScaledMetric(relativeTo: .title2) private var lyricSize: CGFloat = 28
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 21
     @ScaledMetric(relativeTo: .subheadline) private var artistSize: CGFloat = 13
@@ -50,6 +51,8 @@ struct LyricsView: View {
                     .scrollIndicators(.hidden)
                     .mask(LyricsFadeMask())
                     .modifier(PausesLyricsFollow(session: session))
+                    .opacity(appeared ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: appeared)
 
                     if !session.following && session.isSynced {
                         LyricsResumeButton {
@@ -60,6 +63,7 @@ struct LyricsView: View {
                     }
                 }
                 .onAppear {
+                    appeared = true
                     session.sync(time: player.currentTime)
                     clock.sync(to: player.currentTime, playing: player.state == .playing)
                     if session.following {
@@ -746,6 +750,7 @@ private struct ImmersiveLyricsView: View {
     let clock: LyricsClock
     @EnvironmentObject private var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
     @ScaledMetric(relativeTo: .title) private var lyricSize: CGFloat = 38
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 24
     @ScaledMetric(relativeTo: .subheadline) private var artistSize: CGFloat = 13
@@ -772,10 +777,13 @@ private struct ImmersiveLyricsView: View {
                             .padding(.bottom, compact ? 6 : 10)
                     }
                 }
+                .opacity(appeared ? 1 : 0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.32), value: appeared)
             }
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            appeared = true
             session.sync(time: player.currentTime)
             clock.sync(to: player.currentTime, playing: player.state == .playing)
         }
@@ -929,6 +937,8 @@ private struct PausesLyricsFollow: ViewModifier {
 private struct LyricsBackdrop: View {
     let url: URL?
     var immersive = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var drifting = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -948,7 +958,12 @@ private struct LyricsBackdrop: View {
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .clipped()
-                    .scaleEffect(immersive ? 1.22 : 1.14)
+                    .scaleEffect((immersive ? 1.22 : 1.14) * (drifting ? 1.025 : 1))
+                    .animation(
+                        reduceMotion ? nil : .linear(duration: 12).repeatForever(autoreverses: true),
+                        value: drifting
+                    )
+                    .onAppear { drifting = true }
                     .blur(radius: immersive ? 64 : 50)
                     .opacity(immersive ? 0.44 : 0.34)
                 }
