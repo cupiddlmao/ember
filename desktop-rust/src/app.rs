@@ -1961,6 +1961,9 @@ impl AppUi {
                     }
                 };
                 crate::library::LibraryPane::apply(&self.library, result);
+                // Suggestions are a separate, unqueued fetch: this reply already
+                // released the pane, so the section fills in when it arrives.
+                crate::library::LibraryPane::ensure_recommendations(&self.library);
             }
             JobKind::LibraryRevision => {
                 self.library_revision_inflight = false;
@@ -2180,6 +2183,7 @@ impl AppUi {
             _ => self.set_status("The download returned no recording.", true),
         }
         // The recording is part of the library now; show it.
+        crate::library::LibraryPane::invalidate_recommendations(&self.library);
         crate::library::LibraryPane::request(&self.library, serde_json::json!({"operation": "refresh"}));
     }
 
